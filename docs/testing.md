@@ -158,3 +158,16 @@ Task P1.7 establishes and enforces a strict code coverage gate on the backend's 
 | `backend/tests/test_schema.py` | `app/models/` | **Database schema, tables, and constraints**: Table definitions for users, refresh tokens, prekeys, conversations, messages, message versions, and attachments; CHECK constraints (`ck_conversations_user_order`, `ck_users_username_lowercase`); foreign keys with cascade behaviors; and SQLite/PostgreSQL cross-compatibility. |
 | `backend/tests/test_migrations.py` | `alembic/` | **Alembic database migrations**: Clean application of all migration revisions from empty database to head; downgrade verification; and synchronization check ensuring ORM model definitions match migration revisions without unhandled schema drift. |
 
+
+## Integration check (real client engine against the real backend)
+
+From the repository root, with the backend virtualenv active and Node 22 or newer:
+
+    python scripts/integration_check.py
+
+It migrates a temporary SQLite database, starts the backend on a free port, runs
+`frontend/src/integration/realBackend.itest.ts` (register, publish keys, X3DH and ratchet over the
+real WebSocket, offline recovery from history, outsider rejection, key change after a new device),
+then scans every database value and the server log for the plaintext marker. It is not part of
+`npm test` or CI. It does not cover PostgreSQL, a real browser, or features whose server half is not
+built yet (delivery and read receipts, edit, delete, retract, offline flush, media).

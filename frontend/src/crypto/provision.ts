@@ -1,6 +1,11 @@
 import { KeyHelper } from "@privacyresearch/libsignal-protocol-typescript";
 import { IndexedDBSignalStore } from "./IndexedDBSignalStore";
-import { generateSignedPreKey, generateOneTimePreKeys } from "./keys";
+import {
+  generateSignedPreKey,
+  generateOneTimePreKeys,
+  isUsableRegistrationId,
+  newRegistrationId,
+} from "./keys";
 import { toBase64, type PublicPreKeyBundle } from "./bundle";
 import { PrekeyState } from "./prekeyMaintenance";
 
@@ -31,12 +36,16 @@ export async function provisionKeys(
 
   if (!identityKeyPair || registrationId === undefined) {
     identityKeyPair = await KeyHelper.generateIdentityKeyPair();
-    registrationId = KeyHelper.generateRegistrationId();
+    registrationId = newRegistrationId();
     await Promise.all([
       signalStore.setIdentityKeyPair(identityKeyPair),
       signalStore.setLocalRegistrationId(registrationId),
     ]);
     created = true;
+  } else if (!isUsableRegistrationId(registrationId)) {
+    // Repair a device that already stored an id the server rejects; the identity key stays.
+    registrationId = newRegistrationId();
+    await signalStore.setLocalRegistrationId(registrationId);
   }
 
   // 2. Ensure signed prekey exists
