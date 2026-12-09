@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.db import Base, dispose_engine, get_engine, get_session_factory  # noqa: E402
+from app.core.ratelimit import limiter  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -27,6 +28,20 @@ def disable_refresh_grace_by_default() -> Iterator[None]:
         yield
     finally:
         settings.refresh_reuse_grace_seconds = previous
+
+
+@pytest.fixture(autouse=True)
+def disable_rate_limit_by_default() -> Iterator[None]:
+    """Disable rate limiting by default so existing test suites are unaffected."""
+    settings = get_settings()
+    previous = settings.rate_limit_enabled
+    settings.rate_limit_enabled = False
+    limiter.clear()
+    try:
+        yield
+    finally:
+        limiter.clear()
+        settings.rate_limit_enabled = previous
 
 
 @pytest.fixture(autouse=True)

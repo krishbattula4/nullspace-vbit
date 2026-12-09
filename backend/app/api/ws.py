@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 
 from fastapi import APIRouter, WebSocket
 from sqlalchemy import select
@@ -25,9 +26,21 @@ from app.ws.router import handle_message_frame
 AUTH_TIMEOUT_SECONDS: float = 5.0
 HEARTBEAT_INTERVAL_SECONDS: float = 30.0
 HEARTBEAT_TIMEOUT_SECONDS: float = 60.0
+current_time: Callable[[], float] = time.time
 
 router = APIRouter(tags=["websocket"])
 log = logging.getLogger("nullspace.ws")
+
+
+def _is_token_expired(websocket: WebSocket) -> bool:
+    """Return True when token expiry enforcement is active and token exp + grace has passed."""
+    settings = get_settings()
+    if not settings.ws_enforce_token_expiry:
+        return False
+    token_exp = registry.get_token_exp(websocket)
+    if token_exp is None:
+        return False
+    return current_time() > token_exp + settings.ws_token_grace_seconds
 
 
 async def _heartbeat_loop(websocket: WebSocket) -> None:
@@ -40,6 +53,13 @@ async def _heartbeat_loop(websocket: WebSocket) -> None:
         while True:
             interval = HEARTBEAT_INTERVAL_SECONDS
             await asyncio.sleep(interval)
+
+            if _is_token_expired(websocket):
+                try:
+                    await websocket.close(code=4401, reason="token_expired")
+                except Exception:
+                    pass
+                break
 
             timeout = HEARTBEAT_TIMEOUT_SECONDS
             last_seen = registry.get_last_seen(websocket)
@@ -69,6 +89,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     because URLs end up in web server access logs, reverse proxy logs, and browser
     history. Passing credentials in the query string is an anti-pattern.
     """
+    origin = websocket.headers.get("origin")
+    if origin is not None:
+        allowed_origins = get_settings().cors_origin_list
+        if "*" not in allowed_origins and origin not in allowed_origins:
+            log.warning("rejected websocket connection from disallowed origin: %s", origin)
+            await websocket.close(code=1008)
+            return
+
     await websocket.accept()
 
     try:
@@ -131,7 +159,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.close(code=4401, reason="invalid_token")
         return
 
-    registry.add(user.user_id, websocket)
+    token_exp = float(claims["exp"])
+    registry.add(user.user_id, websocket, token_exp=token_exp)
     heartbeat_task: asyncio.Task[None] | None = None
     try:
         await websocket.send_json({"type": "AUTH_OK", "user_id": str(user.user_id)})
@@ -150,6 +179,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 break
 
             if message["type"] == "websocket.disconnect":
+                break
+
+            if _is_token_expired(websocket):
+                try:
+                    await websocket.close(code=4401, reason="token_expired")
+                except Exception:
+                    pass
                 break
 
             # Refresh last_seen whenever any frame is received

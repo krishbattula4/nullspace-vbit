@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.schemas import UserPublic
 from app.core.db import get_db
 from app.core.deps import get_current_user
+from app.core.ratelimit import rate_limit
 from app.models.user import User
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -24,6 +25,16 @@ def _escape_like(val: str) -> str:
     "/search",
     status_code=status.HTTP_200_OK,
     response_model=list[UserPublic],
+    dependencies=[
+        Depends(
+            rate_limit(
+                "users_search",
+                "rate_limit_search_count",
+                "rate_limit_search_window",
+                lambda _req, user: str(user.user_id),
+            )
+        )
+    ],
 )
 async def search_users(
     q: Annotated[str, Query(min_length=2, max_length=32, description="Username prefix query")],
