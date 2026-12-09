@@ -20,6 +20,7 @@ import {
   MessagePayloadError,
 } from "./messagePayload";
 import { buildMediaPayload, toBase64 } from "./media";
+import { monotonicIso } from "../test/monotonicClock";
 
 class FakeRelay {
   public recordedFrames: string[] = [];
@@ -51,7 +52,7 @@ class FakeRelay {
 
     if (frame.type === "MESSAGE") {
       const messageId = crypto.randomUUID();
-      const createdAt = new Date().toISOString();
+      const createdAt = monotonicIso();
 
       // 1. Deliver ACK frame to sender
       const ackRaw: ServerAckFrame = {
@@ -60,6 +61,7 @@ class FakeRelay {
         client_msg_id: frame.client_msg_id,
         message_id: messageId,
         status: "SENT",
+        created_at: createdAt,
       };
 
       const ackParsed = parseServerFrame(JSON.stringify(ackRaw)) as ServerAckFrame;
@@ -632,6 +634,7 @@ describe("SecureMessenger and Secure Messaging Engine", () => {
       client_msg_id: clientMsgId,
       message_id: realMsgId,
       status: "SENT",
+      created_at: "2026-11-19T10:00:00.123456Z",
     });
     // Second duplicate ACK
     await expect(
@@ -641,6 +644,7 @@ describe("SecureMessenger and Secure Messaging Engine", () => {
         client_msg_id: clientMsgId,
         message_id: realMsgId,
         status: "SENT",
+        created_at: "2026-11-19T10:00:00.123456Z",
       }),
     ).resolves.not.toThrow();
 
@@ -652,6 +656,7 @@ describe("SecureMessenger and Secure Messaging Engine", () => {
         client_msg_id: crypto.randomUUID(),
         message_id: crypto.randomUUID(),
         status: "SENT",
+        created_at: "2026-11-19T10:00:00.123456Z",
       }),
     ).resolves.not.toThrow();
 

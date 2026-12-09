@@ -18,6 +18,7 @@ import {
   MessagePayloadError,
 } from "./messagePayload";
 import { classifyDecryptError } from "./decryptErrors";
+import { monotonicIso } from "../test/monotonicClock";
 
 class FakeRelay {
   public recordedFrames: string[] = [];
@@ -48,7 +49,7 @@ class FakeRelay {
 
     if (frame.type === "MESSAGE") {
       const messageId = crypto.randomUUID();
-      const createdAt = new Date().toISOString();
+      const createdAt = monotonicIso();
 
       const ackRaw: ServerAckFrame = {
         v: 1,
@@ -56,6 +57,7 @@ class FakeRelay {
         client_msg_id: frame.client_msg_id,
         message_id: messageId,
         status: "SENT",
+        created_at: createdAt,
       };
 
       const ackParsed = parseServerFrame(JSON.stringify(ackRaw)) as ServerAckFrame;

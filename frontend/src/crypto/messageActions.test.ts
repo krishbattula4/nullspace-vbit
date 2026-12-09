@@ -23,6 +23,7 @@ import {
   encodeMessagePayload,
 } from "./messagePayload";
 import type { MediaPayload } from "./media";
+import { monotonicIso } from "../test/monotonicClock";
 
 interface RelayMessageState {
   senderId: string;
@@ -97,7 +98,7 @@ class FakeRelay {
 
     if (frame.type === "MESSAGE") {
       const messageId = crypto.randomUUID();
-      const createdAt = new Date().toISOString();
+      const createdAt = monotonicIso();
       const recipientId = this.getRecipientId(frame.conversation_id, senderId);
       if (!recipientId) return;
 
@@ -114,6 +115,7 @@ class FakeRelay {
         client_msg_id: frame.client_msg_id,
         message_id: messageId,
         status: "SENT",
+        created_at: createdAt,
       };
       const ackParsed = parseServerFrame(JSON.stringify(ackRaw)) as ServerAckFrame;
       this.recordedFrames.push(JSON.stringify(ackParsed));
@@ -178,6 +180,7 @@ class FakeRelay {
         v: 1,
         type: "DELETE",
         message_id: frame.message_id,
+        at: "2026-11-19T10:00:00.123456Z",
       };
       const deleteParsed = parseServerFrame(JSON.stringify(deleteRaw)) as ServerDeleteFrame;
       this.recordedFrames.push(JSON.stringify(deleteParsed));
@@ -216,6 +219,7 @@ class FakeRelay {
         v: 1,
         type: "RETRACT",
         message_id: frame.message_id,
+        at: "2026-11-19T10:00:00.123456Z",
       };
       const retractParsed = parseServerFrame(JSON.stringify(retractRaw)) as ServerRetractFrame;
       this.recordedFrames.push(JSON.stringify(retractParsed));
@@ -836,6 +840,7 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
       v: 1,
       type: "DELETE",
       message_id: msg2.id,
+      at: "2026-11-19T10:00:00.123456Z",
     };
     await bobMessenger.onServerFrame(lateDelete);
     const rec2 = await bobMsgStore.getMessage(msg2.id);
@@ -869,6 +874,7 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
       v: 1,
       type: "DELETE",
       message_id: unknownId,
+      at: "2026-11-19T10:00:00.123456Z",
     });
 
     // Unknown RETRACT
@@ -876,6 +882,7 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
       v: 1,
       type: "RETRACT",
       message_id: unknownId,
+      at: "2026-11-19T10:00:00.123456Z",
     });
 
     expect(orphanEvents).toHaveLength(3);

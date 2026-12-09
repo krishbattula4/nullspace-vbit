@@ -248,8 +248,16 @@ def parse_client_frame(raw: str | bytes | dict[str, Any]) -> ClientFrame:
         raise EnvelopeError("invalid_frame", str(e)) from e
 
 
-def error_frame(err: EnvelopeError, client_msg_id: str | None = None) -> dict[str, Any]:
-    """Build an ERROR frame dictionary."""
+def error_frame(
+    err: EnvelopeError,
+    client_msg_id: str | None = None,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """Build an ERROR frame dictionary.
+
+    client_msg_id ties the error to a MESSAGE the client sent; message_id ties it to an EDIT,
+    DELETE or RETRACT of an existing message.
+    """
     frame: dict[str, Any] = {
         "v": PROTOCOL_VERSION,
         "type": "ERROR",
@@ -260,6 +268,9 @@ def error_frame(err: EnvelopeError, client_msg_id: str | None = None) -> dict[st
     if client_msg_id is not None:
         validate_uuid_str(client_msg_id, "client_msg_id")
         frame["client_msg_id"] = client_msg_id
+    if message_id is not None:
+        validate_uuid_str(message_id, "message_id")
+        frame["message_id"] = message_id
     return frame
 
 
@@ -297,13 +308,20 @@ def message_frame(
     }
 
 
-def ack_frame(client_msg_id: str, message_id: str, status: str) -> dict[str, Any]:
-    """Build and validate a server ACK frame."""
+def ack_frame(
+    client_msg_id: str, message_id: str, status: str, created_at: str
+) -> dict[str, Any]:
+    """Build and validate a server ACK frame.
+
+    created_at is the server's creation time of the message, the SAME instant the recipient
+    sees in its MESSAGE frame, so both devices order the message identically.
+    """
     validate_uuid_str(client_msg_id, "client_msg_id")
     validate_uuid_str(message_id, "message_id")
 
     if status not in ("SENT", "QUEUED"):
         raise EnvelopeError("invalid_frame", "status must be SENT or QUEUED")
+    validate_timestamp_str(created_at, "created_at")
 
     return {
         "v": PROTOCOL_VERSION,
@@ -311,6 +329,7 @@ def ack_frame(client_msg_id: str, message_id: str, status: str) -> dict[str, Any
         "client_msg_id": client_msg_id,
         "message_id": message_id,
         "status": status,
+        "created_at": created_at,
     }
 
 
@@ -368,23 +387,27 @@ def edit_frame(
     }
 
 
-def delete_frame(message_id: str) -> dict[str, Any]:
-    """Build and validate a server DELETE frame."""
+def delete_frame(message_id: str, at: str) -> dict[str, Any]:
+    """Build and validate a server DELETE frame (at = server time of the deletion)."""
     validate_uuid_str(message_id, "message_id")
+    validate_timestamp_str(at, "at")
     return {
         "v": PROTOCOL_VERSION,
         "type": "DELETE",
         "message_id": message_id,
+        "at": at,
     }
 
 
-def retract_frame(message_id: str) -> dict[str, Any]:
-    """Build and validate a server RETRACT frame."""
+def retract_frame(message_id: str, at: str) -> dict[str, Any]:
+    """Build and validate a server RETRACT frame (at = server time of the retraction)."""
     validate_uuid_str(message_id, "message_id")
+    validate_timestamp_str(at, "at")
     return {
         "v": PROTOCOL_VERSION,
         "type": "RETRACT",
         "message_id": message_id,
+        "at": at,
     }
 
 

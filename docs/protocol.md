@@ -131,14 +131,16 @@ type CipherEnvelope = {
    ```
 
 2. **`ACK`**: Server acknowledgment confirming receipt and routing status of a sent message.
-   - Fields: `client_msg_id`, `message_id`, `status` (`"SENT"` or `"QUEUED"`)
+   - Fields: `client_msg_id`, `message_id`, `status` (`"SENT"` or `"QUEUED"`), `created_at`
+   - `created_at` is the server's creation time of the message, the SAME instant the recipient sees in its `MESSAGE` frame. The sender replaces its local clock time with it, so both devices order the message identically even when their clocks differ. A retransmitted message (duplicate `client_msg_id`) is answered with the ORIGINAL `created_at`.
    ```json
    {
      "v": 1,
      "type": "ACK",
      "client_msg_id": "22222222-2222-2222-2222-222222222222",
      "message_id": "44444444-4444-4444-4444-444444444444",
-     "status": "SENT"
+     "status": "SENT",
+     "created_at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
@@ -178,23 +180,25 @@ type CipherEnvelope = {
    }
    ```
 
-6. **`DELETE`**: Relayed message deletion broadcast.
-   - Fields: `message_id`
+6. **`DELETE`**: Relayed message deletion broadcast, sent to BOTH users (including the sender, who applies it when this frame arrives).
+   - Fields: `message_id`, `at` (server time of the deletion; both screens show "deleted at" with this one time)
    ```json
    {
      "v": 1,
      "type": "DELETE",
-     "message_id": "44444444-4444-4444-4444-444444444444"
+     "message_id": "44444444-4444-4444-4444-444444444444",
+     "at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
-7. **`RETRACT`**: Relayed message retraction broadcast.
-   - Fields: `message_id`
+7. **`RETRACT`**: Relayed message retraction broadcast, sent to BOTH users.
+   - Fields: `message_id`, `at` (server time of the retraction)
    ```json
    {
      "v": 1,
      "type": "RETRACT",
-     "message_id": "44444444-4444-4444-4444-444444444444"
+     "message_id": "44444444-4444-4444-4444-444444444444",
+     "at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
@@ -221,7 +225,8 @@ type CipherEnvelope = {
    ```
 
 10. **`ERROR`**: Server error frame for rejected messages or parser failures.
-    - Fields: `code` (string), `detail` (string, optional), `client_msg_id` (UUID, optional)
+    - Fields: `code` (string), `detail` (string, optional), `client_msg_id` (UUID, optional), `message_id` (UUID, optional)
+    - `client_msg_id` ties the error to a `MESSAGE` the client sent (the outgoing bubble becomes failed). `message_id` ties it to an `EDIT`, `DELETE` or `RETRACT` of an existing message (for example `forbidden`, `message_not_found`, `already_read`, `not_read`): nothing changed locally, and the UI can show which message was refused and why. An error that names neither is a generic protocol error. The server SHOULD set `message_id` for every refused `EDIT`, `DELETE` and `RETRACT`.
     ```json
     {
       "v": 1,
@@ -229,6 +234,15 @@ type CipherEnvelope = {
       "code": "invalid_frame",
       "detail": "bad UUID",
       "client_msg_id": "22222222-2222-2222-2222-222222222222"
+    }
+    ```
+    ```json
+    {
+      "v": 1,
+      "type": "ERROR",
+      "code": "forbidden",
+      "detail": "only the sender may edit",
+      "message_id": "44444444-4444-4444-4444-444444444444"
     }
     ```
 
@@ -295,7 +309,7 @@ For incoming `MESSAGE` frames:
 7. **Delivery Status & Sender ACK**:
    - If `send_to_user` delivers to at least one active socket, status is `SENT`.
    - If the recipient has no active sockets (offline), status is `QUEUED`.
-   - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
+   - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`, `created_at`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
 
 REST (HTTPS) is used for one-shot operations: `/auth/*`, `/keys/*`, `/conversations/*`, `/media/*`, `/me/audit`.
 
