@@ -71,6 +71,26 @@ Returned when the requested username is already registered (case-insensitive mat
 }
 ```
 
+##### 413 Payload Too Large
+Returned when the request body exceeds the `/auth/*` size limit (default 16 KiB).
+
+**Response Body**:
+```json
+{
+  "detail": "payload_too_large"
+}
+```
+
+##### 429 Too Many Requests
+Returned when the per-IP registration rate limit is exceeded (default 20 per 3600 s). Includes `Retry-After: <seconds>`.
+
+**Response Body**:
+```json
+{
+  "detail": "rate_limited"
+}
+```
+
 ##### 422 Unprocessable Entity
 Returned when request parameters fail schema validation rules.
 
@@ -146,6 +166,19 @@ Returned when username does not exist or password does not match.
 }
 ```
 
+##### 413 Payload Too Large
+Returned when the request body exceeds the `/auth/*` size limit (default 16 KiB).
+
+##### 429 Too Many Requests
+Returned when the per-IP login limit (default 10 per 60 s) or per-username failed-login lockout (default 10 failures per 900 s) is exceeded. Includes `Retry-After: <seconds>`.
+
+**Response Body**:
+```json
+{
+  "detail": "rate_limited"
+}
+```
+
 ---
 
 ### Rotate Refresh Token
@@ -210,6 +243,10 @@ Returned when concurrent grace-window retries race for the live head token and l
   "detail": "refresh_busy"
 }
 ```
+
+##### 413 Payload Too Large / 429 Too Many Requests
+- `413 {"detail": "payload_too_large"}` if the request exceeds 16 KiB.
+- `429 {"detail": "rate_limited"}` with `Retry-After: <seconds>` if the per-IP refresh rate limit (default 60 per 60 s) is exceeded.
 
 ---
 
@@ -328,6 +365,9 @@ Returned when authentication fails. Detail: `not_authenticated`, `token_expired`
 
 ##### 422 Unprocessable Entity
 Returned when `q` is shorter than 2 characters, longer than 32 characters, or omitted.
+
+##### 429 Too Many Requests
+Returned when the per-user search rate limit (default 60 per 60 s) is exceeded. Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
 
 ---
 
@@ -699,6 +739,9 @@ Returned when the requested user does not exist or has not uploaded a prekey bun
 ##### 422 Unprocessable Entity
 Returned when `user_id` is not a valid UUID format.
 
+##### 429 Too Many Requests
+Returned when the per-requester+target limit (default 10 per 3600 s) or per-requester limit (default 60 per 3600 s) is exceeded. Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
+
 ---
 
 ### Get Key Inventory Count
@@ -738,3 +781,8 @@ Returned when authentication credentials are missing or invalid.
 4. **JWT Security**: All tokens are signed with `HS256` using `settings.jwt_secret`. Algorithm `"none"` and non-whitelisted algorithms are strictly rejected.
 5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token outside the short retry grace window (or one revoked by logout) triggers immediate cascade revocation of all active refresh tokens for that user.
 6. **Timing Attack Mitigation**: Login requests for non-existent users compute a dummy bcrypt verification to maintain constant-time parity with invalid password attempts.
+7. **Request Body Size Limits**: All HTTP endpoints enforce path-scoped body size caps (`/auth/*`: 16 KiB, `/keys/*`: 256 KiB, `/media/*`: 6 MiB, default: 1 MiB) and return `413 {"detail": "payload_too_large"}`.
+8. **WebSocket Close Codes (`4401`) & Message Rate Limit**:
+   - Handshake connections carrying an `Origin` header not in `CORS_ORIGINS` are refused with HTTP `403` before accept.
+   - `4401` reasons: `auth_timeout`, `invalid_token`, `token_expired` (both at handshake and when an open socket's access token passes `exp + WS_TOKEN_GRACE_SECONDS`), and `session_revoked` (all open sockets for a user are closed when refresh token reuse is detected).
+   - Exceeding the WebSocket `MESSAGE` rate limit (default 30 per 10 s per user) returns an `ERROR` frame with code `rate_limited` and matching `client_msg_id` without storing the message or closing the socket.

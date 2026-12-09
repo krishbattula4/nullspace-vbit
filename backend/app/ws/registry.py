@@ -17,6 +17,7 @@ class ConnectionMeta:
     connected_at: float
     last_seen: float
     user_id: uuid.UUID | None = None
+    token_exp: float | None = None
 
 
 class ConnectionRegistry:
@@ -32,7 +33,12 @@ class ConnectionRegistry:
             return user_id
         return uuid.UUID(str(user_id))
 
-    def add(self, user_id: uuid.UUID | str, websocket: WebSocket) -> None:
+    def add(
+        self,
+        user_id: uuid.UUID | str,
+        websocket: WebSocket,
+        token_exp: float | None = None,
+    ) -> None:
         """Register a websocket connection for a user."""
         uid = self._normalize(user_id)
         if uid not in self._connections:
@@ -45,7 +51,10 @@ class ConnectionRegistry:
                 connected_at=now,
                 last_seen=now,
                 user_id=uid,
+                token_exp=token_exp,
             )
+        else:
+            self._meta[websocket].token_exp = token_exp
         self._socket_to_user[websocket] = uid
 
     def remove(
@@ -144,6 +153,38 @@ class ConnectionRegistry:
     def get_user_id(self, websocket: WebSocket) -> uuid.UUID | None:
         """Return user_id associated with a socket, or None if not registered."""
         return self._socket_to_user.get(websocket)
+
+    def get_token_exp(self, websocket: WebSocket) -> float | None:
+        """Return the access token expiration timestamp (Unix seconds) for a socket."""
+        meta = self._meta.get(websocket)
+        return meta.token_exp if meta else None
+
+    async def close_user(
+        self,
+        user_id: uuid.UUID | str,
+        code: int = 4401,
+        reason: str = "session_revoked",
+    ) -> int:
+        """Close all open sockets for a user, tolerating already-closed sockets."""
+        try:
+            uid = self._normalize(user_id)
+        except (ValueError, TypeError):
+            return 0
+
+        sockets = self.get(uid)
+        closed = 0
+        for ws in sockets:
+            try:
+                if hasattr(ws, "close"):
+                    close_res = ws.close(code=code, reason=reason)
+                    if asyncio.iscoroutine(close_res):
+                        await close_res
+                closed += 1
+            except Exception:
+                pass
+            finally:
+                self.remove(uid, ws)
+        return closed
 
     async def send_to_user(self, user_id: uuid.UUID | str, payload: Any) -> int:
         """Send payload to every active socket belonging to the specified user.

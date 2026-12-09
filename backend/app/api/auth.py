@@ -21,6 +21,7 @@ from app.api.schemas import (
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.deps import get_current_user
+from app.core.ratelimit import get_client_ip, limiter, rate_limit
 from app.core.security import hash_password, hash_password_async, verify_password_async
 from app.core.tokens import (
     TokenExpired,
@@ -31,6 +32,7 @@ from app.core.tokens import (
 )
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
+from app.ws.registry import registry
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 log = logging.getLogger("nullspace.auth")
@@ -127,6 +129,16 @@ def _get_dummy_password_hash() -> str:
     "/register",
     status_code=status.HTTP_201_CREATED,
     response_model=UserPublic,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "register_ip",
+                "rate_limit_register_count",
+                "rate_limit_register_window",
+                get_client_ip,
+            )
+        )
+    ],
 )
 async def register(
     request: RegisterRequest,
@@ -180,6 +192,16 @@ async def me(
     "/login",
     status_code=status.HTTP_200_OK,
     response_model=TokenResponse,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "login_ip",
+                "rate_limit_login_ip_count",
+                "rate_limit_login_ip_window",
+                get_client_ip,
+            )
+        )
+    ],
 )
 async def login(
     request: LoginRequest,
@@ -187,6 +209,21 @@ async def login(
 ) -> TokenResponse:
     """Authenticate with username and password, returning access and refresh JWTs."""
     settings = get_settings()
+    if settings.rate_limit_enabled:
+        allowed, retry_after = limiter.check(
+            "login_user",
+            request.username,
+            settings.rate_limit_login_user_count,
+            settings.rate_limit_login_user_window,
+        )
+        if not allowed:
+            log.warning("login rate limit exceeded for username")
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="rate_limited",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     stmt = select(User).where(User.username == request.username)
     result = await session.execute(stmt)
     user = result.scalar_one_or_none()
@@ -194,6 +231,13 @@ async def login(
     if user is None:
         # Constant-time dummy verification to mitigate username enumeration
         await verify_password_async(request.password, _get_dummy_password_hash())
+        if settings.rate_limit_enabled:
+            limiter.hit(
+                "login_user",
+                request.username,
+                settings.rate_limit_login_user_count,
+                settings.rate_limit_login_user_window,
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid_credentials",
@@ -201,10 +245,19 @@ async def login(
 
     valid = await verify_password_async(request.password, user.password_hash)
     if not valid:
+        if settings.rate_limit_enabled:
+            limiter.hit(
+                "login_user",
+                request.username,
+                settings.rate_limit_login_user_count,
+                settings.rate_limit_login_user_window,
+            )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="invalid_credentials",
         )
+
+    limiter.reset("login_user", request.username)
 
     access_token = create_access_token(user.user_id)
     refresh_token, jti, expires_at = create_refresh_token(user.user_id)
@@ -230,6 +283,16 @@ async def login(
     "/refresh",
     status_code=status.HTTP_200_OK,
     response_model=TokenResponse,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "refresh_ip",
+                "rate_limit_refresh_count",
+                "rate_limit_refresh_window",
+                get_client_ip,
+            )
+        )
+    ],
 )
 async def refresh(
     request: RefreshRequest,
@@ -350,6 +413,7 @@ async def refresh(
             .values(revoked_at=now)
         )
         await session.commit()
+        await registry.close_user(row.user_id, code=4401, reason="session_revoked")
         log.warning("refresh reuse detected: user_id=%s", row.user_id)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

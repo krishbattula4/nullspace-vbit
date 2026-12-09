@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,11 +19,21 @@ from app.api.key_schemas import (
 )
 from app.core.db import get_db
 from app.core.deps import get_current_user
+from app.core.ratelimit import rate_limit
 from app.models.prekey import Prekey, PrekeyKind
 from app.models.user import User
 
 router = APIRouter(prefix="/keys", tags=["keys"])
 log = logging.getLogger("nullspace.keys")
+
+
+def _bundle_target_key(request: Request, current_user: User) -> str:
+    raw_target = request.path_params.get("user_id", "")
+    try:
+        target = str(uuid.UUID(str(raw_target)))
+    except (ValueError, TypeError):
+        target = str(raw_target)
+    return f"{current_user.user_id}:{target}"
 
 
 @router.put(
@@ -151,6 +161,24 @@ async def upload_prekey_bundle(
     "/bundle/{user_id}",
     status_code=status.HTTP_200_OK,
     response_model=PublicPreKeyBundleResponse,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "bundle_target",
+                "rate_limit_bundle_target_count",
+                "rate_limit_bundle_target_window",
+                _bundle_target_key,
+            )
+        ),
+        Depends(
+            rate_limit(
+                "bundle_user",
+                "rate_limit_bundle_user_count",
+                "rate_limit_bundle_user_window",
+                lambda _req, user: str(user.user_id),
+            )
+        ),
+    ],
 )
 async def get_prekey_bundle(
     user_id: uuid.UUID,

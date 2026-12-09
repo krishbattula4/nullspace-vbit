@@ -211,6 +211,7 @@ def run_local(npx: str) -> int:
         "DATABASE_URL": f"sqlite+aiosqlite:///{database.as_posix()}",
         "JWT_SECRET": "integration-secret-used-only-by-this-script",
         "BCRYPT_ROUNDS": "4",
+        "RATE_LIMIT_ENABLED": "false",
     }
 
     migrate = [sys.executable, "-m", "alembic", "upgrade", "head"]

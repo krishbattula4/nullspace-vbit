@@ -12,7 +12,9 @@ from fastapi import WebSocket
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import get_settings
 from app.core.db import get_session_factory
+from app.core.ratelimit import limiter
 from app.models.conversation import Conversation
 from app.models.message import Message, MessageStatus
 from app.models.message_version import MessageVersion, VersionAction
@@ -55,6 +57,19 @@ async def handle_message_frame(
     4. Relays ciphertext to recipient via registry.send_to_user if online.
     5. Sends ACK frame strictly to the originating WebSocket.
     """
+    settings = get_settings()
+    if settings.rate_limit_enabled:
+        allowed, _ = limiter.hit(
+            "ws_message",
+            str(sender_id),
+            settings.rate_limit_ws_message_count,
+            settings.rate_limit_ws_message_window,
+        )
+        if not allowed:
+            err = EnvelopeError("rate_limited")
+            await websocket.send_json(error_frame(err, client_msg_id=frame.client_msg_id))
+            return
+
     try:
         conv_id = uuid.UUID(frame.conversation_id)
         client_msg_id = uuid.UUID(frame.client_msg_id)
