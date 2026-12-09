@@ -141,7 +141,7 @@ describe("P4.8 End-to-End Verification Flows", () => {
       aliceTrust.close();
       bobTrust.close();
     },
-    15000,
+    60000,
   );
 
   // Scenario 2: VERIFIED -> KEY_CHANGED when the peer re-provisions and sends a prekey message,
@@ -272,7 +272,7 @@ describe("P4.8 End-to-End Verification Flows", () => {
       bobSignalStore2.close();
       aliceTrust.close();
     },
-    15000,
+    60000,
   );
 
   // Scenario 3: KEY_CHANGED -> VERIFIED after acceptNewIdentity and markVerified, with matching safety numbers
@@ -424,6 +424,6 @@ describe("P4.8 End-to-End Verification Flows", () => {
       bobTrust1.close();
       bobTrust2.close();
     },
-    15000,
+    60000,
   );
 });

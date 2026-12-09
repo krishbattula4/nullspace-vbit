@@ -18,6 +18,7 @@ import {
   type ServerRetractFrame,
 } from "../lib/protocol";
 import { decodeMessagePayload } from "./messagePayload";
+import { monotonicIso } from "../test/monotonicClock";
 
 class RelayMessageState {
   senderId = "";
@@ -103,7 +104,7 @@ class ExtendedRelay {
     if (frame.type === "MESSAGE") {
       const messageId = crypto.randomUUID();
       this.sentMessageIds.push(messageId);
-      const createdAt = new Date().toISOString();
+      const createdAt = monotonicIso();
       const recipientId = this.getRecipientId(frame.conversation_id, senderId);
 
       const msgState = new RelayMessageState();
@@ -117,6 +118,7 @@ class ExtendedRelay {
         client_msg_id: frame.client_msg_id,
         message_id: messageId,
         status: "SENT",
+        created_at: createdAt,
       };
       const ackParsed = parseServerFrame(JSON.stringify(ackRaw)) as ServerAckFrame;
       const senderMessenger = this.users.get(senderId);
@@ -176,6 +178,7 @@ class ExtendedRelay {
         v: 1,
         type: "DELETE",
         message_id: frame.message_id,
+        at: "2026-11-19T10:00:00.123456Z",
       };
       const deleteParsed = parseServerFrame(JSON.stringify(serverDeleteRaw)) as ServerDeleteFrame;
 
@@ -192,6 +195,7 @@ class ExtendedRelay {
         v: 1,
         type: "RETRACT",
         message_id: frame.message_id,
+        at: "2026-11-19T10:00:00.123456Z",
       };
       const retractParsed = parseServerFrame(JSON.stringify(serverRetractRaw)) as ServerRetractFrame;
 
@@ -1077,6 +1081,7 @@ describe("TASK P5.7: History Reconciliation (Merge by Version Number After Being
       v: 1,
       type: "DELETE",
       message_id: orphanId,
+      at: "2026-11-19T10:00:00.123456Z",
     });
 
     expect(orphanEvents).toHaveLength(1);

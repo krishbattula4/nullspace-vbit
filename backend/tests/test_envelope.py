@@ -97,6 +97,7 @@ def test_c_server_frames_match_builders(examples: dict) -> None:
                 client_msg_id=frame["client_msg_id"],
                 message_id=frame["message_id"],
                 status=frame["status"],
+                created_at=frame["created_at"],
             )
         elif frame_type == "DELIVERED":
             built = delivered_frame(
@@ -119,10 +120,12 @@ def test_c_server_frames_match_builders(examples: dict) -> None:
         elif frame_type == "DELETE":
             built = delete_frame(
                 message_id=frame["message_id"],
+                at=frame["at"],
             )
         elif frame_type == "RETRACT":
             built = retract_frame(
                 message_id=frame["message_id"],
+                at=frame["at"],
             )
         elif frame_type == "TYPING":
             built = typing_frame(
@@ -136,7 +139,11 @@ def test_c_server_frames_match_builders(examples: dict) -> None:
             )
         elif frame_type == "ERROR":
             err = EnvelopeError(frame["code"], frame.get("detail"))
-            built = error_frame(err, client_msg_id=frame.get("client_msg_id"))
+            built = error_frame(
+                err,
+                client_msg_id=frame.get("client_msg_id"),
+                message_id=frame.get("message_id"),
+            )
         else:
             pytest.fail(f"Unhandled server frame type: {frame_type}")
 
@@ -173,11 +180,11 @@ def test_d_server_builders_reject_invalid_arguments() -> None:
 
     # ack_frame
     with pytest.raises(EnvelopeError) as exc:
-        ack_frame(u1, u2, "MAYBE")
+        ack_frame(u1, u2, "MAYBE", ts)
     assert exc.value.code == "invalid_frame"
 
     with pytest.raises(EnvelopeError) as exc:
-        ack_frame("UPPERCASE-1111-1111-1111-111111111111", u2, "SENT")
+        ack_frame("UPPERCASE-1111-1111-1111-111111111111", u2, "SENT", ts)
     assert exc.value.code == "invalid_frame"
 
     # delivered_frame
@@ -201,12 +208,12 @@ def test_d_server_builders_reject_invalid_arguments() -> None:
 
     # delete_frame
     with pytest.raises(EnvelopeError) as exc:
-        delete_frame("11111111-1111-1111-1111-11111111111A")  # uppercase
+        delete_frame("11111111-1111-1111-1111-11111111111A", ts)  # uppercase
     assert exc.value.code == "invalid_frame"
 
     # retract_frame
     with pytest.raises(EnvelopeError) as exc:
-        retract_frame("11111111-1111-1111-1111-11111111111A")  # uppercase
+        retract_frame("11111111-1111-1111-1111-11111111111A", ts)  # uppercase
     assert exc.value.code == "invalid_frame"
 
     # typing_frame

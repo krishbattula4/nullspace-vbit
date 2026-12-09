@@ -61,6 +61,7 @@ export type SecureMessengerEvent =
   | "decryptFailed"
   | "orphanEvent"
   | "protocolError"
+  | "actionRejected"
   | "synced";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- event data carries varying payload structures
@@ -150,6 +151,10 @@ export class SecureMessenger {
   on(
     event: "protocolError",
     handler: (data: { code: string; detail?: string }) => void | Promise<void>,
+  ): () => void;
+  on(
+    event: "actionRejected",
+    handler: (data: { messageId: string; code: string; detail?: string }) => void | Promise<void>,
   ): () => void;
   on(
     event: "synced",
@@ -1191,7 +1196,7 @@ export class SecureMessenger {
             }
 
             await this.messages.markDeleted(frame.message_id, {
-              at: this.now().toISOString(),
+              at: frame.at,
               by: currentMsg.senderId,
             });
             this.emit("update", { messageId: frame.message_id, deleted: true });
@@ -1227,7 +1232,7 @@ export class SecureMessenger {
             }
 
             await this.messages.markRetracted(frame.message_id, {
-              at: this.now().toISOString(),
+              at: frame.at,
               by: currentMsg.senderId,
             });
             this.emit("update", { messageId: frame.message_id, retracted: true });
@@ -1269,9 +1274,12 @@ export class SecureMessenger {
       }
 
       case "ACK": {
+        // Adopt the SERVER's creation time: the recipient orders this message by it too, so both
+        // devices agree even when their clocks differ.
         await this.messages.confirmSent(frame.client_msg_id, {
           messageId: frame.message_id,
           status: frame.status,
+          createdAt: frame.created_at,
         });
         this.emit("update", {
           clientMsgId: frame.client_msg_id,
@@ -1290,7 +1298,18 @@ export class SecureMessenger {
             code: frame.code,
             detail: frame.detail,
           });
-        } else {
+        }
+        if (frame.message_id) {
+          // An EDIT, DELETE or RETRACT of this message was refused. Nothing changed locally
+          // (deletes and retracts are only applied when the server confirms them), so the UI
+          // just needs to tell the user which message and why.
+          this.emit("actionRejected", {
+            messageId: frame.message_id,
+            code: frame.code,
+            detail: frame.detail,
+          });
+        }
+        if (!frame.client_msg_id && !frame.message_id) {
           this.emit("protocolError", {
             code: frame.code,
             detail: frame.detail,

@@ -95,6 +95,7 @@ async def handle_message_frame(
                 client_msg_id=frame.client_msg_id,
                 message_id=str(existing_msg.id),
                 status=status_val,
+                created_at=_format_iso_z(existing_msg.created_at),
             )
             await websocket.send_json(ack)
             return
@@ -156,6 +157,7 @@ async def handle_message_frame(
                     client_msg_id=frame.client_msg_id,
                     message_id=str(existing_msg.id),
                     status=status_val,
+                    created_at=_format_iso_z(existing_msg.created_at),
                 )
                 await websocket.send_json(ack)
                 return
@@ -184,5 +186,6 @@ async def handle_message_frame(
             client_msg_id=frame.client_msg_id,
             message_id=str(msg.id),
             status=delivery_status,
+            created_at=_format_iso_z(msg.created_at),
         )
         await websocket.send_json(ack)
