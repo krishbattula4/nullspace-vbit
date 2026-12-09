@@ -1,7 +1,7 @@
 """Authentication endpoints: registration, login, token refresh and logout."""
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -36,6 +36,83 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 log = logging.getLogger("nullspace.auth")
 
 _DUMMY_PASSWORD_HASH: str | None = None
+_MAX_GRACE_CHAIN_HOPS = 5
+_MAX_GRACE_ATTEMPTS = 3
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """Normalise a datetime to UTC; naive values (e.g. from SQLite) are treated as UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+async def _find_grace_head(
+    session: AsyncSession,
+    start_row: RefreshToken,
+    now: datetime,
+    grace_seconds: int,
+) -> RefreshToken | None:
+    """Follow replaced_by_jti up to 5 hops within the grace window to find a live head."""
+    grace_delta = timedelta(seconds=grace_seconds)
+    head = start_row
+    for _ in range(_MAX_GRACE_CHAIN_HOPS):
+        if head.revoked_at is None:
+            break
+        if (
+            head.replaced_by_jti is None
+            or ensure_utc(head.expires_at) <= now
+            or (now - ensure_utc(head.revoked_at)) > grace_delta
+        ):
+            return None
+        next_res = await session.execute(
+            select(RefreshToken)
+            .where(RefreshToken.jti == head.replaced_by_jti)
+            .execution_options(populate_existing=True)
+        )
+        next_row = next_res.scalar_one_or_none()
+        if next_row is None or next_row.user_id != start_row.user_id:
+            return None
+        head = next_row
+
+    if head.revoked_at is not None or ensure_utc(head.expires_at) <= now:
+        return None
+    return head
+
+
+async def _complete_rotation(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    revoked_jti: uuid.UUID,
+    access_minutes: int,
+    log_message: str,
+) -> TokenResponse:
+    """Issue a new access/refresh pair, link replaced_by_jti on revoked_jti, commit, and log."""
+    new_access_token = create_access_token(user_id)
+    new_refresh_token, new_jti, new_expires_at = create_refresh_token(user_id)
+
+    session.add(
+        RefreshToken(
+            jti=new_jti,
+            user_id=user_id,
+            expires_at=new_expires_at,
+        )
+    )
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.jti == revoked_jti)
+        .values(replaced_by_jti=new_jti)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+
+    log.info(log_message, user_id)
+    return TokenResponse(
+        access_token=new_access_token,
+        refresh_token=new_refresh_token,
+        token_type="bearer",
+        expires_in=access_minutes * 60,
+    )
 
 
 def _get_dummy_password_hash() -> str:
@@ -196,29 +273,12 @@ async def refresh(
     res = await session.execute(stmt)
 
     if res.rowcount == 1:
-        new_access_token = create_access_token(user_id)
-        new_refresh_token, new_jti, new_expires_at = create_refresh_token(user_id)
-
-        new_rt = RefreshToken(
-            jti=new_jti,
-            user_id=user_id,
-            expires_at=new_expires_at,
-        )
-        session.add(new_rt)
-
-        await session.execute(
-            update(RefreshToken)
-            .where(RefreshToken.jti == jti)
-            .values(replaced_by_jti=new_jti)
-        )
-        await session.commit()
-
-        log.info("token refreshed: user_id=%s", user_id)
-        return TokenResponse(
-            access_token=new_access_token,
-            refresh_token=new_refresh_token,
-            token_type="bearer",
-            expires_in=settings.jwt_access_minutes * 60,
+        return await _complete_rotation(
+            session,
+            user_id,
+            jti,
+            settings.jwt_access_minutes,
+            "token refreshed: user_id=%s",
         )
 
     # rowcount == 0: lookup row to diagnose reason
@@ -233,6 +293,53 @@ async def refresh(
         )
 
     if row.revoked_at is not None:
+        if settings.refresh_reuse_grace_seconds > 0:
+            attempt_row: RefreshToken | None = row
+            for attempt in range(_MAX_GRACE_ATTEMPTS):
+                if attempt > 0:
+                    now = datetime.now(UTC)
+                    session.expire_all()
+                    reread_res = await session.execute(
+                        select(RefreshToken)
+                        .where(RefreshToken.jti == jti)
+                        .execution_options(populate_existing=True)
+                    )
+                    attempt_row = reread_res.scalar_one_or_none()
+                    if attempt_row is None:
+                        break
+                head = await _find_grace_head(
+                    session,
+                    attempt_row,
+                    now,
+                    settings.refresh_reuse_grace_seconds,
+                )
+                if head is None:
+                    break
+                head_res = await session.execute(
+                    update(RefreshToken)
+                    .where(
+                        RefreshToken.jti == head.jti,
+                        RefreshToken.revoked_at.is_(None),
+                        RefreshToken.expires_at > now,
+                    )
+                    .values(revoked_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                if head_res.rowcount == 1:
+                    return await _complete_rotation(
+                        session,
+                        user_id,
+                        head.jti,
+                        settings.jwt_access_minutes,
+                        "refresh_grace_used user_id=%s",
+                    )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="refresh_busy",
+                    headers={"Retry-After": "1"},
+                )
+
         # Token reuse detected! Revoke all tokens for this user
         await session.execute(
             update(RefreshToken)
