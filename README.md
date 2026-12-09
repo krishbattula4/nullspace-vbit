@@ -51,6 +51,16 @@ cd backend && pytest
 cd frontend && npm run lint && npm run typecheck && npm test
 ```
 
+Integration check (the real client engine against the real backend, then a scan of the database and
+the server log for plaintext). Needs Node 22 or newer, which has a built-in WebSocket:
+
+```bash
+python scripts/integration_check.py                    # starts its own backend on a temporary database
+python scripts/integration_check.py --base-url http://localhost:8000     --postgres-dsn postgresql://nullspace:nullspace_dev_password@localhost:5432/nullspace     --compose-logs                                     # tests the running Docker stack and PostgreSQL
+```
+
+CI runs the second form on every push (job `docker-smoke`), starting the stack exactly as described above.
+
 ## Workflow
 
 See [docs/WORKFLOW.md](docs/WORKFLOW.md) and [docs/CONVENTIONS.md](docs/CONVENTIONS.md). Task IDs (P2.3 etc.) refer to the ClickUp list *Nullspace Build*.

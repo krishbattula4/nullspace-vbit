@@ -62,3 +62,42 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  docker-smoke:
+    # Follows the README: copy .env, docker compose up (PostgreSQL + backend with migrations),
+    # then runs the real client engine against it and scans PostgreSQL and the container log for
+    # plaintext. Non-blocking (continue-on-error) until it has passed on main a few times.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install asyncpg==0.30.0
+      - run: npm ci
+        working-directory: frontend
+      - name: Start the stack exactly as the README does
+        run: |
+          cp .env.example .env
+          docker compose up -d --build
+      - name: Integration check against the Docker stack and PostgreSQL
+        run: >
+          python scripts/integration_check.py
+          --base-url http://localhost:8000
+          --postgres-dsn postgresql://nullspace:nullspace_dev_password@localhost:5432/nullspace
+          --compose-logs
+      - name: Show container state and logs on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --no-color
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
