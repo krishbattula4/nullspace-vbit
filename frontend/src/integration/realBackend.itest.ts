@@ -357,4 +357,50 @@ describe("client engine against the real backend", () => {
     expect(alice.errors).toEqual([]);
     expect(bob.errors).toEqual([]);
   });
+
+  it("11. a retried refresh is not treated as theft", async () => {
+    const username = `grace_${Math.random().toString(36).slice(2, 9)}`;
+    const reg = await fetch(`${API}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: PASSWORD }),
+    });
+    expect(reg.status, await reg.clone().text()).toBe(201);
+
+    const login = await fetch(`${API}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: PASSWORD }),
+    });
+    expect(login.status, await login.clone().text()).toBe(200);
+    const { refresh_token: tokenA } = (await login.json()) as { refresh_token: string };
+
+    const first = await fetch(`${API}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: tokenA }),
+    });
+    expect(first.status, await first.clone().text()).toBe(200);
+
+    const retry = await fetch(`${API}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: tokenA }),
+    });
+    expect(retry.status, await retry.clone().text()).toBe(200);
+    const retryBody = (await retry.json()) as { access_token: string; refresh_token: string };
+
+    const followup = await fetch(`${API}/auth/refresh`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: retryBody.refresh_token }),
+    });
+    expect(followup.status, await followup.clone().text()).toBe(200);
+    const newest = (await followup.json()) as { access_token: string };
+
+    const me = await fetch(`${API}/auth/me`, {
+      headers: { Authorization: `Bearer ${newest.access_token}` },
+    });
+    expect(me.status, await me.clone().text()).toBe(200);
+  });
 });

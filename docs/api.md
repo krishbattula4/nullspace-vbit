@@ -150,7 +150,9 @@ Returned when username does not exist or password does not match.
 
 ### Rotate Refresh Token
 
-Rotates a single-use refresh token and issues a new access/refresh token pair.
+Rotates a single-use refresh token and issues a new access/refresh token pair (sliding 30-day refresh lifetime).
+
+If a recently rotated refresh token is presented again within the configured grace window (`REFRESH_REUSE_GRACE_SECONDS`, default 30 seconds), the server follows the `replaced_by_jti` chain (up to 5 hops) to the live head token, rotates from that live head, and returns `200 OK`. Tokens revoked via `/auth/logout` or reuse detection are never eligible for grace.
 
 - **Method**: `POST`
 - **Path**: `/auth/refresh`
@@ -160,7 +162,7 @@ Rotates a single-use refresh token and issues a new access/refresh token pair.
 
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
-| `refresh_token` | string | Yes | Valid HS256 refresh JWT | Current active refresh token. |
+| `refresh_token` | string | Yes | Valid HS256 refresh JWT | Current active refresh token (or one rotated within the grace window). |
 
 #### Request Example
 ```json
@@ -172,7 +174,7 @@ Rotates a single-use refresh token and issues a new access/refresh token pair.
 #### Responses
 
 ##### 200 OK
-Returned when refresh token rotation succeeds.
+Returned when refresh token rotation succeeds (including via the retry grace window).
 
 **Response Body**:
 ```json
@@ -188,12 +190,24 @@ Returned when refresh token rotation succeeds.
 Returned under the following conditions:
 - **`invalid_token`**: Token is malformed, has invalid signature, missing claims, algorithm other than `HS256`, or is not type `refresh`.
 - **`token_expired`**: The refresh token has passed its expiration time.
-- **`refresh_reuse_detected`**: An already-revoked refresh token was presented. The server treats this as theft, immediately revokes **all** refresh tokens belonging to the user, and returns this error.
+- **`refresh_reuse_detected`**: An already-revoked refresh token was presented outside the grace window (or was ineligible, e.g. revoked by logout or chain exceeded 5 hops). The server treats this as theft, immediately revokes **all** refresh tokens belonging to the user, and returns this error.
 
 **Example Response Body**:
 ```json
 {
   "detail": "refresh_reuse_detected"
+}
+```
+
+##### 503 Service Unavailable
+Returned when concurrent grace-window retries race for the live head token and lose all 3 atomic update attempts. No tokens are revoked; the client may retry after the suggested delay.
+
+- **Headers**: `Retry-After: 1`
+
+**Response Body**:
+```json
+{
+  "detail": "refresh_busy"
 }
 ```
 
@@ -722,5 +736,5 @@ Returned when authentication credentials are missing or invalid.
 2. **Byte Limit**: Inputs exceeding 72 UTF-8 bytes are rejected with validation errors rather than silently truncated.
 3. **Audit & Logging**: Registration and login events log user IDs only (`user registered: user_id=<uuid>`, `user logged in: user_id=<uuid>`). Passwords, hashes, and tokens are never written to log outputs or error messages.
 4. **JWT Security**: All tokens are signed with `HS256` using `settings.jwt_secret`. Algorithm `"none"` and non-whitelisted algorithms are strictly rejected.
-5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token triggers immediate cascade revocation of all active refresh tokens for that user.
+5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token outside the short retry grace window (or one revoked by logout) triggers immediate cascade revocation of all active refresh tokens for that user.
 6. **Timing Attack Mitigation**: Login requests for non-existent users compute a dummy bcrypt verification to maintain constant-time parity with invalid password attempts.

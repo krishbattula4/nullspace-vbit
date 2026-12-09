@@ -23,7 +23,15 @@ class Settings(BaseSettings):
     bcrypt_rounds: int = 12
     jwt_secret: str = "change-me"
     jwt_access_minutes: int = 15
-    jwt_refresh_days: int = 7
+    jwt_refresh_days: int = 30
+    refresh_reuse_grace_seconds: int = Field(
+        default=30,
+        ge=0,
+        description=(
+            "Grace window in seconds during which a recently rotated refresh token "
+            "can be retried; 0 disables the grace window."
+        ),
+    )
     cors_origins: str = "http://localhost:5173"
     media_dir: str = "./media"
     max_message_bytes: int = 65536

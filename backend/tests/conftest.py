@@ -1,6 +1,6 @@
 """Tests default to SQLite (aiosqlite) so no PostgreSQL is needed locally; CI sets DATABASE_URL."""
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 os.environ.setdefault("APP_ENV", "test")
@@ -12,8 +12,21 @@ import pytest  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
+from app.core.config import get_settings  # noqa: E402
 from app.core.db import Base, dispose_engine, get_engine, get_session_factory  # noqa: E402
 from app.main import app  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def disable_refresh_grace_by_default() -> Iterator[None]:
+    """Disable refresh reuse grace by default so existing reuse tests keep immediate revocation."""
+    settings = get_settings()
+    previous = settings.refresh_reuse_grace_seconds
+    settings.refresh_reuse_grace_seconds = 0
+    try:
+        yield
+    finally:
+        settings.refresh_reuse_grace_seconds = previous
 
 
 @pytest.fixture(autouse=True)
