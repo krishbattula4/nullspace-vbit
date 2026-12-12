@@ -1,0 +1,617 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
+import { MessageStore } from "../store/messageStore";
+import {
+  AUTH_REFRESH_LOCK_NAME,
+  REFRESH_TOKEN_STORAGE_KEY,
+  authFetch,
+  clearTokens,
+  getAccessToken,
+  getRefreshToken,
+  loginUser,
+  logoutUser,
+  refreshAccessToken,
+  setOfflineStateListener,
+  setTokens,
+} from "./auth";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("auth token management", () => {
+  let locationAssignSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    clearTokens();
+    localStorage.clear();
+    sessionStorage.clear();
+    document.cookie = "";
+    locationAssignSpy = vi.fn();
+    vi.stubGlobal("location", {
+      pathname: "/chat",
+      href: "http://localhost:5173/chat",
+      assign: locationAssignSpy,
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    clearTokens();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("stores the access token only in memory and refresh token in localStorage under nullspace.refresh", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonResponse({
+        access_token: "mem-access-token",
+        refresh_token: "persisted-refresh-token",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await loginUser("alice", "correct_horse_battery_staple");
+
+    expect(getAccessToken()).toBe("mem-access-token");
+    expect(getRefreshToken()).toBe("persisted-refresh-token");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("persisted-refresh-token");
+    expect(localStorage.length).toBe(1);
+    expect(sessionStorage.length).toBe(0);
+    expect(document.cookie).toBe("");
+
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key) {
+        expect(localStorage.getItem(key)).not.toContain("mem-access-token");
+      }
+    }
+  });
+
+  it("adds Authorization: Bearer <access_token> header in authFetch", async () => {
+    setTokens("access-123", "refresh-123");
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/auth/me", {
+      method: "GET",
+      headers: { "X-Custom": "yes" },
+    });
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toMatch(/\/auth\/me$/);
+    const headers = new Headers(init.headers);
+    expect(headers.get("Authorization")).toBe("Bearer access-123");
+    expect(headers.get("X-Custom")).toBe("yes");
+  });
+
+  it("refreshes on HTTP 401 token_expired and retries the original request exactly once", async () => {
+    setTokens("expired-access", "refresh-1");
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "fresh-access",
+          refresh_token: "refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ user_id: "u1", username: "alice" }, 200));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/auth/me");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ user_id: "u1", username: "alice" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/auth\/me$/);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/auth\/refresh$/);
+    expect(fetchMock.mock.calls[2][0]).toMatch(/\/auth\/me$/);
+
+    const retryHeaders = new Headers((fetchMock.mock.calls[2][1] as RequestInit).headers);
+    expect(retryHeaders.get("Authorization")).toBe("Bearer fresh-access");
+    expect(getAccessToken()).toBe("fresh-access");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("refresh-2");
+  });
+
+  it("never retries indefinitely when the retried request also returns 401 token_expired", async () => {
+    setTokens("expired-access", "refresh-1");
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "still-bad-access",
+          refresh_token: "refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/conversations");
+
+    expect(res.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(locationAssignSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears tokens and redirects to /login when refresh fails after token_expired", async () => {
+    setTokens("expired-access", "revoked-refresh");
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+      .mockResolvedValueOnce(jsonResponse({ detail: "refresh_reuse_detected" }, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/auth/me");
+
+    expect(res.status).toBe(401);
+    expect(getAccessToken()).toBeNull();
+    expect(getRefreshToken()).toBeNull();
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(locationAssignSpy).toHaveBeenCalledTimes(1);
+    expect(locationAssignSpy).toHaveBeenCalledWith("/login");
+  });
+
+  it("deduplicates five simultaneous refresh calls into one /auth/refresh request and clears shared promise afterwards", async () => {
+    setTokens("old-access", "refresh-single-use-1");
+
+    const firstRefreshDeferred = createDeferred<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => firstRefreshDeferred.promise)
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "access-3",
+          refresh_token: "refresh-single-use-3",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const concurrentCalls = [
+      refreshAccessToken(),
+      refreshAccessToken(),
+      refreshAccessToken(),
+      refreshAccessToken(),
+      refreshAccessToken(),
+    ];
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    firstRefreshDeferred.resolve(
+      jsonResponse({
+        access_token: "access-2",
+        refresh_token: "refresh-single-use-2",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+
+    const results = await Promise.all(concurrentCalls);
+    expect(results).toEqual(["access-2", "access-2", "access-2", "access-2", "access-2"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      refresh_token: "refresh-single-use-1",
+    });
+
+    // Shared promise was cleared after completion; next refresh uses the rotated refresh token.
+    const nextToken = await refreshAccessToken();
+    expect(nextToken).toBe("access-3");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toEqual({
+      refresh_token: "refresh-single-use-2",
+    });
+  });
+
+  it("clears local tokens during logout even if the server logout request fails", async () => {
+    setTokens("access-token", "refresh-token-to-revoke");
+
+    const fetchMock = vi.fn().mockRejectedValueOnce(new Error("network down"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(logoutUser()).resolves.toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/auth\/logout$/);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      refresh_token: "refresh-token-to-revoke",
+    });
+    expect(getAccessToken()).toBeNull();
+    expect(getRefreshToken()).toBeNull();
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+  });
+
+  it("stores refresh token in sessionStorage when keepSignedIn is false and preserves storage tier on refresh", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "session-access-1",
+          refresh_token: "session-refresh-1",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "session-access-2",
+          refresh_token: "session-refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await loginUser("alice", "correct_horse_battery_staple", false);
+
+    expect(getAccessToken()).toBe("session-access-1");
+    expect(getRefreshToken()).toBe("session-refresh-1");
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-refresh-1");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+
+    const newAccess = await refreshAccessToken();
+    expect(newAccess).toBe("session-access-2");
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-refresh-2");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+  });
+
+  it("only clears tokens on 401 with token_expired, invalid_token, or refresh_reuse_detected", async () => {
+    const terminalCodes = ["token_expired", "invalid_token", "refresh_reuse_detected"];
+    for (const code of terminalCodes) {
+      setTokens("acc", "ref", false);
+      const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ detail: code }, 401));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(refreshAccessToken()).rejects.toThrow();
+      expect(getAccessToken()).toBeNull();
+      expect(getRefreshToken()).toBeNull();
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+    }
+
+    // Non-terminal 401 detail must NOT clear tokens.
+    setTokens("acc-keep", "ref-keep", true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(jsonResponse({ detail: "temporarily_unavailable" }, 401)),
+    );
+    await expect(refreshAccessToken()).rejects.toThrow();
+    expect(getAccessToken()).toBe("acc-keep");
+    expect(getRefreshToken()).toBe("ref-keep");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("ref-keep");
+  });
+
+  it("preserves tokens and signals offline state on network errors and 5xx responses", async () => {
+    const offlineEvents: boolean[] = [];
+    const unsubscribe = setOfflineStateListener((offline) => {
+      offlineEvents.push(offline);
+    });
+
+    try {
+      setTokens("expired-access", "keep-refresh", true);
+
+      // 1. 503 during refresh in authFetch preserves tokens and does not redirect.
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ detail: "service_unavailable" }, 503));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(authFetch("/auth/me")).rejects.toMatchObject({ status: 503 });
+      expect(getAccessToken()).toBe("expired-access");
+      expect(getRefreshToken()).toBe("keep-refresh");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("keep-refresh");
+      expect(locationAssignSpy).not.toHaveBeenCalled();
+      expect(offlineEvents).toContain(true);
+
+      // 2. Network error during refresh preserves tokens and signals offline.
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")));
+      await expect(refreshAccessToken()).rejects.toMatchObject({
+        status: 0,
+        detail: "network_error",
+      });
+      expect(getRefreshToken()).toBe("keep-refresh");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("keep-refresh");
+      expect(locationAssignSpy).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("uses Web Locks API and re-reads the refresh token inside the lock", async () => {
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "pre-lock-stale-token");
+
+    const lockWaitDeferred = createDeferred<void>();
+    const locksRequestSpy = vi.fn(
+      async (name: string, callback: () => Promise<string>): Promise<string> => {
+        expect(name).toBe(AUTH_REFRESH_LOCK_NAME);
+        await lockWaitDeferred.promise;
+        return await callback();
+      },
+    );
+
+    vi.stubGlobal("navigator", {
+      locks: { request: locksRequestSpy },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonResponse({
+        access_token: "new-access",
+        refresh_token: "new-refresh",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const refreshPromise = refreshAccessToken();
+    expect(locksRequestSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Simulate another tab rotating the refresh token in storage before this tab acquires the lock.
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "rotated-by-other-tab");
+    lockWaitDeferred.resolve();
+
+    const result = await refreshPromise;
+    expect(result).toBe("new-access");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      refresh_token: "rotated-by-other-tab",
+    });
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("new-refresh");
+  });
+
+  it("does not repopulate tokens if logout occurs while refresh is in flight", async () => {
+    setTokens("old-access", "refresh-1", true);
+
+    const refreshDeferred = createDeferred<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => refreshDeferred.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pendingRefresh = refreshAccessToken();
+    await logoutUser();
+
+    refreshDeferred.resolve(
+      jsonResponse({
+        access_token: "stale-new-access",
+        refresh_token: "stale-new-refresh",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+
+    await expect(pendingRefresh).rejects.toThrow();
+    expect(getAccessToken()).toBeNull();
+    expect(getRefreshToken()).toBeNull();
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+  });
+
+  it("preserves IndexedDB signal and message encryption databases during logout", async () => {
+    const userId = `logout-preserve-${Date.now()}`;
+    const signalStore = new IndexedDBSignalStore(userId);
+    const messageStore = new MessageStore(userId);
+    const deleteDbSpy = vi.spyOn(indexedDB, "deleteDatabase");
+
+    try {
+      await signalStore.setLocalRegistrationId(4242);
+      await signalStore.storeSession("bob.1", "serialized-signal-session");
+      await messageStore.putMessage({
+        id: "msg-1",
+        conversationId: "conv-1",
+        senderId: userId,
+        createdAt: "2026-12-09T10:00:00.000Z",
+        status: "SENT",
+        currentVersion: 1,
+      });
+
+      setTokens("access-token", "refresh-token", true);
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("Network down")));
+
+      await logoutUser();
+
+      expect(getAccessToken()).toBeNull();
+      expect(getRefreshToken()).toBeNull();
+      expect(deleteDbSpy).not.toHaveBeenCalled();
+      expect(await signalStore.getLocalRegistrationId()).toBe(4242);
+      expect(await signalStore.loadSession("bob.1")).toBe("serialized-signal-session");
+      expect(await messageStore.getMessage("msg-1")).toMatchObject({ id: "msg-1" });
+    } finally {
+      deleteDbSpy.mockRestore();
+      await signalStore.wipe();
+      await messageStore.wipe();
+    }
+  });
+
+  it("keeps rotated access token in memory only and preserves sessionStorage across authFetch 401 refresh", async () => {
+    setTokens("expired-session-access", "session-refresh-1", false);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "rotated-mem-access",
+          refresh_token: "session-refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ ok: true }, 200));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/conversations");
+    expect(res.status).toBe(200);
+    expect(getAccessToken()).toBe("rotated-mem-access");
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-refresh-2");
+    expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).not.toContain("rotated-mem-access");
+    expect(document.cookie).toBe("");
+  });
+
+  it("does not clear tokens on non-terminal 401 or 403 responses in authFetch", async () => {
+    setTokens("acc-keep", "ref-keep", false);
+
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ detail: "not_authenticated" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ detail: "user_mismatch" }, 403)),
+    );
+
+    const r401 = await authFetch("/conversations");
+    expect(r401.status).toBe(401);
+    expect(getAccessToken()).toBe("acc-keep");
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("ref-keep");
+    expect(locationAssignSpy).not.toHaveBeenCalled();
+
+    const r403 = await authFetch("/keys/bundle");
+    expect(r403.status).toBe(403);
+    expect(getAccessToken()).toBe("acc-keep");
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("ref-keep");
+    expect(locationAssignSpy).not.toHaveBeenCalled();
+  });
+
+  it("skips refresh when another tab clears the refresh token while waiting for the Web Lock", async () => {
+    setTokens("stale-access", "pre-lock-token", true);
+
+    const lockWaitDeferred = createDeferred<void>();
+    const locksRequestSpy = vi.fn(
+      async (_name: string, callback: () => Promise<string>): Promise<string> => {
+        await lockWaitDeferred.promise;
+        return await callback();
+      },
+    );
+    vi.stubGlobal("navigator", { locks: { request: locksRequestSpy } });
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = refreshAccessToken();
+    // Simulate another tab logging out before this tab acquires the lock.
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+    lockWaitDeferred.resolve();
+
+    await expect(pending).rejects.toMatchObject({ status: 401, detail: "not_authenticated" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("ignores stale refresh errors and resets coalesced promise if logout and re-login happen mid-refresh", async () => {
+    const offlineEvents: boolean[] = [];
+    const unsubscribe = setOfflineStateListener((offline) => {
+      offlineEvents.push(offline);
+    });
+
+    try {
+      setTokens("old-access", "old-refresh", true);
+      const staleRefreshDeferred = createDeferred<Response>();
+
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(() => staleRefreshDeferred.promise)
+        .mockResolvedValueOnce(new Response(null, { status: 204 })) // logout
+        .mockResolvedValueOnce(
+          jsonResponse({
+            access_token: "new-login-access",
+            refresh_token: "new-login-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          }),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse({
+            access_token: "new-rotated-access",
+            refresh_token: "new-rotated-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const staleRefresh = refreshAccessToken();
+      await logoutUser();
+      await loginUser("alice", "correct_horse_battery_staple", true);
+
+      // New refresh must not coalesce onto the pre-logout refresh promise.
+      const freshAccess = await refreshAccessToken();
+      expect(freshAccess).toBe("new-rotated-access");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("new-rotated-refresh");
+
+      // Now the stale pre-logout refresh resolves with a terminal 401: must NOT clear new session.
+      offlineEvents.length = 0;
+      staleRefreshDeferred.resolve(jsonResponse({ detail: "invalid_token" }, 401));
+      await expect(staleRefresh).rejects.toMatchObject({
+        status: 401,
+        detail: "not_authenticated",
+      });
+
+      expect(getAccessToken()).toBe("new-rotated-access");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("new-rotated-refresh");
+      expect(offlineEvents).not.toContain(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("trims leading and trailing whitespace from username in loginUser", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonResponse({
+        access_token: "trimmed-access",
+        refresh_token: "trimmed-refresh",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await loginUser("  alice  ", "correct_horse_battery_staple", false);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      username: "alice",
+      password: "correct_horse_battery_staple",
+    });
+  });
+
+  it("clears local tokens during logout even if the server returns HTTP 500", async () => {
+    setTokens("access-500", "refresh-500", false);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ detail: "err" }, 500)));
+
+    await expect(logoutUser()).resolves.toBeUndefined();
+    expect(getAccessToken()).toBeNull();
+    expect(getRefreshToken()).toBeNull();
+    expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+  });
+});
