@@ -43,6 +43,8 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        # Browsers hide Retry-After from cross-origin pages unless it is exposed (429 countdown).
+        expose_headers=["Retry-After"],
         max_age=600,
     )
     app.add_middleware(SecurityHeadersMiddleware)
