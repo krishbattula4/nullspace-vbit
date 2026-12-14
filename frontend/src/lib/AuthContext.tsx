@@ -21,6 +21,7 @@ import {
   registerUser,
   setAuthFailureListener,
   setOfflineStateListener,
+  USER_ID_STORAGE_KEY,
   type AuthUser,
   type RegisterRequest,
 } from "./auth";
@@ -60,7 +61,7 @@ async function attemptSessionRestore(): Promise<RestoreResult> {
     const stillHasRefreshToken = Boolean(getRefreshToken());
     const isOfflineError =
       stillHasRefreshToken &&
-      (!(err instanceof AuthError) || err.status === 0 || err.status >= 500);
+      (!(err instanceof AuthError) || err.status === 0 || err.status === 429 || err.status >= 500);
     return { user: null, offline: isOfflineError };
   }
 }
@@ -73,9 +74,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const restorePromiseRef = useRef<Promise<RestoreResult> | null>(null);
   const sessionEpochRef = useRef(0);
 
+  const persistUserId = useCallback((userId: string | null) => {
+    try {
+      if (userId) window.localStorage.setItem(USER_ID_STORAGE_KEY, userId);
+      else window.localStorage.removeItem(USER_ID_STORAGE_KEY);
+    } catch {
+      // Authentication still works when browser storage is unavailable.
+    }
+  }, []);
+
   useEffect(() => {
     const unsubscribeFailure = setAuthFailureListener(() => {
       sessionEpochRef.current += 1;
+      persistUserId(null);
       setUser(null);
       setIsOffline(false);
     });
@@ -86,7 +97,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsubscribeFailure();
       unsubscribeOffline();
     };
-  }, []);
+  }, [persistUserId]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.storageArea !== window.localStorage || event.key !== USER_ID_STORAGE_KEY) return;
+      if (event.newValue === null) {
+        sessionEpochRef.current += 1;
+        clearTokens();
+        setUser(null);
+        setIsOffline(false);
+        setIsLoading(false);
+        if (globalThis.location.pathname !== "/login") globalThis.location.assign("/login");
+      } else {
+        if (event.oldValue !== event.newValue && (!user || event.newValue !== user.user_id)) {
+          globalThis.location.reload();
+        }
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [user]);
 
   useEffect(() => {
     let active = true;
@@ -99,6 +130,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void restorePromiseRef.current.then((result) => {
       if (!active || sessionEpochRef.current !== startEpoch) return;
       setUser(result.user);
+      if (result.user) persistUserId(result.user.user_id);
       setIsOffline(result.offline);
       setIsLoading(false);
     });
@@ -106,7 +138,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [persistUserId]);
 
   const retryConnection = useCallback(async (): Promise<void> => {
     const startEpoch = (sessionEpochRef.current += 1);
@@ -134,19 +166,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const result = await attemptSessionRestore();
     if (sessionEpochRef.current !== startEpoch) return;
     setUser(result.user);
+    if (result.user) persistUserId(result.user.user_id);
     setIsOffline(result.offline);
     setIsLoading(false);
-  }, [user]);
+  }, [user, persistUserId]);
 
   useEffect(() => {
     if (!isOffline || typeof window === "undefined") {
       return;
     }
-    const handleOnline = () => {
-      void retryConnection();
+    let active = true;
+    let delayMs = 1000;
+    let timer: ReturnType<typeof setTimeout>;
+    const retry = async () => {
+      await retryConnection();
+      if (!active) return;
+      timer = setTimeout(retry, delayMs);
+      delayMs = Math.min(delayMs * 2, 30000);
     };
+    const handleOnline = () => { delayMs = 1000; void retryConnection(); };
+    timer = setTimeout(retry, delayMs);
     window.addEventListener("online", handleOnline);
     return () => {
+      active = false;
+      clearTimeout(timer);
       window.removeEventListener("online", handleOnline);
     };
   }, [isOffline, retryConnection]);
@@ -161,6 +204,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw new AuthError("Session cleared during login", 401, "not_authenticated");
         }
         setUser(currentUser);
+        persistUserId(currentUser.user_id);
         setIsOffline(false);
         setIsLoading(false);
         return currentUser;
@@ -178,7 +222,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [],
+    [persistUserId],
   );
 
   const register = useCallback(
@@ -191,11 +235,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async (): Promise<void> => {
     sessionEpochRef.current += 1;
+    persistUserId(null);
     setUser(null);
     setIsOffline(false);
     setIsLoading(false);
     await logoutUser();
-  }, []);
+  }, [persistUserId]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

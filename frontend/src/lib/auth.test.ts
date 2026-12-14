@@ -50,6 +50,7 @@ describe("auth token management", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     clearTokens();
@@ -83,6 +84,23 @@ describe("auth token management", () => {
         expect(localStorage.getItem(key)).not.toContain("mem-access-token");
       }
     }
+  });
+
+  it("refreshes automatically 60 seconds before the access token expires", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ access_token: "short-access", refresh_token: "short-refresh", token_type: "bearer", expires_in: 62 }))
+      .mockResolvedValueOnce(jsonResponse({ access_token: "renewed-access", refresh_token: "renewed-refresh", token_type: "bearer", expires_in: 900 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await loginUser("alice", "password");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getAccessToken()).toBe("renewed-access");
   });
 
   it("adds Authorization: Bearer <access_token> header in authFetch", async () => {

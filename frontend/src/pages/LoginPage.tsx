@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { AuthError } from "../lib/auth";
 import { useAuth } from "../lib/AuthContext";
@@ -15,18 +15,38 @@ interface LoginErrors {
   form?: string;
 }
 
+const LAST_USERNAME_KEY = "nullspace.username";
+
+function getLastUsername(): string {
+  try { return window.localStorage.getItem(LAST_USERNAME_KEY) ?? ""; } catch { return ""; }
+}
+
 export function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(getLastUsername);
   const [password, setPassword] = useState("");
-  const [keepSignedIn, setKeepSignedIn] = useState(false);
+  const [keepSignedIn, setKeepSignedIn] = useState(true);
+  const [showPassword, setShowPassword] = useState(false);
+  const [retrySeconds, setRetrySeconds] = useState(0);
   const [errors, setErrors] = useState<LoginErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const destination = (location.state as LocationState | null)?.from?.pathname || "/chat";
+  const formError = retrySeconds > 0
+    ? `Too many attempts. Try again in ${retrySeconds} seconds`
+    : errors.form;
+
+  useEffect(() => {
+    if (retrySeconds <= 0) return;
+    const timer = window.setTimeout(() => {
+      setRetrySeconds((seconds) => Math.max(0, seconds - 1));
+      if (retrySeconds === 1) setErrors((previous) => ({ ...previous, form: undefined }));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [retrySeconds]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -50,9 +70,14 @@ export function LoginPage() {
 
     try {
       await login(trimmedUsername, password, keepSignedIn);
+      try { window.localStorage.setItem(LAST_USERNAME_KEY, trimmedUsername); } catch { /* ignore */ }
       navigate(destination, { replace: true });
     } catch (err) {
-      if (err instanceof AuthError && (err.status === 401 || err.detail === "invalid_credentials")) {
+      if (err instanceof AuthError && err.status === 429) {
+        const seconds = err.retryAfterSeconds ?? 30;
+        setRetrySeconds(seconds);
+        setErrors({ form: `Too many attempts. Try again in ${seconds} seconds` });
+      } else if (err instanceof AuthError && (err.status === 401 || err.detail === "invalid_credentials")) {
         setErrors({ form: "Invalid username or password." });
       } else if (err instanceof AuthError) {
         setErrors({ form: err.message || "Unable to log in. Please try again." });
@@ -70,9 +95,9 @@ export function LoginPage() {
       <p className="muted">Sign in to continue to your encrypted conversations.</p>
 
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
-        {errors.form && (
+        {formError && (
           <p className="form-error" role="alert">
-            {errors.form}
+            {formError}
           </p>
         )}
 
@@ -86,6 +111,7 @@ export function LoginPage() {
             value={username}
             onChange={(e) => {
               setUsername(e.target.value);
+              try { window.localStorage.setItem(LAST_USERNAME_KEY, e.target.value); } catch { /* ignore */ }
               if (errors.username) setErrors((prev) => ({ ...prev, username: undefined }));
             }}
             aria-invalid={Boolean(errors.username)}
@@ -104,7 +130,7 @@ export function LoginPage() {
           <input
             id="login-password"
             name="password"
-            type="password"
+            type={showPassword ? "text" : "password"}
             autoComplete="current-password"
             value={password}
             onChange={(e) => {
@@ -115,6 +141,9 @@ export function LoginPage() {
             aria-describedby={errors.password ? "login-password-error" : undefined}
             disabled={isSubmitting}
           />
+          <button type="button" className="btn-password-toggle" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword((visible) => !visible)}>
+            {showPassword ? "Hide" : "Show"}
+          </button>
           {errors.password && (
             <p id="login-password-error" className="field-error" role="alert">
               {errors.password}
@@ -134,8 +163,8 @@ export function LoginPage() {
           <label htmlFor="login-keep-signed-in">Keep me signed in</label>
         </div>
 
-        <button type="submit" className="btn-primary" disabled={isSubmitting}>
-          {isSubmitting ? "Logging in..." : "Log in"}
+        <button type="submit" className="btn-primary" disabled={isSubmitting || retrySeconds > 0}>
+          {isSubmitting ? "Logging in..." : retrySeconds > 0 ? `Try again in ${retrySeconds} seconds` : "Log in"}
         </button>
       </form>
 

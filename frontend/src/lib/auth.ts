@@ -1,4 +1,5 @@
 export const REFRESH_TOKEN_STORAGE_KEY = "nullspace.refresh";
+export const USER_ID_STORAGE_KEY = "nullspace.user";
 export const AUTH_REFRESH_LOCK_NAME = "nullspace-auth-refresh";
 export const TERMINAL_AUTH_ERROR_CODES = new Set([
   "token_expired",
@@ -33,12 +34,14 @@ export interface RegisterRequest {
 export class AuthError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number, detail = "") {
+  constructor(message: string, status: number, detail = "", retryAfterSeconds: number | null = null) {
     super(message);
     this.name = "AuthError";
     this.status = status;
     this.detail = detail;
+    this.retryAfterSeconds = retryAfterSeconds;
     Object.setPrototypeOf(this, AuthError.prototype);
   }
 }
@@ -55,6 +58,44 @@ let activeRefreshId = 0;
 let authFailureListener: (() => void) | null = null;
 let offlineListener: ((offline: boolean) => void) | null = null;
 let tokenEpoch = 0;
+let tokenRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+function handleTimedRefreshFailure(err: unknown): void {
+  notifyOffline(true);
+  if (err instanceof AuthError && isTerminalAuthError(err.status, err.detail)) {
+    clearTokens();
+    notifyOffline(false);
+    redirectToLogin();
+    return;
+  }
+  const retrySeconds = err instanceof AuthError && err.status === 429 ? err.retryAfterSeconds ?? 1 : 30;
+  if (tokenRefreshTimer !== null) clearTimeout(tokenRefreshTimer);
+  tokenRefreshTimer = setTimeout(() => {
+    tokenRefreshTimer = null;
+    void refreshAccessToken().catch(handleTimedRefreshFailure);
+  }, retrySeconds * 1000);
+}
+
+function scheduleTokenRefresh(expiresInSeconds: number): void {
+  if (tokenRefreshTimer !== null) clearTimeout(tokenRefreshTimer);
+  tokenRefreshTimer = setTimeout(() => {
+    tokenRefreshTimer = null;
+    void refreshAccessToken().catch(handleTimedRefreshFailure);
+  }, Math.max(0, expiresInSeconds - 60) * 1000);
+}
+
+function retryAfterSeconds(res: Response): number | null {
+  const value = res.headers.get("Retry-After");
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(1, Math.ceil(seconds));
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(1, Math.ceil((date - Date.now()) / 1000));
+}
+
+function tooManyAttemptsMessage(seconds: number | null): string {
+  return `Too many attempts. Try again in ${seconds ?? 30} seconds`;
+}
 
 function buildUrl(path: string): string {
   if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -118,6 +159,7 @@ export function setTokens(
   newAccessToken: string,
   newRefreshToken: string,
   keepSignedIn?: boolean,
+  expiresInSeconds = 900,
 ): void {
   const resolvedKind: RefreshStorageKind =
     keepSignedIn !== undefined
@@ -135,9 +177,12 @@ export function setTokens(
   const other = getStorageByKind(resolvedKind === "local" ? "session" : "local");
   other?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
   target?.setItem(REFRESH_TOKEN_STORAGE_KEY, newRefreshToken);
+  scheduleTokenRefresh(expiresInSeconds);
 }
 
 export function clearTokens(): void {
+  if (tokenRefreshTimer !== null) clearTimeout(tokenRefreshTimer);
+  tokenRefreshTimer = null;
   tokenEpoch += 1;
   refreshPromise = null;
   activeRefreshId = 0;
@@ -269,6 +314,7 @@ export async function refreshAccessToken(): Promise<string> {
 
     if (!res.ok) {
       const { detail, message } = await parseErrorResponse(res);
+      const retryAfter = res.status === 429 ? retryAfterSeconds(res) : null;
       clearPendingIfCurrent();
       if (tokenEpoch !== startEpoch) {
         throw new AuthError("Session cleared during token refresh", 401, "not_authenticated");
@@ -278,8 +324,10 @@ export async function refreshAccessToken(): Promise<string> {
         notifyOffline(false);
       } else if (res.status >= 500) {
         notifyOffline(true);
+      } else if (res.status === 429) {
+        notifyOffline(true);
       }
-      throw new AuthError(message || "Token refresh failed", res.status, detail);
+      throw new AuthError(res.status === 429 ? tooManyAttemptsMessage(retryAfter) : message || "Token refresh failed", res.status, detail, retryAfter);
     }
 
     let data: Partial<TokenPairResponse>;
@@ -310,7 +358,7 @@ export async function refreshAccessToken(): Promise<string> {
     }
 
     clearPendingIfCurrent();
-    setTokens(data.access_token, data.refresh_token, stored.storageKind === "local");
+    setTokens(data.access_token, data.refresh_token, stored.storageKind === "local", data.expires_in);
     notifyOffline(false);
     return data.access_token;
   }).finally(() => {
@@ -425,7 +473,8 @@ export async function registerUser(input: RegisterRequest): Promise<AuthUser> {
 
   if (!res.ok) {
     const { detail, message } = await parseErrorResponse(res);
-    throw new AuthError(message, res.status, detail);
+    const retryAfter = res.status === 429 ? retryAfterSeconds(res) : null;
+    throw new AuthError(res.status === 429 ? tooManyAttemptsMessage(retryAfter) : message, res.status, detail, retryAfter);
   }
 
   return (await res.json()) as AuthUser;
@@ -457,11 +506,12 @@ export async function loginUser(
 
   if (!res.ok) {
     const { detail, message } = await parseErrorResponse(res);
-    throw new AuthError(message, res.status, detail);
+    const retryAfter = res.status === 429 ? retryAfterSeconds(res) : null;
+    throw new AuthError(res.status === 429 ? tooManyAttemptsMessage(retryAfter) : message, res.status, detail, retryAfter);
   }
 
   const data = (await res.json()) as TokenPairResponse;
-  setTokens(data.access_token, data.refresh_token, keepSignedIn);
+  setTokens(data.access_token, data.refresh_token, keepSignedIn, data.expires_in);
   return data;
 }
 

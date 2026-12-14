@@ -2,12 +2,12 @@
 import "@testing-library/jest-dom/vitest";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useRoutes } from "react-router-dom";
 import { AuthProvider } from "../lib/AuthContext";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
-import { REFRESH_TOKEN_STORAGE_KEY, authFetch, clearTokens, getAccessToken } from "../lib/auth";
+import { REFRESH_TOKEN_STORAGE_KEY, USER_ID_STORAGE_KEY, authFetch, clearTokens, getAccessToken } from "../lib/auth";
 import { routes } from "../router";
 import { MessageStore } from "../store/messageStore";
 
@@ -81,6 +81,7 @@ describe("Authentication pages and protected routing", () => {
     clearTokens();
     localStorage.clear();
     sessionStorage.clear();
+    vi.useRealTimers();
   });
 
   describe("RegisterPage validation and flow", () => {
@@ -353,7 +354,7 @@ describe("Authentication pages and protected routing", () => {
       expect(screen.getByRole("button", { name: "Log in" })).toBeEnabled();
     });
 
-    it("uses autocomplete=username and autocomplete=current-password and defaults Keep me signed in to unchecked (sessionStorage)", async () => {
+    it("uses autocomplete fields and defaults Keep me signed in to checked", async () => {
       const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.endsWith("/health")) {
@@ -388,7 +389,7 @@ describe("Authentication pages and protected routing", () => {
 
       expect(usernameInput).toHaveAttribute("autocomplete", "username");
       expect(passwordInput).toHaveAttribute("autocomplete", "current-password");
-      expect(keepSignedInCheckbox.checked).toBe(false);
+      expect(keepSignedInCheckbox.checked).toBe(true);
 
       await user.type(usernameInput, "alice");
       await user.type(passwordInput, "correct_horse_battery_staple");
@@ -398,8 +399,115 @@ describe("Authentication pages and protected routing", () => {
         expect(getPathname()).toBe("/chat");
       });
       expect(getAccessToken()).toBe("session-login-access");
-      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-login-refresh");
-      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-login-refresh");
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+    });
+
+    it("shows Retry-After and disables login after HTTP 429", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/auth/login")) {
+          return new Response(JSON.stringify({ detail: "rate_limited" }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "9" },
+          });
+        }
+        if (String(input).endsWith("/health")) return jsonResponse({ status: "ok", db: "ok" });
+        throw new Error(`Unexpected fetch to ${input}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const user = userEvent.setup();
+      renderApp(["/login"]);
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "bad-password");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+      expect(await screen.findByText("Too many attempts. Try again in 9 seconds")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try again in 9 seconds" })).toBeDisabled();
+    });
+
+    it("keeps a rate-limited refresh temporary and retries without redirecting to login", async () => {
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "refresh-429");
+      let refreshAttempts = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/refresh")) {
+          refreshAttempts += 1;
+          if (refreshAttempts === 1) {
+            return new Response(JSON.stringify({ detail: "rate_limited" }), {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "1" },
+            });
+          }
+          return jsonResponse({ access_token: "recovered", refresh_token: "rotated", token_type: "bearer", expires_in: 900 });
+        }
+        if (url.endsWith("/auth/me")) return jsonResponse({ user_id: "user-a", username: "alice", display_name: "Alice", created_at: "now" });
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const { getPathname } = renderApp(["/chat"]);
+      expect(await screen.findByText("Offline, reconnecting")).toBeInTheDocument();
+      expect(getPathname()).toBe("/chat");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("refresh-429");
+      await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 1100)); });
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(getPathname()).toBe("/chat");
+      expect(refreshAttempts).toBe(2);
+    });
+
+    it("remembers only the username and toggles password visibility", async () => {
+      stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/login"]);
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "secret-password");
+      const password = screen.getByLabelText("Password") as HTMLInputElement;
+      expect(password.type).toBe("password");
+      await user.click(screen.getByRole("button", { name: "Show password" }));
+      expect(password.type).toBe("text");
+      expect(localStorage.getItem("nullspace.username")).toBe("alice");
+      expect(localStorage.getItem("nullspace.username")).not.toContain("secret-password");
+    });
+
+    it("stores the user id and reacts to cross-tab logout and account changes", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat", assign, reload });
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "restore-refresh");
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/refresh")) return jsonResponse({ access_token: "a", refresh_token: "b", token_type: "bearer", expires_in: 900 });
+        if (url.endsWith("/auth/me")) return jsonResponse({ user_id: "user-a", username: "alice", display_name: "Alice", created_at: "now" });
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBe("user-a");
+      window.dispatchEvent(new StorageEvent("storage", { key: USER_ID_STORAGE_KEY, oldValue: "user-a", newValue: null, storageArea: localStorage }));
+      expect(assign).toHaveBeenCalledWith("/login");
+      window.dispatchEvent(new StorageEvent("storage", { key: USER_ID_STORAGE_KEY, oldValue: "user-a", newValue: "user-b", storageArea: localStorage }));
+      expect(reload).toHaveBeenCalledOnce();
+    });
+
+    it("retries an offline session automatically after one second", async () => {
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "offline-refresh");
+      let refreshAttempts = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/refresh")) {
+          refreshAttempts += 1;
+          if (refreshAttempts === 1) return jsonResponse({ detail: "unavailable" }, 503);
+          return jsonResponse({ access_token: "recovered", refresh_token: "rotated", token_type: "bearer", expires_in: 900 });
+        }
+        if (url.endsWith("/auth/me")) return jsonResponse({ user_id: "user-a", username: "alice", display_name: "Alice", created_at: "now" });
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      renderApp(["/chat"]);
+      expect(await screen.findByText("Offline, reconnecting")).toBeInTheDocument();
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("offline-refresh");
+      await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 1100)); });
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(refreshAttempts).toBe(2);
     });
 
     it("stores refresh token in localStorage when Keep me signed in is checked", async () => {
@@ -431,7 +539,6 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      await user.click(screen.getByLabelText("Keep me signed in"));
       await user.type(screen.getByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
