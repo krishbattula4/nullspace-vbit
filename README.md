@@ -17,7 +17,7 @@ Team: Battula Sitanshu (crypto / client core), Boini Vineeth Simha (backend), Et
 
 ## Run it
 
-Prerequisites: Docker Desktop, Node 20+, Python 3.11+.
+Prerequisites: Docker Desktop, Node 22+, Python 3.11+.
 
 ```bash
 cp .env.example .env
