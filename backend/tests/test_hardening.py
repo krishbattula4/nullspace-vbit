@@ -839,3 +839,19 @@ async def test_hardening_logs_never_leak_tokens_or_passwords(
         for rec in caplog.records:
             assert secret not in rec.message
         assert secret not in caplog.text
+
+
+async def test_429_retry_after_is_readable_by_the_browser_app(
+    client: AsyncClient, enable_rate_limits: dict
+) -> None:
+    """Without Access-Control-Expose-Headers a page on another origin reads Retry-After as null."""
+    origin = get_settings().cors_origin_list[0]
+    body = {"username": "nobody_here", "password": "wrong-password-1"}
+    for _ in range(get_settings().rate_limit_login_ip_count + 1):
+        response = await client.post("/auth/login", json=body, headers={"Origin": origin})
+
+    assert response.status_code == 429
+    assert int(response.headers["retry-after"]) >= 1
+    assert response.headers["access-control-allow-origin"] == origin
+    exposed = response.headers.get("access-control-expose-headers", "")
+    assert "retry-after" in exposed.lower()
