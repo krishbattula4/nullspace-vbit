@@ -131,14 +131,25 @@ function getStorageByKind(kind: RefreshStorageKind): Storage | null {
   return kind === "local" ? getLocalStorage() : getSessionStorage();
 }
 
+// Marks a tab that signed in without "Keep me signed in". It stays after that session ends (and
+// across reloads), so the tab never falls back to, or clears, the login that other tabs share.
+export const SESSION_ONLY_TAB_KEY = "nullspace.session-only";
+
+function isSessionOnlyTab(): boolean {
+  return getSessionStorage()?.getItem(SESSION_ONLY_TAB_KEY) === "1";
+}
+
 function getRefreshTokenWithKind(): { token: string; storageKind: RefreshStorageKind } | null {
-  const localToken = getLocalStorage()?.getItem(REFRESH_TOKEN_STORAGE_KEY);
-  if (localToken) {
-    return { token: localToken, storageKind: "local" };
-  }
   const sessionToken = getSessionStorage()?.getItem(REFRESH_TOKEN_STORAGE_KEY);
   if (sessionToken) {
     return { token: sessionToken, storageKind: "session" };
+  }
+  if (isSessionOnlyTab()) {
+    return null;
+  }
+  const localToken = getLocalStorage()?.getItem(REFRESH_TOKEN_STORAGE_KEY);
+  if (localToken) {
+    return { token: localToken, storageKind: "local" };
   }
   return null;
 }
@@ -174,8 +185,12 @@ export function setTokens(
   accessToken = newAccessToken;
 
   const target = getStorageByKind(resolvedKind);
-  const other = getStorageByKind(resolvedKind === "local" ? "session" : "local");
-  other?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  if (resolvedKind === "local") {
+    getSessionStorage()?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+    getSessionStorage()?.removeItem(SESSION_ONLY_TAB_KEY);
+  } else {
+    getSessionStorage()?.setItem(SESSION_ONLY_TAB_KEY, "1");
+  }
   target?.setItem(REFRESH_TOKEN_STORAGE_KEY, newRefreshToken);
   scheduleTokenRefresh(expiresInSeconds);
 }
@@ -187,8 +202,13 @@ export function clearTokens(): void {
   refreshPromise = null;
   activeRefreshId = 0;
   accessToken = null;
-  getLocalStorage()?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
-  getSessionStorage()?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  const session = getSessionStorage();
+  if (session?.getItem(REFRESH_TOKEN_STORAGE_KEY)) {
+    session.setItem(SESSION_ONLY_TAB_KEY, "1");
+    session.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  } else if (!isSessionOnlyTab()) {
+    getLocalStorage()?.removeItem(REFRESH_TOKEN_STORAGE_KEY);
+  }
 }
 
 /** Registers a callback invoked when token refresh fails with a terminal 401 inside authFetch. */

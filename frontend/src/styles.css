@@ -112,6 +112,22 @@ body { margin: 0; background: #fff; }
   cursor: not-allowed;
 }
 
+.btn-password-toggle {
+  align-self: flex-start;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-password-toggle:hover {
+  background: #f8fafc;
+}
+
 .auth-footer {
   margin-top: 1rem;
   margin-bottom: 0;

@@ -999,5 +999,347 @@ describe("Authentication pages and protected routing", () => {
         expect(screen.queryByText("Offline, reconnecting")).not.toBeInTheDocument();
       });
     });
+
+    it("leaves nullspace.user unwritten after a session-only login or restore", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "session-login-access",
+            refresh_token: "session-login-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "session-restore-access",
+            refresh_token: "session-restore-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-session",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/login"]);
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByLabelText("Keep me signed in"));
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-login-refresh");
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBeNull();
+
+      cleanup();
+      clearTokens();
+      localStorage.clear();
+      sessionStorage.clear();
+      sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "session-restore-initial");
+
+      renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-restore-refresh");
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBeNull();
+    });
+
+    it("does not reload when a session-only tab receives a storage event for another user", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat", assign, reload });
+      sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "session-refresh-1");
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "session-access",
+            refresh_token: "session-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: "user-a",
+          newValue: "user-b",
+          storageArea: localStorage,
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: null,
+          newValue: "user-b",
+          storageArea: localStorage,
+        }),
+      );
+
+      expect(reload).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+    });
+
+    it("keeps a session-only tab logged in with its token on a nullspace.user removal event", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat", assign, reload });
+      sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "session-refresh-1");
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "session-access",
+            refresh_token: "session-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { getPathname } = renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: "other-persistent-user",
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+
+      expect(assign).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+      expect(getPathname()).toBe("/chat");
+      expect(getAccessToken()).toBe("session-access");
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("session-refresh-2");
+      expect(screen.getByTestId("authenticated-username")).toHaveTextContent("alice");
+    });
+
+    it("does not remove an existing nullspace.user when logging out from a session-only tab", async () => {
+      localStorage.setItem(USER_ID_STORAGE_KEY, "persistent-user");
+      sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "session-refresh-1");
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "session-access",
+            refresh_token: "session-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-session",
+            username: "bob",
+            display_name: "Bob",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        if (url.endsWith("/auth/logout")) {
+          return new Response(null, { status: 204 });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/chat"]);
+
+      await user.click(await screen.findByRole("button", { name: "Logout" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+      expect(getAccessToken()).toBeNull();
+      expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBe("persistent-user");
+    });
+
+    it("still logs out a persistent tab on removal, reloads on a different user, and reloads an anonymous tab on login", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat", assign, reload });
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "persistent-refresh-1");
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "persistent-access",
+            refresh_token: "persistent-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBe("user-a");
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: "user-a",
+          newValue: "user-b",
+          storageArea: localStorage,
+        }),
+      );
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: "user-a",
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+      expect(assign).toHaveBeenCalledWith("/login");
+      expect(getAccessToken()).toBeNull();
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+
+      // Anonymous tab picks up a new persistent login via storage event.
+      cleanup();
+      clearTokens();
+      localStorage.clear();
+      sessionStorage.clear();
+      reload.mockClear();
+      renderApp(["/login"]);
+      await screen.findByRole("heading", { name: "Log in" });
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: USER_ID_STORAGE_KEY,
+          oldValue: null,
+          newValue: "user-c",
+          storageArea: localStorage,
+        }),
+      );
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    it("removes nullspace.user when a persistent session is ended by the server with 401 refresh_reuse_detected", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat", assign, reload });
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "persistent-refresh-1");
+
+      let refreshCalls = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          refreshCalls += 1;
+          if (refreshCalls === 1) {
+            return jsonResponse({
+              access_token: "persistent-access",
+              refresh_token: "persistent-refresh-2",
+              token_type: "bearer",
+              expires_in: 900,
+            });
+          }
+          return jsonResponse({ detail: "refresh_reuse_detected" }, 401);
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        if (url.endsWith("/conversations")) {
+          return jsonResponse({ detail: "token_expired" }, 401);
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      renderApp(["/chat"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBe("user-a");
+
+      await act(async () => {
+        const res = await authFetch("/conversations");
+        expect(res.status).toBe(401);
+      });
+
+      expect(getAccessToken()).toBeNull();
+      expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBeNull();
+      expect(assign).toHaveBeenCalledWith("/login");
+    });
   });
 });

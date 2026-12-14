@@ -13,6 +13,7 @@ import {
   clearTokens,
   fetchCurrentUser,
   fetchCurrentUserDirect,
+  getRefreshStorageKind,
   getRefreshToken,
   isTerminalAuthError,
   loginUser,
@@ -23,6 +24,7 @@ import {
   setOfflineStateListener,
   USER_ID_STORAGE_KEY,
   type AuthUser,
+  type RefreshStorageKind,
   type RegisterRequest,
 } from "./auth";
 
@@ -40,6 +42,7 @@ export interface AuthContextValue {
 interface RestoreResult {
   user: AuthUser | null;
   offline: boolean;
+  storageKind: RefreshStorageKind | null;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -47,22 +50,26 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 async function attemptSessionRestore(): Promise<RestoreResult> {
   const refreshToken = getRefreshToken();
   if (!refreshToken) {
-    return { user: null, offline: false };
+    return { user: null, offline: false, storageKind: null };
   }
   try {
     const accessToken = await refreshAccessToken();
     const restored = await fetchCurrentUserDirect(accessToken);
-    return { user: restored, offline: false };
+    return { user: restored, offline: false, storageKind: getRefreshStorageKind() };
   } catch (err) {
     if (err instanceof AuthError && isTerminalAuthError(err.status, err.detail)) {
       clearTokens();
-      return { user: null, offline: false };
+      return { user: null, offline: false, storageKind: null };
     }
     const stillHasRefreshToken = Boolean(getRefreshToken());
     const isOfflineError =
       stillHasRefreshToken &&
       (!(err instanceof AuthError) || err.status === 0 || err.status === 429 || err.status >= 500);
-    return { user: null, offline: isOfflineError };
+    return {
+      user: null,
+      offline: isOfflineError,
+      storageKind: isOfflineError ? getRefreshStorageKind() : null,
+    };
   }
 }
 
@@ -73,6 +80,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Preserved across React 18 StrictMode double-mount so single-use refresh runs only once.
   const restorePromiseRef = useRef<Promise<RestoreResult> | null>(null);
   const sessionEpochRef = useRef(0);
+  // Tracked in a ref because clearTokens() removes the refresh token before authFailureListener runs.
+  const sessionKindRef = useRef<RefreshStorageKind | null>(getRefreshStorageKind());
 
   const persistUserId = useCallback((userId: string | null) => {
     try {
@@ -83,10 +92,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const applyRestoreResult = useCallback(
+    (result: RestoreResult) => {
+      const wasPersistent = sessionKindRef.current === "local";
+      sessionKindRef.current = result.storageKind;
+      setUser(result.user);
+      if (result.user && result.storageKind === "local") {
+        persistUserId(result.user.user_id);
+      } else if (!result.user && !result.offline && wasPersistent) {
+        persistUserId(null);
+      }
+      setIsOffline(result.offline);
+      setIsLoading(false);
+    },
+    [persistUserId],
+  );
+
   useEffect(() => {
     const unsubscribeFailure = setAuthFailureListener(() => {
       sessionEpochRef.current += 1;
-      persistUserId(null);
+      const wasPersistent = sessionKindRef.current === "local";
+      sessionKindRef.current = null;
+      if (wasPersistent) {
+        persistUserId(null);
+      }
       setUser(null);
       setIsOffline(false);
     });
@@ -102,8 +131,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage || event.key !== USER_ID_STORAGE_KEY) return;
+      if (sessionKindRef.current === "session") return;
       if (event.newValue === null) {
         sessionEpochRef.current += 1;
+        sessionKindRef.current = null;
         clearTokens();
         setUser(null);
         setIsOffline(false);
@@ -129,16 +160,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void restorePromiseRef.current.then((result) => {
       if (!active || sessionEpochRef.current !== startEpoch) return;
-      setUser(result.user);
-      if (result.user) persistUserId(result.user.user_id);
-      setIsOffline(result.offline);
-      setIsLoading(false);
+      applyRestoreResult(result);
     });
 
     return () => {
       active = false;
     };
-  }, [persistUserId]);
+  }, [applyRestoreResult]);
 
   const retryConnection = useCallback(async (): Promise<void> => {
     const startEpoch = (sessionEpochRef.current += 1);
@@ -157,6 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (!getRefreshToken()) {
+      sessionKindRef.current = null;
       setIsOffline(false);
       setIsLoading(false);
       return;
@@ -165,11 +194,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsLoading(true);
     const result = await attemptSessionRestore();
     if (sessionEpochRef.current !== startEpoch) return;
-    setUser(result.user);
-    if (result.user) persistUserId(result.user.user_id);
-    setIsOffline(result.offline);
-    setIsLoading(false);
-  }, [user, persistUserId]);
+    applyRestoreResult(result);
+  }, [user, applyRestoreResult]);
 
   useEffect(() => {
     if (!isOffline || typeof window === "undefined") {
@@ -198,13 +224,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (username: string, password: string, keepSignedIn = true): Promise<AuthUser> => {
       const startEpoch = (sessionEpochRef.current += 1);
       const tokens = await loginUser(username, password, keepSignedIn);
+      if (sessionEpochRef.current !== startEpoch) {
+        throw new AuthError("Session cleared during login", 401, "not_authenticated");
+      }
+      const storageKind: RefreshStorageKind = keepSignedIn ? "local" : "session";
+      sessionKindRef.current = storageKind;
       try {
         const currentUser = await fetchCurrentUserDirect(tokens.access_token);
         if (sessionEpochRef.current !== startEpoch) {
           throw new AuthError("Session cleared during login", 401, "not_authenticated");
         }
         setUser(currentUser);
-        persistUserId(currentUser.user_id);
+        if (storageKind === "local") {
+          persistUserId(currentUser.user_id);
+        }
         setIsOffline(false);
         setIsLoading(false);
         return currentUser;
@@ -215,6 +248,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           isTerminalAuthError(err.status, err.detail)
         ) {
           clearTokens();
+          const wasPersistent = sessionKindRef.current === "local";
+          sessionKindRef.current = null;
+          if (wasPersistent) {
+            persistUserId(null);
+          }
         }
         if (sessionEpochRef.current === startEpoch) {
           setUser(null);
@@ -235,7 +273,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async (): Promise<void> => {
     sessionEpochRef.current += 1;
-    persistUserId(null);
+    const wasPersistent = sessionKindRef.current === "local";
+    sessionKindRef.current = null;
+    if (wasPersistent) {
+      persistUserId(null);
+    }
     setUser(null);
     setIsOffline(false);
     setIsLoading(false);

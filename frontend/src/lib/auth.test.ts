@@ -633,3 +633,281 @@ describe("auth token management", () => {
     expect(sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
   });
 });
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+}
+
+describe("cross-tab session isolation", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    clearTokens();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  async function setupTwoTabs() {
+    const sharedLocalStorage = createMemoryStorage();
+    const sessionA = createMemoryStorage();
+    const sessionB = createMemoryStorage();
+    vi.stubGlobal("localStorage", sharedLocalStorage);
+
+    vi.stubGlobal("sessionStorage", sessionA);
+    vi.resetModules();
+    const tabA = await import("./auth");
+
+    vi.stubGlobal("sessionStorage", sessionB);
+    vi.resetModules();
+    const tabB = await import("./auth");
+
+    const runInTab = <T>(session: Storage, fn: () => T): T => {
+      vi.stubGlobal("sessionStorage", session);
+      return fn();
+    };
+
+    const cleanupTabs = () => {
+      runInTab(sessionA, () => tabA.clearTokens());
+      runInTab(sessionB, () => tabB.clearTokens());
+    };
+
+    return { sharedLocalStorage, sessionA, sessionB, tabA, tabB, runInTab, cleanupTabs };
+  }
+
+  it("refreshes a session-only tab with its own token after another tab signs in persistently", async () => {
+    const { sessionA, sessionB, tabA, tabB, runInTab, cleanupTabs } = await setupTwoTabs();
+    const refreshBodies: Array<{ refresh_token: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/login")) {
+        const body = JSON.parse(String(init?.body)) as { username: string };
+        return jsonResponse({
+          access_token: `${body.username}-access-1`,
+          refresh_token: `${body.username}-refresh-1`,
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (url.endsWith("/auth/refresh")) {
+        const body = JSON.parse(String(init?.body)) as { refresh_token: string };
+        refreshBodies.push(body);
+        return jsonResponse({
+          access_token: "alice-access-2",
+          refresh_token: "alice-refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await runInTab(sessionA, () => tabA.loginUser("alice", "correct_horse_battery_staple", false));
+      await runInTab(sessionB, () => tabB.loginUser("bob", "correct_horse_battery_staple", true));
+
+      const refreshedAccess = await runInTab(sessionA, () => tabA.refreshAccessToken());
+      expect(refreshedAccess).toBe("alice-access-2");
+      expect(refreshBodies).toEqual([{ refresh_token: "alice-refresh-1" }]);
+      expect(runInTab(sessionA, () => tabA.getAccessToken())).toBe("alice-access-2");
+      expect(runInTab(sessionA, () => tabA.getRefreshToken())).toBe("alice-refresh-2");
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  it("does not remove the other tab's localStorage token when a session-only tab refreshes", async () => {
+    const { sharedLocalStorage, sessionA, sessionB, tabA, tabB, runInTab, cleanupTabs } =
+      await setupTwoTabs();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/login")) {
+        const body = JSON.parse(String(init?.body)) as { username: string };
+        return jsonResponse({
+          access_token: `${body.username}-access-1`,
+          refresh_token: `${body.username}-refresh-1`,
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (url.endsWith("/auth/refresh")) {
+        return jsonResponse({
+          access_token: "alice-access-2",
+          refresh_token: "alice-refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await runInTab(sessionA, () => tabA.loginUser("alice", "correct_horse_battery_staple", false));
+      await runInTab(sessionB, () => tabB.loginUser("bob", "correct_horse_battery_staple", true));
+
+      await runInTab(sessionA, () => tabA.refreshAccessToken());
+
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh-1");
+      expect(sessionA.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("alice-refresh-2");
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  it("does not remove the other tab's localStorage token on session-only logout or clearTokens", async () => {
+    const { sharedLocalStorage, sessionA, sessionB, tabA, tabB, runInTab, cleanupTabs } =
+      await setupTwoTabs();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/login")) {
+        const body = JSON.parse(String(init?.body)) as { username: string };
+        return jsonResponse({
+          access_token: `${body.username}-access-1`,
+          refresh_token: `${body.username}-refresh-1`,
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (url.endsWith("/auth/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await runInTab(sessionA, () => tabA.loginUser("alice", "correct_horse_battery_staple", false));
+      await runInTab(sessionB, () => tabB.loginUser("bob", "correct_horse_battery_staple", true));
+
+      await runInTab(sessionA, () => tabA.logoutUser());
+      expect(sessionA.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh-1");
+
+      // Also verify clearTokens() directly when a session-only token is active.
+      runInTab(sessionA, () => tabA.setTokens("alice-access-2", "alice-refresh-2", false));
+      runInTab(sessionA, () => tabA.clearTokens());
+      expect(sessionA.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh-1");
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  it("still rotates and removes the localStorage token for a persistent session", async () => {
+    const { sharedLocalStorage, sessionB, tabB, runInTab, cleanupTabs } = await setupTwoTabs();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/auth/login")) {
+        return jsonResponse({
+          access_token: "bob-access-1",
+          refresh_token: "bob-refresh-1",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (url.endsWith("/auth/refresh")) {
+        return jsonResponse({
+          access_token: "bob-access-2",
+          refresh_token: "bob-refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        });
+      }
+      if (url.endsWith("/auth/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await runInTab(sessionB, () => tabB.loginUser("bob", "correct_horse_battery_staple", true));
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh-1");
+      expect(sessionB.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+
+      const refreshed = await runInTab(sessionB, () => tabB.refreshAccessToken());
+      expect(refreshed).toBe("bob-access-2");
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh-2");
+
+      await runInTab(sessionB, () => tabB.logoutUser());
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+      expect(runInTab(sessionB, () => tabB.getAccessToken())).toBeNull();
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  // Alice is session-only in tab A, Bob is persistent in tab B; then the server rejects Alice.
+  async function rejectedSessionTab() {
+    const tabs = await setupTwoTabs();
+    const { sessionA, sessionB, tabA, tabB, runInTab } = tabs;
+    const sent: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/auth/refresh")) {
+          sent.push((JSON.parse(String(init?.body)) as { refresh_token: string }).refresh_token);
+        }
+        return jsonResponse({ detail: "token_expired" }, 401);
+      }),
+    );
+    runInTab(sessionA, () => tabA.setTokens("alice-access", "alice-refresh", false));
+    runInTab(sessionB, () => tabB.setTokens("bob-access", "bob-refresh", true));
+    await expect(runInTab(sessionA, () => tabA.refreshAccessToken())).rejects.toThrow();
+    return { ...tabs, sent };
+  }
+
+  it("keeps the other tab's login when a rejected session-only tab is cleared twice", async () => {
+    const { sharedLocalStorage, sessionA, tabA, runInTab, cleanupTabs } = await rejectedSessionTab();
+    try {
+      runInTab(sessionA, () => tabA.clearTokens());
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("bob-refresh");
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  it("never falls back to the other user's token after a session-only tab loses its session", async () => {
+    const { sessionA, tabA, runInTab, sent, cleanupTabs } = await rejectedSessionTab();
+    try {
+      expect(runInTab(sessionA, () => tabA.getRefreshToken())).toBeNull();
+      await expect(runInTab(sessionA, () => tabA.refreshAccessToken())).rejects.toThrow();
+      expect(sent).toEqual(["alice-refresh"]);
+    } finally {
+      cleanupTabs();
+    }
+  });
+
+  it("lets a former session-only tab sign in persistently afterwards", async () => {
+    const { sharedLocalStorage, sessionA, tabA, runInTab, cleanupTabs } = await rejectedSessionTab();
+    try {
+      runInTab(sessionA, () => tabA.setTokens("carol-access", "carol-refresh", true));
+      expect(runInTab(sessionA, () => tabA.getRefreshToken())).toBe("carol-refresh");
+      runInTab(sessionA, () => tabA.clearTokens());
+      expect(sharedLocalStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
+    } finally {
+      cleanupTabs();
+    }
+  });
+});
