@@ -1,8 +1,5 @@
-import { syncConversationHistory, type SyncConversationHistoryResult } from "../crypto/historySync";
-import type { SecureMessenger } from "../crypto/secureMessaging";
-import { MessageStore } from "../store/messageStore";
 import { WS_URL } from "./api";
-import { authFetch as defaultAuthFetch, getAccessToken, refreshAccessToken } from "./auth";
+import { getAccessToken, getRefreshToken, refreshAccessToken } from "./auth";
 import {
   MAX_BODY_BYTES,
   ProtocolError,
@@ -28,6 +25,7 @@ import {
 export const MAX_WIRE_FRAME_BYTES = MAX_BODY_BYTES;
 export const RECONNECT_BASE_DELAY_MS = 500;
 export const RECONNECT_MAX_DELAY_MS = 8000;
+export const DEAD_CONNECTION_TIMEOUT_MS = 70_000;
 
 export const WS_CLOSE_AUTH_FAILED = 4401;
 export const WS_CLOSE_HEARTBEAT_TIMEOUT = 4408;
@@ -57,17 +55,6 @@ export interface WsClientErrorEvent {
   error?: unknown;
 }
 
-export interface ConversationSyncEntry {
-  conversationId: string;
-  peerId: string;
-  sync: SyncConversationHistoryResult;
-}
-
-export interface HistorySyncedEvent {
-  userId: string;
-  results: ConversationSyncEntry[];
-}
-
 export interface WsEventMap {
   MESSAGE: ServerMessageFrame;
   ACK: ServerAckFrame;
@@ -83,7 +70,6 @@ export interface WsEventMap {
   status: WsConnectionStatus;
   auth_ok: AuthOkFrame;
   auth_failed: AuthFailedEvent;
-  history_synced: HistorySyncedEvent;
   error: WsClientErrorEvent;
 }
 
@@ -117,35 +103,11 @@ export interface WebSocketConstructor {
   readonly CLOSED?: number;
 }
 
-export interface ConversationSyncTarget {
-  conversationId: string;
-  peerId: string;
-}
-
-interface RawConversationResponse {
-  id?: unknown;
-  user_a_id?: unknown;
-  user_b_id?: unknown;
-  peer?: {
-    user_id?: unknown;
-  } | null;
-  conversationId?: unknown;
-  peerId?: unknown;
-}
-
-export type ConversationSourceItem = ConversationSyncTarget | RawConversationResponse;
-
 export interface WsClientOptions {
   url?: string;
   getToken?: () => string | null | Promise<string | null>;
   WebSocketImpl?: WebSocketConstructor;
   random?: () => number;
-  messenger?: SecureMessenger;
-  messages?: MessageStore;
-  authFetch?: (path: string, init?: RequestInit) => Promise<Response>;
-  getConversations?: () =>
-    | Promise<readonly ConversationSourceItem[]>
-    | readonly ConversationSourceItem[];
 }
 
 export interface WsClient {
@@ -153,7 +115,6 @@ export interface WsClient {
   disconnect(): void;
   dispose(): void;
   send(frame: ClientFrame): void;
-  setMessenger(messenger: SecureMessenger | null, messages?: MessageStore | null): void;
   isAuthenticated(): boolean;
   isDisposed(): boolean;
   getStatus(): WsConnectionStatus;
@@ -176,45 +137,10 @@ function clampUnitInterval(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-function extractConversationTarget(
-  item: ConversationSourceItem,
-  currentUserId: string,
-): ConversationSyncTarget | null {
-  if (!item || typeof item !== "object") {
-    return null;
-  }
-
-  const raw = item as RawConversationResponse;
-  if (typeof raw.conversationId === "string" && typeof raw.peerId === "string") {
-    return { conversationId: raw.conversationId, peerId: raw.peerId };
-  }
-
-  if (typeof raw.id !== "string") {
-    return null;
-  }
-
-  if (raw.peer && typeof raw.peer.user_id === "string") {
-    return { conversationId: raw.id, peerId: raw.peer.user_id };
-  }
-
-  if (typeof raw.user_a_id === "string" && typeof raw.user_b_id === "string") {
-    const peerId = raw.user_a_id === currentUserId ? raw.user_b_id : raw.user_a_id;
-    return { conversationId: raw.id, peerId };
-  }
-
-  return null;
-}
-
 export function createWsClient(options: WsClientOptions = {}): WsClient {
   const endpointUrl = options.url ?? resolveDefaultWsUrl();
   const getToken = options.getToken ?? getAccessToken;
   const random = options.random ?? Math.random;
-  const resolvedAuthFetch = options.authFetch ?? defaultAuthFetch;
-  const getConversations = options.getConversations;
-
-  let activeMessenger: SecureMessenger | null = options.messenger ?? null;
-  let activeMessages: MessageStore | null = options.messages ?? null;
-  let ownedMessageStore: MessageStore | null = null;
 
   let activeSocket: WebSocketLike | null = null;
   let status: WsConnectionStatus = "disconnected";
@@ -228,10 +154,9 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
   let lastFailedAuthToken: string | null = null;
   let pendingRefreshedToken: string | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let deadConnectionTimer: ReturnType<typeof setTimeout> | null = null;
 
   let connectionGeneration = 0;
-  let authGeneration = 0;
-  let frameChain: Promise<void> = Promise.resolve();
 
   const listeners: { [K in WsEventName]?: Set<WsEventHandler<K>> } = {};
 
@@ -294,6 +219,28 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
     }
   }
 
+  function clearDeadConnectionTimer(): void {
+    if (deadConnectionTimer !== null) {
+      clearTimeout(deadConnectionTimer);
+      deadConnectionTimer = null;
+    }
+  }
+
+  function resetDeadConnectionTimer(socket: WebSocketLike, connGen: number): void {
+    clearDeadConnectionTimer();
+    if (disposed || manualDisconnect || socket !== activeSocket || connGen !== connectionGeneration) {
+      return;
+    }
+    deadConnectionTimer = setTimeout(() => {
+      deadConnectionTimer = null;
+      if (disposed || manualDisconnect || socket !== activeSocket || connGen !== connectionGeneration) {
+        return;
+      }
+      closeActiveSocket(WS_CLOSE_NORMAL, "dead_connection");
+      scheduleReconnect();
+    }, DEAD_CONNECTION_TIMEOUT_MS);
+  }
+
   function detachSocket(socket: WebSocketLike): void {
     socket.onopen = null;
     socket.onmessage = null;
@@ -302,6 +249,7 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
   }
 
   function closeActiveSocket(code: number, reason: string): void {
+    clearDeadConnectionTimer();
     const socket = activeSocket;
     activeSocket = null;
     authenticated = false;
@@ -357,105 +305,6 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
     emit("auth_failed", { reason, code, error });
   }
 
-  async function fetchConversationTargets(userId: string): Promise<ConversationSyncTarget[]> {
-    if (getConversations) {
-      const items = await getConversations();
-      return items
-        .map((item) => extractConversationTarget(item, userId))
-        .filter((target): target is ConversationSyncTarget => target !== null);
-    }
-
-    const res = await resolvedAuthFetch("/conversations", { method: "GET" });
-    if (!res.ok) {
-      console.warn(`[wsClient] Failed to fetch conversations for sync: HTTP ${res.status}`);
-      return [];
-    }
-
-    const payload: unknown = await res.json();
-    if (!Array.isArray(payload)) {
-      console.warn("[wsClient] Unexpected /conversations response shape; expected array");
-      return [];
-    }
-
-    return payload
-      .map((item) => extractConversationTarget(item as ConversationSourceItem, userId))
-      .filter((target): target is ConversationSyncTarget => target !== null);
-  }
-
-  function resolveMessageStoreForSync(userId: string): MessageStore {
-    if (activeMessages) {
-      return activeMessages;
-    }
-    if (ownedMessageStore && ownedMessageStore.userId === userId) {
-      return ownedMessageStore;
-    }
-    if (ownedMessageStore) {
-      ownedMessageStore.close();
-      ownedMessageStore = null;
-    }
-    ownedMessageStore = new MessageStore(userId);
-    return ownedMessageStore;
-  }
-
-  async function synchronizeHistory(userId: string, gen: number): Promise<void> {
-    if (!activeMessenger) {
-      return;
-    }
-
-    let targets: ConversationSyncTarget[];
-    try {
-      targets = await fetchConversationTargets(userId);
-    } catch (err) {
-      console.warn("[wsClient] Conversation list fetch failed during history sync", err);
-      return;
-    }
-
-    if (disposed || gen !== authGeneration) {
-      return;
-    }
-
-    const messagesStore = resolveMessageStoreForSync(userId);
-    const results: ConversationSyncEntry[] = [];
-
-    for (const target of targets) {
-      if (disposed || gen !== authGeneration || !activeMessenger) {
-        return;
-      }
-
-      let sync: SyncConversationHistoryResult;
-      try {
-        sync = await syncConversationHistory({
-          messenger: activeMessenger,
-          messages: messagesStore,
-          conversationId: target.conversationId,
-          peerId: target.peerId,
-          authFetch: resolvedAuthFetch,
-        });
-      } catch (err) {
-        sync = {
-          status: "skipped",
-          reason: err instanceof Error ? err.message : String(err),
-        };
-      }
-
-      if (sync.status === "skipped") {
-        console.warn(
-          `[wsClient] Skipped history sync for conversation ${target.conversationId}: ${sync.reason}`,
-        );
-      }
-
-      results.push({
-        conversationId: target.conversationId,
-        peerId: target.peerId,
-        sync,
-      });
-    }
-
-    if (!disposed && gen === authGeneration) {
-      emit("history_synced", { userId, results });
-    }
-  }
-
   function dispatchApplicationFrame(frame: ServerFrame): void {
     switch (frame.type) {
       case "MESSAGE":
@@ -492,33 +341,6 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
     emit("frame", frame);
   }
 
-  function enqueueServerFrame(frame: ServerFrame): void {
-    frameChain = frameChain
-      .then(async () => {
-        if (disposed) {
-          return;
-        }
-        if (activeMessenger) {
-          try {
-            await activeMessenger.onServerFrame(frame);
-          } catch (err) {
-            console.error("[wsClient] SecureMessenger failed to process server frame", err);
-            emit("error", {
-              code: "messenger_error",
-              message: err instanceof Error ? err.message : String(err),
-              error: err,
-            });
-          }
-        }
-        if (!disposed) {
-          dispatchApplicationFrame(frame);
-        }
-      })
-      .catch((err) => {
-        console.error("[wsClient] Unexpected error in sequential frame chain", err);
-      });
-  }
-
   async function handleAuthClose4401(reason: string, connGen: number): Promise<void> {
     if (reason === "session_revoked") {
       failAuthentication("session_revoked", WS_CLOSE_AUTH_FAILED);
@@ -530,20 +352,26 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       return;
     }
 
-    authRetryCount += 1;
+    setStatus("reconnecting");
 
     try {
       const refreshed = await refreshAccessToken();
       if (disposed || manualDisconnect || connGen !== connectionGeneration) {
         return;
       }
+      authRetryCount += 1;
       pendingRefreshedToken = refreshed;
       openSocket();
     } catch (err) {
       if (disposed || manualDisconnect || connGen !== connectionGeneration) {
         return;
       }
-      failAuthentication("refresh_failed", WS_CLOSE_AUTH_FAILED, err);
+      if (getRefreshToken() === null) {
+        failAuthentication("refresh_failed", WS_CLOSE_AUTH_FAILED, err);
+        return;
+      }
+      closeActiveSocket(WS_CLOSE_NORMAL, "refresh_retry");
+      scheduleReconnect();
     }
   }
 
@@ -563,6 +391,7 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
     }
 
     clearReconnectTimer();
+    clearDeadConnectionTimer();
     const connGen = (connectionGeneration += 1);
     authenticated = false;
     setStatus("connecting");
@@ -577,6 +406,7 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       }
 
       setStatus("authenticating");
+      resetDeadConnectionTimer(socket, connGen);
 
       void (async () => {
         let token: string | null = null;
@@ -604,14 +434,22 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
             failAuthentication("missing_token");
             return;
           }
-          authRetryCount += 1;
           try {
             token = await refreshAccessToken();
+            if (disposed || manualDisconnect || socket !== activeSocket || connGen !== connectionGeneration) {
+              return;
+            }
+            authRetryCount += 1;
           } catch (err) {
             if (disposed || manualDisconnect || socket !== activeSocket || connGen !== connectionGeneration) {
               return;
             }
-            failAuthentication("missing_token", undefined, err);
+            if (getRefreshToken() === null) {
+              failAuthentication("missing_token", undefined, err);
+              return;
+            }
+            closeActiveSocket(WS_CLOSE_NORMAL, "refresh_retry");
+            scheduleReconnect();
             return;
           }
         }
@@ -645,6 +483,8 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
         return;
       }
 
+      resetDeadConnectionTimer(socket, connGen);
+
       if (typeof event.data !== "string") {
         console.warn("[wsClient] Ignoring non-text WebSocket frame");
         return;
@@ -665,10 +505,8 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
         authRetryCount = 0;
         lastFailedAuthToken = null;
         pendingRefreshedToken = null;
-        const currentAuthGen = (authGeneration += 1);
         setStatus("authenticated");
         emit("auth_ok", parsed);
-        void synchronizeHistory(parsed.user_id, currentAuthGen);
         return;
       }
 
@@ -693,7 +531,7 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
         return;
       }
 
-      enqueueServerFrame(parsed);
+      dispatchApplicationFrame(parsed);
     };
 
     socket.onerror = (event: unknown) => {
@@ -712,6 +550,7 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
         return;
       }
 
+      clearDeadConnectionTimer();
       detachSocket(socket);
       activeSocket = null;
       authenticated = false;
@@ -725,6 +564,10 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       const reason = typeof event?.reason === "string" ? event.reason : "";
 
       if (code === WS_CLOSE_AUTH_FAILED) {
+        if (reason === "auth_timeout") {
+          scheduleReconnect();
+          return;
+        }
         lastFailedAuthToken = sentAuthToken;
         void handleAuthClose4401(reason, connGen);
         return;
@@ -778,8 +621,8 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       }
       manualDisconnect = true;
       connectionGeneration += 1;
-      authGeneration += 1;
       clearReconnectTimer();
+      clearDeadConnectionTimer();
       authRetryCount = 0;
       lastFailedAuthToken = null;
       pendingRefreshedToken = null;
@@ -794,16 +637,11 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       disposed = true;
       manualDisconnect = true;
       connectionGeneration += 1;
-      authGeneration += 1;
       clearReconnectTimer();
+      clearDeadConnectionTimer();
       closeActiveSocket(WS_CLOSE_NORMAL, "client_disposed");
       status = "disconnected";
       currentUserId = null;
-
-      if (ownedMessageStore) {
-        ownedMessageStore.close();
-        ownedMessageStore = null;
-      }
 
       for (const key of Object.keys(listeners) as WsEventName[]) {
         listeners[key]?.clear();
@@ -837,13 +675,6 @@ export function createWsClient(options: WsClientOptions = {}): WsClient {
       }
 
       activeSocket.send(encoded);
-    },
-
-    setMessenger(messenger: SecureMessenger | null, messages?: MessageStore | null): void {
-      activeMessenger = messenger;
-      if (messages !== undefined) {
-        activeMessages = messages;
-      }
     },
 
     isAuthenticated(): boolean {

@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { InMemoryBundleProvider } from "../crypto/bundleProvider";
-import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
-import { provisionKeys } from "../crypto/provision";
-import { SecureMessenger } from "../crypto/secureMessaging";
-import { SessionManager } from "../crypto/session";
-import { decodeMessagePayload } from "../crypto/messagePayload";
-import { MessageStore } from "../store/messageStore";
-import { FakeHistoryServer } from "../test/fakeHistoryServer";
-import { monotonicIso } from "../test/monotonicClock";
-import { clearTokens, getAccessToken, setTokens } from "./auth";
+import {
+  AuthError,
+  REFRESH_TOKEN_STORAGE_KEY,
+  clearTokens,
+  getAccessToken,
+  getRefreshToken,
+  setTokens,
+} from "./auth";
 import {
   MAX_BODY_BYTES,
   PROTOCOL_VERSION,
@@ -27,6 +25,7 @@ import {
   type ServerTypingFrame,
 } from "./protocol";
 import {
+  DEAD_CONNECTION_TIMEOUT_MS,
   MAX_WIRE_FRAME_BYTES,
   createWsClient,
   type WebSocketCloseEventLike,
@@ -39,7 +38,6 @@ const USER_ALICE = "11111111-1111-1111-1111-111111111111";
 const USER_BOB = "22222222-2222-2222-2222-222222222222";
 const CONV_ID = "33333333-3333-3333-3333-333333333333";
 const MSG_ID_1 = "44444444-4444-4444-4444-444444444444";
-const MSG_ID_2 = "55555555-5555-5555-5555-555555555555";
 const CLIENT_MSG_ID = "66666666-6666-6666-6666-666666666666";
 
 class FakeWebSocket implements WebSocketLike {
@@ -151,7 +149,6 @@ async function openAndAuth(
 
 describe("WebSocket Client (P2.5)", () => {
   const clientsToDispose: WsClient[] = [];
-  const storesToWipe: Array<{ wipe: () => Promise<void> }> = [];
 
   function trackClient(client: WsClient): WsClient {
     clientsToDispose.push(client);
@@ -168,9 +165,6 @@ describe("WebSocket Client (P2.5)", () => {
   afterEach(async () => {
     for (const c of clientsToDispose.splice(0)) {
       c.dispose();
-    }
-    for (const s of storesToWipe.splice(0)) {
-      await s.wipe();
     }
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -273,9 +267,6 @@ describe("WebSocket Client (P2.5)", () => {
   });
 
   it("replies to server PING with PONG control frame and ignores heartbeats as app events", async () => {
-    const messengerMock = {
-      onServerFrame: vi.fn(),
-    } as unknown as SecureMessenger;
     const anyFrames: unknown[] = [];
 
     const client = trackClient(
@@ -283,8 +274,6 @@ describe("WebSocket Client (P2.5)", () => {
         url: "ws://localhost:8000/ws",
         getToken: () => "tok",
         WebSocketImpl: FakeWebSocket,
-        messenger: messengerMock,
-        getConversations: () => [],
       }),
     );
     client.on("frame", (f) => anyFrames.push(f));
@@ -302,7 +291,6 @@ describe("WebSocket Client (P2.5)", () => {
     expect(pong).toEqual({ type: "PONG" });
     expect("v" in pong).toBe(false);
 
-    expect(messengerMock.onServerFrame).not.toHaveBeenCalled();
     expect(anyFrames).toHaveLength(0);
   });
 
@@ -753,7 +741,6 @@ describe("WebSocket Client (P2.5)", () => {
 
   it("logs and ignores malformed, non-text, unversioned, or unknown incoming frames safely", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const onServerFrame = vi.fn();
     const receivedFrames: unknown[] = [];
 
     const client = trackClient(
@@ -761,8 +748,6 @@ describe("WebSocket Client (P2.5)", () => {
         url: "ws://localhost:8000/ws",
         getToken: () => "tok",
         WebSocketImpl: FakeWebSocket,
-        messenger: { onServerFrame } as unknown as SecureMessenger,
-        getConversations: () => [],
       }),
     );
     client.on("frame", (f) => receivedFrames.push(f));
@@ -787,139 +772,425 @@ describe("WebSocket Client (P2.5)", () => {
       user_id: USER_BOB,
     };
     ws.receiveJson(validFrame);
-    await flushMicrotasks(15);
+    await flushMicrotasks();
 
     expect(warnSpy).toHaveBeenCalled();
-    expect(onServerFrame).toHaveBeenCalledTimes(1);
-    expect(onServerFrame).toHaveBeenCalledWith(validFrame);
     expect(receivedFrames).toEqual([validFrame]);
     expect(client.isAuthenticated()).toBe(true);
   });
 
-  it("processes incoming application frames sequentially in arrival order via promise chain", async () => {
-    const events: string[] = [];
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
+  it("4401 and refresh throws a TypeError: sets status reconnecting, emits no auth_failed, reconnects, and succeeds once fetch works again", async () => {
+    vi.useFakeTimers();
+    setTokens("expired-access", "refresh-1");
+
+    let rejectFirstFetch!: (err: unknown) => void;
+    const firstFetchPromise = new Promise<Response>((_resolve, reject) => {
+      rejectFirstFetch = reject;
     });
+    const fetchMock = vi.fn().mockReturnValueOnce(firstFetchPromise);
+    vi.stubGlobal("fetch", fetchMock);
 
-    const messengerMock = {
-      onServerFrame: vi.fn(async (frame: { type: string; message_id?: string }) => {
-        const label = `${frame.type}:${frame.message_id ?? ""}`;
-        events.push(`start:${label}`);
-        if (frame.message_id === MSG_ID_1) {
-          await firstGate;
-        }
-        events.push(`end:${label}`);
-      }),
-    } as unknown as SecureMessenger;
-
+    const authFailedEvents: unknown[] = [];
+    const statuses: string[] = [];
     const client = trackClient(
       createWsClient({
         url: "ws://localhost:8000/ws",
-        getToken: () => "tok",
         WebSocketImpl: FakeWebSocket,
-        messenger: messengerMock,
-        getConversations: () => [],
+        random: () => 1,
       }),
     );
-
-    client.on("MESSAGE", (f) => {
-      events.push(`emit:${f.message_id}`);
-    });
+    client.on("auth_failed", (e) => authFailedEvents.push(e));
+    client.on("status", (s) => statuses.push(s));
 
     client.connect();
-    const ws = FakeWebSocket.instances[0];
-    await openAndAuth(ws);
+    const ws1 = FakeWebSocket.instances[0];
+    await openAndAuth(ws1);
+    expect(client.getStatus()).toBe("authenticated");
 
-    ws.receiveJson({
-      v: 1,
-      type: "MESSAGE",
-      message_id: MSG_ID_1,
-      conversation_id: CONV_ID,
-      sender_id: USER_BOB,
-      version_no: 1,
-      ctype: 1,
-      body: "AQID",
-      created_at: "2026-12-14T12:00:00Z",
-    });
-    ws.receiveJson({
-      v: 1,
-      type: "MESSAGE",
-      message_id: MSG_ID_2,
-      conversation_id: CONV_ID,
-      sender_id: USER_BOB,
-      version_no: 1,
-      ctype: 1,
-      body: "BAUG",
-      created_at: "2026-12-14T12:00:01Z",
-    });
-
+    ws1.serverClose(4401, "token_expired");
     await flushMicrotasks();
-    // Second frame must not start until first frame finishes
-    expect(events).toEqual([`start:MESSAGE:${MSG_ID_1}`]);
 
-    releaseFirst();
+    // Status must already be "reconnecting" while refreshAccessToken() is in flight
+    expect(client.getStatus()).toBe("reconnecting");
+
+    rejectFirstFetch(new TypeError("Failed to fetch"));
     await flushMicrotasks(15);
 
-    expect(events).toEqual([
-      `start:MESSAGE:${MSG_ID_1}`,
-      `end:MESSAGE:${MSG_ID_1}`,
-      `emit:${MSG_ID_1}`,
-      `start:MESSAGE:${MSG_ID_2}`,
-      `end:MESSAGE:${MSG_ID_2}`,
-      `emit:${MSG_ID_2}`,
-    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(authFailedEvents).toHaveLength(0);
+    expect(getRefreshToken()).toBe("refresh-1");
+    expect(client.getStatus()).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        access_token: "refreshed-access",
+        refresh_token: "refresh-2",
+        token_type: "bearer",
+        expires_in: 900,
+      }),
+    );
+
+    const ws2 = FakeWebSocket.instances[1];
+    ws2.open();
+    await flushMicrotasks();
+    expect(JSON.parse(ws2.sentFrames[0])).toEqual({
+      type: "AUTH",
+      token: "expired-access",
+    });
+
+    // Because the network TypeError did not count as an auth retry, 4401 retries refresh cleanly
+    ws2.serverClose(4401, "token_expired");
+    await flushMicrotasks(15);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+
+    const ws3 = FakeWebSocket.instances[2];
+    await openAndAuth(ws3, USER_ALICE);
+
+    expect(JSON.parse(ws3.sentFrames[0])).toEqual({
+      type: "AUTH",
+      token: "refreshed-access",
+    });
+    expect(client.isAuthenticated()).toBe(true);
+    expect(client.getStatus()).toBe("authenticated");
+    expect(authFailedEvents).toHaveLength(0);
+    expect(statuses).toContain("reconnecting");
   });
 
-  it("integrates with SecureMessenger so unauthenticated sends throw and mark messages FAILED", async () => {
-    const keyServer = new InMemoryBundleProvider();
-    const aliceSignal = new IndexedDBSignalStore(USER_ALICE);
-    const bobSignal = new IndexedDBSignalStore(USER_BOB);
-    const aliceMessages = new MessageStore(USER_ALICE);
-    storesToWipe.push(aliceSignal, bobSignal, aliceMessages);
+  it("no access token at startup and fetch fails: closes socket, emits no auth_failed, reconnects, and succeeds once fetch works again", async () => {
+    vi.useFakeTimers();
+    expect(getAccessToken()).toBeNull();
+    localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "refresh-startup");
 
-    const aliceProvision = await provisionKeys(USER_ALICE, aliceSignal);
-    const bobProvision = await provisionKeys(USER_BOB, bobSignal);
-    keyServer.register(aliceProvision.bundle);
-    keyServer.register(bobProvision.bundle);
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("NetworkError"))
+      .mockRejectedValueOnce(new TypeError("NetworkError"))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          access_token: "startup-access",
+          refresh_token: "refresh-2",
+          token_type: "bearer",
+          expires_in: 900,
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
 
-    const aliceSessions = new SessionManager(USER_ALICE, aliceSignal, keyServer);
+    const authFailedEvents: unknown[] = [];
+    const client = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+    client.on("auth_failed", (e) => authFailedEvents.push(e));
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    ws1.open();
+    await flushMicrotasks(15);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(ws1.sentFrames).toHaveLength(0);
+    expect(authFailedEvents).toHaveLength(0);
+    expect(getRefreshToken()).toBe("refresh-startup");
+    expect(client.getStatus()).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // Second network failure must also not count as an auth retry
+    const ws2 = FakeWebSocket.instances[1];
+    ws2.open();
+    await flushMicrotasks(15);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(ws2.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(authFailedEvents).toHaveLength(0);
+    expect(client.getStatus()).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+
+    const ws3 = FakeWebSocket.instances[2];
+    await openAndAuth(ws3, USER_ALICE);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(ws3.sentFrames[0])).toEqual({
+      type: "AUTH",
+      token: "startup-access",
+    });
+    expect(client.isAuthenticated()).toBe(true);
+    expect(client.getStatus()).toBe("authenticated");
+    expect(authFailedEvents).toHaveLength(0);
+  });
+
+  it("five auth_timeout closes in a row: stays reconnecting with backoff and makes no refresh call", async () => {
+    vi.useFakeTimers();
+    setTokens("acc-timeout", "refresh-timeout");
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const authFailedEvents: unknown[] = [];
+    const client = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+    client.on("auth_failed", (e) => authFailedEvents.push(e));
+
+    client.connect();
+    const expectedDelays = [500, 1000, 2000, 4000, 8000];
+
+    for (let i = 0; i < expectedDelays.length; i += 1) {
+      const ws = FakeWebSocket.instances[i];
+      ws.open();
+      await flushMicrotasks();
+
+      ws.serverClose(4401, "auth_timeout");
+      await flushMicrotasks();
+
+      expect(client.getStatus()).toBe("reconnecting");
+      expect(authFailedEvents).toHaveLength(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(expectedDelays[i] - 1);
+      expect(FakeWebSocket.instances).toHaveLength(i + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeWebSocket.instances).toHaveLength(i + 2);
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(authFailedEvents).toHaveLength(0);
+
+    const ws6 = FakeWebSocket.instances[5];
+    await openAndAuth(ws6, USER_ALICE);
+    expect(JSON.parse(ws6.sentFrames[0])).toEqual({
+      type: "AUTH",
+      token: "acc-timeout",
+    });
+    expect(client.isAuthenticated()).toBe(true);
+  });
+
+  it("refresh returns 401 refresh_reuse_detected: emits auth_failed and opens no more sockets", async () => {
+    vi.useFakeTimers();
+    setTokens("acc-1", "reused-refresh");
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonResponse({ detail: "refresh_reuse_detected" }, 401),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const authFailedEvents: Array<{ reason: string; code?: number; error?: unknown }> = [];
+    const client = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+    client.on("auth_failed", (e) => authFailedEvents.push(e));
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    ws1.open();
+    await flushMicrotasks();
+
+    ws1.serverClose(4401, "token_expired");
+    await flushMicrotasks(15);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getRefreshToken()).toBeNull();
+    expect(client.getStatus()).toBe("auth_failed");
+    expect(authFailedEvents).toHaveLength(1);
+    expect(authFailedEvents[0].reason).toBe("refresh_failed");
+    expect(authFailedEvents[0].code).toBe(4401);
+    expect(authFailedEvents[0].error).toBeInstanceOf(AuthError);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("dead connection check: stays connected with PING every 30 s and reconnects after 70 s of silence", async () => {
+    vi.useFakeTimers();
 
     const client = trackClient(
       createWsClient({
         url: "ws://localhost:8000/ws",
         getToken: () => "tok",
         WebSocketImpl: FakeWebSocket,
+        random: () => 1,
       }),
     );
 
-    const messenger = new SecureMessenger({
-      userId: USER_ALICE,
-      sessions: aliceSessions,
-      messages: aliceMessages,
-      send: client.send,
-    });
-    client.setMessenger(messenger, aliceMessages);
-
-    // 1. Disconnected -> sendText throws and marks record FAILED (not stuck in SENDING)
-    await expect(messenger.sendText(CONV_ID, USER_BOB, "offline msg")).rejects.toThrow();
-    const afterOffline = await aliceMessages.listMessages(CONV_ID);
-    expect(afterOffline).toHaveLength(1);
-    expect(afterOffline[0].status).toBe("FAILED");
-
-    // 2. Socket OPEN but before AUTH_OK -> sendText throws and marks record FAILED
     client.connect();
-    const ws = FakeWebSocket.instances[0];
-    ws.open();
-    await flushMicrotasks();
-    expect(ws.sentFrames).toHaveLength(1); // only AUTH
+    const ws1 = FakeWebSocket.instances[0];
+    await openAndAuth(ws1);
 
-    await expect(messenger.sendText(CONV_ID, USER_BOB, "pre-auth msg")).rejects.toThrow();
-    const afterPreAuth = await aliceMessages.listMessages(CONV_ID);
-    expect(afterPreAuth).toHaveLength(2);
-    expect(afterPreAuth.every((m) => m.status === "FAILED")).toBe(true);
-    expect(ws.sentFrames).toHaveLength(1); // nothing queued or sent
+    // PING every 30 s for 120 s (> 70 s) keeps the connection alive
+    for (let i = 0; i < 4; i += 1) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+      expect(client.isAuthenticated()).toBe(true);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      ws1.receiveJson({ type: "PING" });
+      await flushMicrotasks();
+    }
+
+    // Silence for 69,999 ms stays open; at 70,000 ms closes and schedules reconnect
+    await vi.advanceTimersByTimeAsync(DEAD_CONNECTION_TIMEOUT_MS - 1);
+    expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+    expect(client.isAuthenticated()).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(client.isAuthenticated()).toBe(false);
+    expect(client.getStatus()).toBe("reconnecting");
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("resets the 70-second inactivity timer on any incoming WebSocket frame, including unparseable payloads", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const client = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        getToken: () => "tok",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    await openAndAuth(ws1);
+
+    // Advance 50 s, then receive a non-PING application frame
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+
+    ws1.receiveJson({
+      v: 1,
+      type: "TYPING",
+      conversation_id: CONV_ID,
+      user_id: USER_BOB,
+    });
+    await flushMicrotasks();
+
+    // Advance 50 s, then receive an unparseable frame -> must still reset the 70 s timer
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+
+    ws1.receiveRaw("not valid json {{{");
+    await flushMicrotasks();
+    expect(warnSpy).toHaveBeenCalled();
+
+    // Advance 69,999 ms after the unparseable frame (119,999 ms after TYPING) -> still connected
+    await vi.advanceTimersByTimeAsync(DEAD_CONNECTION_TIMEOUT_MS - 1);
+    expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+    expect(client.isAuthenticated()).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    // 1 ms later (70,000 ms after the unparseable frame) -> closes and reconnects
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(client.getStatus()).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("clears the 70-second inactivity timer on socket close, disconnect(), and dispose() without unwanted reconnections", async () => {
+    vi.useFakeTimers();
+
+    // 1. Socket close (both non-reconnecting 1008 and reconnecting 1006) clears prior socket's timer
+    const client1 = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        getToken: () => "tok",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+    client1.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    await openAndAuth(ws1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    ws1.serverClose(1008, "policy_violation");
+    expect(client1.getStatus()).toBe("disconnected");
+
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(client1.getStatus()).toBe("disconnected");
+
+    // Reconnecting close: ws2's timer starts fresh rather than firing at ws1's old 70 s deadline
+    const client1b = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        getToken: () => "tok",
+        WebSocketImpl: FakeWebSocket,
+        random: () => 1,
+      }),
+    );
+    client1b.connect();
+    const ws1b = FakeWebSocket.instances[1];
+    await openAndAuth(ws1b);
+    await vi.advanceTimersByTimeAsync(60_000);
+    ws1b.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const ws2b = FakeWebSocket.instances[2];
+    await openAndAuth(ws2b);
+
+    // Advance 30 s on ws2b (90.5 s since ws1b opened) -> ws2b must stay open
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ws2b.readyState).toBe(FakeWebSocket.OPEN);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+
+    // 2. disconnect() clears the 70 s timer and triggers no reconnect
+    const beforeDisconnectCount = FakeWebSocket.instances.length;
+    client1b.disconnect();
+    expect(client1b.getStatus()).toBe("disconnected");
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(FakeWebSocket.instances).toHaveLength(beforeDisconnectCount);
+    expect(client1b.getStatus()).toBe("disconnected");
+
+    // 3. dispose() clears the 70 s timer and triggers no reconnect
+    const client2 = trackClient(
+      createWsClient({
+        url: "ws://localhost:8000/ws",
+        getToken: () => "tok",
+        WebSocketImpl: FakeWebSocket,
+      }),
+    );
+    client2.connect();
+    const wsDispose = FakeWebSocket.instances[beforeDisconnectCount];
+    await openAndAuth(wsDispose);
+    client2.dispose();
+    expect(client2.isDisposed()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(FakeWebSocket.instances).toHaveLength(beforeDisconnectCount + 1);
   });
 
   it("rejects outgoing encoded JSON frames larger than 65,536 bytes and handles 1009 without retrying", async () => {
@@ -1018,159 +1289,5 @@ describe("WebSocket Client (P2.5)", () => {
     expect(ws2.readyState).toBe(FakeWebSocket.CLOSED);
     expect(ws2.closedWith?.code).toBe(1000);
     expect(client2.isAuthenticated()).toBe(false);
-  });
-
-  it("synchronizes conversation history after every successful AUTH_OK and handles skipped sync safely", async () => {
-    const keyServer = new InMemoryBundleProvider();
-    const historyServer = new FakeHistoryServer();
-
-    const aliceSignal = new IndexedDBSignalStore(USER_ALICE);
-    const bobSignal = new IndexedDBSignalStore(USER_BOB);
-    const aliceMessages = new MessageStore(USER_ALICE);
-    const bobMessages = new MessageStore(USER_BOB);
-    storesToWipe.push(aliceSignal, bobSignal, aliceMessages, bobMessages);
-
-    keyServer.register((await provisionKeys(USER_ALICE, aliceSignal)).bundle);
-    keyServer.register((await provisionKeys(USER_BOB, bobSignal)).bundle);
-
-    const aliceSessions = new SessionManager(USER_ALICE, aliceSignal, keyServer);
-    const bobSessions = new SessionManager(USER_BOB, bobSignal, keyServer);
-
-    // Alice encrypts a message while Bob is offline and puts it into FakeHistoryServer
-    const aliceMessenger = new SecureMessenger({
-      userId: USER_ALICE,
-      sessions: aliceSessions,
-      messages: aliceMessages,
-      send: (frame) => {
-        if (frame.type === "MESSAGE") {
-          historyServer.addMessageFromFrame(
-            {
-              v: 1,
-              type: "MESSAGE",
-              message_id: MSG_ID_1,
-              conversation_id: CONV_ID,
-              sender_id: USER_ALICE,
-              version_no: 1,
-              ctype: frame.ctype,
-              body: frame.body,
-              created_at: monotonicIso(),
-            },
-            USER_ALICE,
-            CONV_ID,
-            frame.client_msg_id,
-          );
-        }
-      },
-    });
-    await aliceMessenger.sendText(CONV_ID, USER_BOB, "missed while offline");
-
-    const bobMessenger = new SecureMessenger({
-      userId: USER_BOB,
-      sessions: bobSessions,
-      messages: bobMessages,
-      send: () => {
-        throw new Error("not used in test");
-      },
-    });
-
-    const bobAuthFetch = vi.fn(async (path: string) => {
-      if (path === "/conversations") {
-        return jsonResponse([
-          {
-            id: CONV_ID,
-            user_a_id: USER_ALICE,
-            user_b_id: USER_BOB,
-            peer: {
-              user_id: USER_ALICE,
-              username: "alice",
-              display_name: "Alice",
-              created_at: "2026-12-14T00:00:00Z",
-            },
-            verified_by_me: false,
-            verified_by_peer: false,
-            created_at: "2026-12-14T00:00:00Z",
-            last_message_at: null,
-            unread_count: 1,
-          },
-        ]);
-      }
-      return historyServer.authFetch(path);
-    });
-
-    const syncEvents: Array<{ userId: string; results: Array<{ status?: string }> }> = [];
-    const client = trackClient(
-      createWsClient({
-        url: "ws://localhost:8000/ws",
-        getToken: () => "bob-token",
-        WebSocketImpl: FakeWebSocket,
-        random: () => 0,
-        messenger: bobMessenger,
-        messages: bobMessages,
-        authFetch: bobAuthFetch,
-      }),
-    );
-    client.on("history_synced", (e) => {
-      syncEvents.push({
-        userId: e.userId,
-        results: e.results.map((r) => ({ status: r.sync.status })),
-      });
-    });
-
-    // 1. Initial AUTH_OK triggers history sync for Bob's conversation
-    client.connect();
-    FakeWebSocket.instances[0].open();
-    await flushMicrotasks();
-    FakeWebSocket.instances[0].receiveJson({ type: "AUTH_OK", user_id: USER_BOB });
-
-    await vi.waitFor(() => {
-      expect(syncEvents).toHaveLength(1);
-    });
-    expect(syncEvents[0]).toEqual({
-      userId: USER_BOB,
-      results: [{ status: "ok" }],
-    });
-
-    const storedAfterFirstSync = await bobMessages.listMessages(CONV_ID);
-    expect(storedAfterFirstSync).toHaveLength(1);
-    const versions1 = await bobMessages.getVersions(storedAfterFirstSync[0].id);
-    expect(decodeMessagePayload(versions1[0].plaintext)).toEqual({
-      type: "TEXT",
-      text: "missed while offline",
-    });
-
-    // 2. Simulate disconnect + reconnect; sync multiple conversations where one succeeds and one is skipped safely
-    const CONV_ID_2 = "77777777-7777-7777-7777-777777777777";
-    const USER_CAROL = "88888888-8888-8888-8888-888888888888";
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    bobAuthFetch.mockImplementation(async (path: string) => {
-      if (path === "/conversations") {
-        return jsonResponse([
-          { id: CONV_ID, peer: { user_id: USER_ALICE } },
-          { id: CONV_ID_2, user_a_id: USER_BOB, user_b_id: USER_CAROL },
-        ]);
-      }
-      if (path.includes(CONV_ID_2)) {
-        return jsonResponse({ detail: "boom" }, 500);
-      }
-      return historyServer.authFetch(path);
-    });
-
-    FakeWebSocket.instances[0].serverClose(1006);
-    await vi.waitFor(() => {
-      expect(FakeWebSocket.instances).toHaveLength(2);
-    });
-    FakeWebSocket.instances[1].open();
-    await flushMicrotasks();
-    FakeWebSocket.instances[1].receiveJson({ type: "AUTH_OK", user_id: USER_BOB });
-
-    await vi.waitFor(() => {
-      expect(syncEvents).toHaveLength(2);
-    });
-    expect(syncEvents[1]).toEqual({
-      userId: USER_BOB,
-      results: [{ status: "ok" }, { status: "skipped" }],
-    });
-    expect(warnSpy).toHaveBeenCalled();
-    expect(client.isAuthenticated()).toBe(true);
   });
 });
