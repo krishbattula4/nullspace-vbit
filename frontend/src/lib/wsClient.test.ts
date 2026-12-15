@@ -137,6 +137,26 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
   }
 }
 
+/**
+ * Polls client status using zero-ms timer advances so fake timer backoff
+ * boundaries (e.g., 499 ms vs 500 ms) are not disturbed by vi.waitFor's 50 ms step.
+ */
+async function waitForStatusZeroTick(
+  client: WsClient,
+  expectedStatus: ReturnType<WsClient["getStatus"]>,
+  maxTicks = 100,
+): Promise<void> {
+  for (let i = 0; i < maxTicks; i += 1) {
+    if (client.getStatus() === expectedStatus) {
+      return;
+    }
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  throw new Error(
+    `Timed out waiting for client status "${expectedStatus}" (current: "${client.getStatus()}")`,
+  );
+}
+
 async function openAndAuth(
   socket: FakeWebSocket,
   userId = USER_ALICE,
@@ -654,7 +674,7 @@ describe("WebSocket Client (P2.5)", () => {
     FakeWebSocket.instances[1].open();
     await flushMicrotasks();
     FakeWebSocket.instances[1].serverClose(4401, "invalid_token");
-    await flushMicrotasks(15);
+    await vi.waitFor(() => expect(client.getStatus()).toBe("auth_failed"));
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(2);
@@ -895,7 +915,7 @@ describe("WebSocket Client (P2.5)", () => {
     client.connect();
     const ws1 = FakeWebSocket.instances[0];
     ws1.open();
-    await flushMicrotasks(15);
+    await waitForStatusZeroTick(client, "reconnecting");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
@@ -912,7 +932,7 @@ describe("WebSocket Client (P2.5)", () => {
     // Second network failure must also not count as an auth retry
     const ws2 = FakeWebSocket.instances[1];
     ws2.open();
-    await flushMicrotasks(15);
+    await waitForStatusZeroTick(client, "reconnecting");
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(ws2.readyState).toBe(FakeWebSocket.CLOSED);
@@ -1012,7 +1032,7 @@ describe("WebSocket Client (P2.5)", () => {
     await flushMicrotasks();
 
     ws1.serverClose(4401, "token_expired");
-    await flushMicrotasks(15);
+    await vi.waitFor(() => expect(client.getStatus()).toBe("auth_failed"));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getRefreshToken()).toBeNull();
