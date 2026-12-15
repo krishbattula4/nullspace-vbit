@@ -3,7 +3,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from jose import ExpiredSignatureError, JWTError, jwt
+import jwt
+from jwt import ExpiredSignatureError, PyJWTError
 
 from app.core.config import get_settings
 
@@ -81,13 +82,12 @@ def decode_token(token: str, expected_type: str) -> dict[str, Any]:
             options={
                 "verify_signature": True,
                 "verify_exp": True,
-                "require_exp": True,
-                "require_sub": True,
+                "require": ["exp", "sub"],
             },
         )
     except ExpiredSignatureError as exc:
         raise TokenExpired("Token has expired") from exc
-    except JWTError as exc:
+    except PyJWTError as exc:
         raise TokenInvalid(f"Invalid token: {exc}") from exc
     except Exception as exc:
         raise TokenInvalid(f"Invalid token: {exc}") from exc
