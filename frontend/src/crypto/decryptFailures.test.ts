@@ -284,6 +284,67 @@ describe("TASK P3.8: Out-of-order, duplicate and decrypt-failure handling", () =
     });
   });
 
+  it("b2. Skipped message arriving much later: buffered early message decrypts after subsequent messages and multiple DH ratchet turns", async () => {
+    const { aliceMessenger, bobMessenger, bobMsgStore, conversationId, bobId, aliceId, relay } =
+      await setupTwoUsers();
+
+    // 1. Establish session so Alice sends type 1 (WhisperMessage) frames
+    await aliceMessenger.sendText(conversationId, bobId, "init from alice");
+    await bobMessenger.sendText(conversationId, aliceId, "reply from bob");
+
+    // 2. Capture and withhold an early message so it is skipped
+    let skippedFrame: ServerMessageFrame | null = null;
+    relay.onMessageDelivering = (frame) => {
+      skippedFrame = frame;
+      return null;
+    };
+    await aliceMessenger.sendText(conversationId, bobId, "early skipped message");
+    expect(skippedFrame).not.toBeNull();
+    expect(skippedFrame!.ctype).toBe(1);
+
+    // 3. Resume delivery and advance through many messages and multiple DH ratchet turns
+    relay.onMessageDelivering = undefined;
+    for (let i = 0; i < 5; i++) {
+      await aliceMessenger.sendText(conversationId, bobId, `alice batch 1 - ${i}`);
+    }
+    await bobMessenger.sendText(conversationId, aliceId, "bob ratchet turn 1");
+    for (let i = 0; i < 5; i++) {
+      await aliceMessenger.sendText(conversationId, bobId, `alice batch 2 - ${i}`);
+    }
+    await bobMessenger.sendText(conversationId, aliceId, "bob ratchet turn 2");
+    for (let i = 0; i < 3; i++) {
+      await aliceMessenger.sendText(conversationId, bobId, `alice batch 3 - ${i}`);
+    }
+
+    // 4. Deliver the skipped message much later
+    await bobMessenger.onServerFrame(skippedFrame!);
+
+    const failed = await bobMessenger.listFailed(conversationId);
+    expect(failed).toHaveLength(0);
+
+    const rec = await bobMsgStore.getMessage(skippedFrame!.message_id);
+    expect(rec).toBeDefined();
+    expect(rec?.decryptFailed).toBeUndefined();
+
+    const versions = await bobMsgStore.getVersions(skippedFrame!.message_id);
+    expect(versions).toHaveLength(1);
+    expect(decodeMessagePayload(versions[0].plaintext)).toEqual({
+      type: "TEXT",
+      text: "early skipped message",
+    });
+
+    // 5. Session remains healthy for subsequent messages
+    await aliceMessenger.sendText(conversationId, bobId, "after late delivery");
+    const bobMessages = await bobMsgStore.listMessages(conversationId, { limit: 50 });
+    const latestRec = bobMessages.find((m) => m.id !== skippedFrame!.message_id && m.senderId === aliceId);
+    expect(latestRec).toBeDefined();
+    const latestVersions = await bobMsgStore.getVersions(latestRec!.id);
+    expect(decodeMessagePayload(latestVersions[0].plaintext)).toEqual({
+      type: "TEXT",
+      text: "after late delivery",
+    });
+  });
+
   it("c. Replay: the same frame delivered 3 times renders exactly one message and decrypt is called once", async () => {
     const { aliceMessenger, bobMessenger, bobSessions, bobMsgStore, conversationId, bobId, relay } =
       await setupTwoUsers();
