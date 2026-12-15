@@ -43,6 +43,10 @@ Status column: **Done** means merged to main, **Planned** means a task on the pl
 | T7 brute force and flooding | **Partly holds** | Refresh tokens rotate (30-day sliding, 30s grace) and reuse revokes all tokens and closes open WS sessions (`4401 session_revoked`). Per-IP and per-username failed-login rate limits, register/refresh/search/WS-message limits, per-target/per-user prekey bundle limits, path-scoped body size caps, strict CORS, and WS Origin + token-expiry enforcement are active. Single-process in-memory limiter; multi-replica distributed limits, CAPTCHA, and network DDoS remain out of scope (ADR-003) | Done for v1 single-instance (P8.7, P3.4) |
 | Library risk | **Residual** | The browser library is a community port that Signal has not audited, with asm.js Curve25519. Revisit if Signal publishes an official browser build | Accepted, ADR 001 |
 
+### Supply-chain risk
+
+`@privacyresearch/libsignal-protocol-typescript` `0.0.16` was last published in June 2025 and is effectively unmaintained. We pin it (along with all frontend and backend dependencies, enforced via `save-exact=true`, `npm ci`, and exact `requirements*.txt` pins), keep its cryptographic test suite running in CI, and accept the residual supply-chain risk because the protocol code is small and stable and replacing it is out of scope for v1 (see ADR-004).
+
 ## 4. Edit, delete and retract are a rule, not a cryptographic guarantee
 
 - **Delete before read** erases the ciphertext of every version on the server and leaves a tombstone. The recipient has not yet opened the message, so nothing readable remains with the server. This is the only case where deletion is enforced by the server.
