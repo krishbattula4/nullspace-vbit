@@ -5,6 +5,7 @@ import { ProtectedRoute } from "./ProtectedRoute";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
+import { AuditPage } from "./pages/AuditPage";
 import { SpikePage } from "./pages/SpikePage";
 
 const LazyVerifyDemoPage = import.meta.env.DEV
@@ -37,6 +38,7 @@ export const routes: RouteObject[] = [
         children: [
           { path: "/chat", element: <ChatPage /> },
           { path: "/chat/:conversationId", element: <ChatPage /> },
+          { path: "/audit", element: <AuditPage /> },
         ],
       },
       { path: "/spike", element: <SpikePage /> },
