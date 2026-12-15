@@ -773,6 +773,98 @@ Returned when authentication credentials are missing or invalid.
 
 ---
 
+## Privacy & Server Audit
+
+### Inspect Server-Held Data & Metadata
+
+Returns a read-only summary of everything the server currently stores for the authenticated caller, without exposing password hashes, tokens, `jti` values, private keys, or message plaintext.
+
+- **Method**: `GET`
+- **Path**: `/me/audit`
+- **Authentication**: Required (`Bearer <access_token>`)
+- **Rate Limit**: Per-user sliding window (`RATE_LIMIT_AUDIT_COUNT`, default 20 per `RATE_LIMIT_AUDIT_WINDOW`, default 60 s)
+
+> [!NOTE]
+> **Server-Visible Metadata**: While message plaintext, private Signal keys, file encryption keys, and plaintext passwords do not exist on the server, Nullspace v1 does **not** hide metadata. The server still sees and records who talks to whom (`peer_id`, `peer_username`), conversation and message timestamps (`created_at`, `last_message_at`), message sizes (`ciphertext_bytes`, `total_bytes`), delivery and read state (`status`, `delivered_at`, `read_at`), uploaded media counts and sizes, and active session / prekey counts.
+
+#### Responses
+
+##### 200 OK
+Returned with the caller's server-held account, key, conversation, message metadata, ciphertext sample, media, and session summary.
+
+**Response Body**:
+```json
+{
+  "user": {
+    "user_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+    "username": "alice",
+    "display_name": "Alice",
+    "created_at": "2026-12-01T10:00:00Z"
+  },
+  "identity": {
+    "identity_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUF",
+    "registration_id": 1234
+  },
+  "prekeys": {
+    "unused_one_time_count": 99,
+    "signed_prekey_id": 1,
+    "signed_prekey_created_at": "2026-12-01T10:00:05Z"
+  },
+  "conversations": [
+    {
+      "id": "11111111-2222-3333-4444-555555555555",
+      "peer_id": "22222222-3333-4444-5555-666666666666",
+      "peer_username": "bob",
+      "created_at": "2026-12-01T10:01:00Z",
+      "message_count": 2,
+      "last_message_at": "2026-12-01T10:05:00Z"
+    }
+  ],
+  "messages": [
+    {
+      "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "conversation_id": "11111111-2222-3333-4444-555555555555",
+      "created_at": "2026-12-01T10:05:00Z",
+      "status": "DELIVERED",
+      "delivered_at": "2026-12-01T10:05:01Z",
+      "read_at": null,
+      "version_count": 2,
+      "ciphertext_bytes": 128,
+      "sender_is_me": true
+    }
+  ],
+  "ciphertext_sample": {
+    "message_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "version_no": 2,
+    "ctype": 1,
+    "hex": "330a2105a1b2c3d4...",
+    "total_bytes": 128
+  },
+  "media": {
+    "media_count": 1,
+    "total_encrypted_bytes": 4096
+  },
+  "sessions": {
+    "active_sign_ins": 1
+  },
+  "fields_that_do_not_exist": [
+    "plaintext",
+    "private_keys",
+    "file_keys",
+    "plaintext_passwords"
+  ],
+  "generated_at": "2026-12-01T10:06:00Z"
+}
+```
+
+##### 401 Unauthorized
+Returned when authentication credentials are missing (`not_authenticated`), invalid (`invalid_token`), or expired (`token_expired`).
+
+##### 429 Too Many Requests
+Returned when the per-user audit rate limit is exceeded (default 20 per 60 s). Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
+
+---
+
 ## Security and Privacy Rules
 
 1. **Password Hashing**: Passwords are hashed using standard bcrypt (`$2b$`) with cost factor configured via `BCRYPT_ROUNDS` (defaults to 12).
