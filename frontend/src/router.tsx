@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { createBrowserRouter, Navigate, type RouteObject } from "react-router-dom";
 import { AppShell } from "./AppShell";
 import { ProtectedRoute } from "./ProtectedRoute";
@@ -5,6 +6,24 @@ import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
 import { SpikePage } from "./pages/SpikePage";
+
+const LazyVerifyDemoPage = import.meta.env.DEV
+  ? lazy(() => import("./verify/VerifyDemoPage").then((m) => ({ default: m.VerifyDemoPage })))
+  : null;
+
+const devRoutes: RouteObject[] =
+  import.meta.env.DEV && LazyVerifyDemoPage
+    ? [
+        {
+          path: "/verify-demo",
+          element: (
+            <Suspense fallback={<p className="muted">Loading verification demo...</p>}>
+              <LazyVerifyDemoPage />
+            </Suspense>
+          ),
+        },
+      ]
+    : [];
 
 export const routes: RouteObject[] = [
   {
@@ -21,6 +40,7 @@ export const routes: RouteObject[] = [
         ],
       },
       { path: "/spike", element: <SpikePage /> },
+      ...devRoutes,
     ],
   },
 ];
