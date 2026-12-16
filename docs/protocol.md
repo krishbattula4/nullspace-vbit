@@ -288,6 +288,10 @@ When a received WebSocket data frame violates protocol rules or routing constrai
 | `unknown_type` | The `"type"` field is unrecognized, server-only frame sent by client, or control/client-only frame sent as data frame. |
 | `invalid_frame` | One or more fields failed validation (e.g. non-canonical UUID, invalid ctype, invalid base64, decoded payload > 65536 bytes, non-canonical padding, extra unknown fields). |
 | `conversation_not_found` | The requested conversation does not exist or the authenticated sender is not a participant in the conversation. |
+| `message_not_found` | The target message does not exist or the authenticated caller is not a participant in its conversation. |
+| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit, or editing a deleted or retracted message). |
+| `rate_limited` | The per-user WebSocket message/edit sliding-window rate limit was exceeded. |
+| `internal_error` | Unexpected server error, inconsistent persisted message version state, or concurrent edit retry limit exhausted without committing. |
 
 ### Message Routing and Persistence Flow
 
@@ -310,6 +314,37 @@ For incoming `MESSAGE` frames:
    - If `send_to_user` delivers to at least one active socket, status is `SENT`.
    - If the recipient has no active sockets (offline), status is `QUEUED`.
    - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`, `created_at`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
+
+### Message Edit Routing and Persistence Flow
+
+For incoming `EDIT` frames (`ClientEditFrame`):
+
+1. **Client Transmission & Envelope Validation**: The client sends `{ v: 1, type: "EDIT", message_id, ctype, body }`. Envelope parsing enforces `v == 1`, canonical lowercase `message_id` UUID, `ctype` in `{1, 3}`, non-empty canonical standard base64 `body` with decoded size `<= 65536` bytes, and no extra fields. Malformed `EDIT` frames emit `ERROR` (`invalid_frame`, `missing_version`, or `unsupported_version`) and keep the socket open; when the malformed `EDIT` frame carries a valid canonical lowercase `message_id` UUID, that `message_id` is preserved in the `ERROR` frame (invalid or unvalidated identifiers are never echoed).
+2. **Rate Limiting**: Per-user WebSocket rate limiting (`ws_message`) is enforced before database access. Exceeding the limit returns `ERROR` (`code = "rate_limited"`, `message_id`) with no writes or pushes.
+3. **Target, Membership, Ownership, Version Invariant & Lifecycle Validation**: A short-lived `AsyncSession` executes a single-statement `JOIN` / `LEFT JOIN` query loading the target `Message`, `Conversation`, and all existing `MessageVersion` rows under one consistent MVCC snapshot (preventing torn `READ COMMITTED` observations):
+   - If the message does not exist, or the authenticated caller is not `user_a_id` or `user_b_id`, the server closes the session and returns `ERROR` (`code = "message_not_found"`, `message_id`) to prevent message UUID enumeration.
+   - If the caller is a conversation participant but `message.sender_id != caller_id`, the server closes the session and returns `ERROR` (`code = "forbidden"`, `detail = "only the sender may edit"`, `message_id`).
+   - Version invariants are verified without silent repair: at least one version row must exist, `version_no` values must form a consecutive sequence `1..N` with `version_no == 1` having `action == CREATE` (and no subsequent `CREATE`), and `Message.current_version` must equal `N`. Any genuine invariant violation is logged without ciphertext or sensitive parameters, the session closes without writes, and `ERROR` (`code = "internal_error"`, `message_id`) is returned.
+   - If any existing `MessageVersion` for the message has `action` `DELETE` or `RETRACT`, or `erased_at IS NOT NULL`, the server closes the session and returns `ERROR` (`code = "forbidden"`, `message_id`) without any database writes or recipient pushes.
+4. **Atomic Ciphertext Persistence (Commit-Before-Push & Session Closure Before I/O)**:
+   - `body` is decoded from base64 into raw ciphertext bytes (`message_versions.ciphertext`); plaintext is never stored or logged.
+   - In a single database transaction, the server appends a new `MessageVersion` row (`version_no = N + 1`, `action = EDIT`, `actor_id = sender_id`, `ctype`, `ciphertext`) and updates `Message.current_version = version_no`. All previous `MessageVersion` rows are preserved unmodified.
+   - The transaction commits and all outbound frame data (`message_id`, `version_no`, `ctype`, `body`, `edited_at`) is captured from the committed in-memory state (`expire_on_commit = False`; no post-commit `refresh`). The `AsyncSession` context exits and releases its connection before any WebSocket push or error send occurs.
+5. **Optimistic Concurrency & Retry Limit (`MAX_EDIT_RETRIES = 3`)**:
+   - Up to **4 total attempts** (`1 + MAX_EDIT_RETRIES`) are performed.
+   - On `IntegrityError`, the transaction is rolled back immediately. Only `(message_id, version_no)` uniqueness conflicts (`uq_message_versions_message_id_version_no`) are retried; unrelated integrity errors (e.g. check or foreign-key violations) roll back and fail without retrying.
+   - Each retry opens a **fresh `AsyncSession`** and recomputes target existence, membership, ownership, version invariants, lifecycle state (including any concurrently committed `DELETE` or `RETRACT`), and the next `version_no`.
+   - If all 4 attempts fail due to concurrent version conflicts, no edit is committed or pushed and the server closes the session and sends `ERROR` (`code = "internal_error"`, `message_id`) to the sender.
+6. **Recipient-Only Delivery & Offline Persistence**:
+   - After commit and session closure, the server delivers the constructed `EDIT` frame (`message_id`, `version_no`, `ctype`, `body`, `edited_at`) where `edited_at` equals the committed version's `created_at` timestamp strictly to the recipient via `registry.send_to_user(recipient_id, out_frame)`.
+   - **No sender ACK or echo** is sent (matching the client's local-first `sendEdit` contract).
+   - If the recipient is offline (`send_to_user` returns `0`), the edit remains persisted in `messages` and `message_versions` and is exposed via `GET /conversations/{id}/messages` during history reconciliation.
+7. **Future `DELETE` / `RETRACT` Serialization Requirements**:
+   - Future server implementations of `DELETE` and `RETRACT` must serialize against concurrent `EDIT` transactions on the same `message_id` by acquiring the parent `messages` row lock (`SELECT ... FOR UPDATE` on `messages`) before reading or modifying `message_versions` (preserving the lock order `messages` before `message_versions`), verifying lifecycle preconditions (`read_at` / absence of prior tombstones) and version invariants, and appending the `DELETE` or `RETRACT` `MessageVersion` with the next monotonic `version_no` (updating `Message.current_version`) in the same transaction.
+   - Because `EDIT` flushes `UPDATE messages` before `INSERT message_versions` and recomputes lifecycle state in a fresh `AsyncSession` upon `(message_id, version_no)` conflict, a racing `EDIT` either blocks on `messages` until the `DELETE`/`RETRACT` commits or hits a version uniqueness conflict, rolls back, observes the committed tombstone on retry, and rejects with `forbidden` without writing or pushing.
+8. **Remaining Known Limitations**:
+   - **Concurrent Out-of-Order WebSocket Delivery**: Because `EDIT` persistence commits before `registry.send_to_user` runs without holding a cross-request delivery lock, two concurrent edits from the same sender may arrive at a recipient socket out of `version_no` order; clients resolve ordering strictly by `version_no` and `GET /conversations/{id}/messages` history reconciliation.
+   - **WebSocket Frame vs Ciphertext Size Limit**: Incoming WebSocket frames are capped at `max_message_bytes = 65536` bytes while `MAX_BODY_BYTES = 65536` validates decoded ciphertext bytes, so base64-encoded ciphertexts near the 64 KiB decoded ceiling exceed the raw JSON WebSocket frame size limit and close with `1009` (`message_too_big`).
 
 REST (HTTPS) is used for one-shot operations: `/auth/*`, `/keys/*`, `/conversations/*`, `/media/*`, `/me/audit`.
 
