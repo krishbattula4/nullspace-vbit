@@ -1,10 +1,12 @@
 import { Link, Outlet, useNavigate } from "react-router-dom";
 import { useBackendHealth } from "./lib/api";
 import { useAuth } from "./lib/AuthContext";
+import { useTheme } from "./lib/ThemeContext";
 
 export function AppShell() {
   const health = useBackendHealth();
   const { user, isOffline, logout } = useAuth();
+  const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
 
   const handleLogout = async () => {
@@ -39,6 +41,15 @@ export function AppShell() {
             </>
           )}
         </nav>
+        <button
+          type="button"
+          className="btn-theme-toggle"
+          onClick={toggleTheme}
+          aria-pressed={theme === "dark"}
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+        >
+          {theme === "dark" ? "Light" : "Dark"}
+        </button>
         <span className={`health health-${health.state}`} title={health.detail}>
           backend: {health.state}
         </span>

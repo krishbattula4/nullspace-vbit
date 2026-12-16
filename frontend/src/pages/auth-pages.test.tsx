@@ -5,9 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useRoutes } from "react-router-dom";
-import { AuthProvider } from "../lib/AuthContext";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
+import { AuthProvider } from "../lib/AuthContext";
 import { REFRESH_TOKEN_STORAGE_KEY, USER_ID_STORAGE_KEY, authFetch, clearTokens, getAccessToken } from "../lib/auth";
+import {
+  RETURN_TO_STORAGE_KEY,
+  SESSION_EXPIRED_MESSAGE,
+  SESSION_EXPIRED_STORAGE_KEY,
+  markSessionExpired,
+} from "../lib/authRedirect";
+import { THEME_STORAGE_KEY } from "../lib/theme";
+import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
+import { MessagingProvider } from "../messaging/MessagingProvider";
+import type { PlaintextTransportApi } from "../messaging/plaintextTransport";
 import { routes } from "../router";
 import { MessageStore } from "../store/messageStore";
 
@@ -41,12 +51,61 @@ function RoutesUnderTest() {
   );
 }
 
+function createStubWsClient(): WsClient {
+  const listeners = new Map<WsEventName, Set<WsEventHandler<WsEventName>>>();
+  return {
+    connect: () => {},
+    disconnect: () => {},
+    dispose: () => {
+      listeners.clear();
+    },
+    send: () => {},
+    isAuthenticated: () => false,
+    isDisposed: () => false,
+    getStatus: (): WsConnectionStatus => "disconnected",
+    getUserId: () => null,
+    on: <K extends WsEventName>(event: K, handler: WsEventHandler<K>) => {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(handler as WsEventHandler<WsEventName>);
+      return () => set?.delete(handler as WsEventHandler<WsEventName>);
+    },
+  };
+}
+
+const stubTransportApi: PlaintextTransportApi = {
+  listConversations: async () => [],
+  createConversation: async () => {
+    throw new Error("Unexpected createConversation in auth test");
+  },
+  fetchMessages: async () => [],
+};
+
 function renderApp(initialEntries: string[], strictMode = false) {
+  const existingFetch = globalThis.fetch;
+  if (typeof existingFetch === "function") {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/keys/count")) {
+        return jsonResponse({ one_time_prekeys: 50, signed_prekey_id: 1 });
+      }
+      if (url.endsWith("/keys/bundle")) {
+        return jsonResponse({ identity_changed: false });
+      }
+      return existingFetch(input, init);
+    });
+  }
+
   const tree = (
     <AuthProvider>
-      <MemoryRouter initialEntries={initialEntries}>
-        <RoutesUnderTest />
-      </MemoryRouter>
+      <MessagingProvider wsClientFactory={createStubWsClient} transportApi={stubTransportApi}>
+        <MemoryRouter initialEntries={initialEntries}>
+          <RoutesUnderTest />
+        </MemoryRouter>
+      </MessagingProvider>
     </AuthProvider>
   );
   render(strictMode ? <React.StrictMode>{tree}</React.StrictMode> : tree);
@@ -72,6 +131,7 @@ describe("Authentication pages and protected routing", () => {
     clearTokens();
     localStorage.clear();
     sessionStorage.clear();
+    document.documentElement.removeAttribute("data-theme");
   });
 
   afterEach(() => {
@@ -81,6 +141,7 @@ describe("Authentication pages and protected routing", () => {
     clearTokens();
     localStorage.clear();
     sessionStorage.clear();
+    document.documentElement.removeAttribute("data-theme");
     vi.useRealTimers();
   });
 
@@ -673,7 +734,7 @@ describe("Authentication pages and protected routing", () => {
       const { getPathname } = renderApp(["/chat/conv-999"], true);
 
       expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
-      expect(screen.getByText(/Conversation conv-999/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Chat workspace")).toBeInTheDocument();
       expect(getPathname()).toBe("/chat/conv-999");
       expect(refreshCalls).toBe(1);
       expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("startup-refresh-2");
@@ -1340,6 +1401,396 @@ describe("Authentication pages and protected routing", () => {
       expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
       expect(localStorage.getItem(USER_ID_STORAGE_KEY)).toBeNull();
       expect(assign).toHaveBeenCalledWith("/login");
+    });
+
+    it("redirects to /login with expiry message and returns to /chat/:conversationId after login", async () => {
+      const assign = vi.fn();
+      const reload = vi.fn();
+      vi.stubGlobal("location", { pathname: "/chat/conv-abc", search: "", hash: "", assign, reload });
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "active-refresh-1");
+
+      let refreshCalls = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          refreshCalls += 1;
+          if (refreshCalls === 1) {
+            return jsonResponse({
+              access_token: "initial-access",
+              refresh_token: "rotated-refresh-2",
+              token_type: "bearer",
+              expires_in: 900,
+            });
+          }
+          return jsonResponse({ detail: "token_expired" }, 401);
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        if (url.endsWith("/conversations")) {
+          return jsonResponse({ detail: "token_expired" }, 401);
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "relogin-access",
+            refresh_token: "relogin-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/chat/conv-abc"]);
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+
+      await act(async () => {
+        await authFetch("/conversations");
+      });
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+      expect(assign).toHaveBeenCalledWith("/login");
+      expect(screen.getByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+
+      // Re-login returns the user directly to /chat/conv-abc and clears expiry state.
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat/conv-abc");
+      });
+      expect(sessionStorage.getItem(SESSION_EXPIRED_STORAGE_KEY)).toBeNull();
+      expect(sessionStorage.getItem(RETURN_TO_STORAGE_KEY)).toBeNull();
+    });
+
+    it("supports session-expiry full-page reload recovery to /chat and /chat/:conversationId", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "relogin-access",
+            refresh_token: "relogin-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      // Case 1: Reloaded on /login after /chat expiry.
+      markSessionExpired("/chat");
+      const user = userEvent.setup();
+      const firstMount = renderApp(["/login"]);
+
+      expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(firstMount.getPathname()).toBe("/chat");
+      });
+
+      cleanup();
+      clearTokens();
+
+      // Case 2: Reloaded on /login after /chat/conv-789 expiry.
+      markSessionExpired("/chat/conv-789");
+      const secondMount = renderApp(["/login"]);
+      expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+
+      await user.clear(screen.getByLabelText("Username"));
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(secondMount.getPathname()).toBe("/chat/conv-789");
+      });
+    });
+
+    it("shows expiry message when startup restoration fails on /chat/:conversationId and returns after login", async () => {
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "expired-startup-refresh");
+      let allowLogin = false;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({ detail: "token_expired" }, 401);
+        }
+        if (url.endsWith("/auth/login")) {
+          if (!allowLogin) {
+            return jsonResponse({ detail: "invalid_credentials" }, 401);
+          }
+          return jsonResponse({
+            access_token: "fresh-access",
+            refresh_token: "fresh-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/chat/conv-restore-1"]);
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+      expect(screen.getByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+
+      // Failed login preserves expiry notice and destination for retry.
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "wrong_password");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+      expect(await screen.findByText("Invalid username or password.")).toBeInTheDocument();
+      expect(screen.getByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+
+      allowLogin = true;
+      await user.clear(screen.getByLabelText("Password"));
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat/conv-restore-1");
+      });
+    });
+
+    it("rejects external or invalid return URLs and defaults to /chat", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "safe-access",
+            refresh_token: "safe-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      sessionStorage.setItem(RETURN_TO_STORAGE_KEY, "https://evil.com/steal");
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/login?next=//evil.com/phish"]);
+
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+    });
+
+    it("does not display expiry message on normal logout or anonymous redirect and resets destination to /chat", async () => {
+      localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, "active-refresh");
+      let fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "active-access",
+            refresh_token: "rotated-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-a",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-11-09T12:00:00Z",
+          });
+        }
+        if (url.endsWith("/auth/logout")) {
+          return new Response(null, { status: 204 });
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "relogin-access",
+            refresh_token: "relogin-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/chat/conv-logout-1"]);
+
+      await user.click(await screen.findByRole("button", { name: "Logout" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+      expect(screen.queryByText(SESSION_EXPIRED_MESSAGE)).not.toBeInTheDocument();
+
+      // Re-logging in after normal logout navigates to default /chat rather than previous user's chat.
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+
+      // Anonymous visitor visiting /chat/conv-123 directly does not see session-expired message.
+      cleanup();
+      clearTokens();
+      localStorage.clear();
+      sessionStorage.clear();
+      fetchMock = stubHealthOnlyFetch();
+      const anonMount = renderApp(["/chat/conv-123"]);
+      await waitFor(() => {
+        expect(anonMount.getPathname()).toBe("/login");
+      });
+      expect(screen.queryByText(SESSION_EXPIRED_MESSAGE)).not.toBeInTheDocument();
+    });
+  });
+
+  describe("Global Light/Dark theme integration", () => {
+    it("toggles theme in AppShell without reload, persists preference, and preserves theme across auth routes and session expiry", async () => {
+      const reloadSpy = vi.fn();
+      const assignSpy = vi.fn();
+      vi.stubGlobal("location", { pathname: "/login", search: "", hash: "", reload: reloadSpy, assign: assignSpy });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "theme-access",
+            refresh_token: "theme-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: "user-theme",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-12-01T10:00:00Z",
+          });
+        }
+        if (url.endsWith("/conversations")) {
+          return jsonResponse({ detail: "token_expired" }, 401);
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/login"]);
+
+      // Defaults to light on LoginPage
+      expect(getPathname()).toBe("/login");
+      expect(await screen.findByRole("heading", { name: "Log in" })).toBeInTheDocument();
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      const toggleBtn = screen.getByRole("button", { name: "Switch to dark theme" });
+      expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
+
+      // Toggle to dark without reloading page
+      await user.click(toggleBtn);
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Switch to light theme" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+
+      // Navigate to RegisterPage: theme persists cleanly across routes
+      await user.click(screen.getByRole("link", { name: "Create one" }));
+      expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+
+      // Return to LoginPage, sign in, enter /chat while staying dark
+      await user.click(screen.getByRole("link", { name: "Log in" }));
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+
+      // Simulate reload with saved dark theme on /login after session expiry
+      cleanup();
+      clearTokens();
+      markSessionExpired("/chat/conv-theme-1");
+      const reloadedMount = renderApp(["/login"]);
+      expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(reloadedMount.getPathname()).toBe("/login");
+
+      // Toggle back to light and verify persistence on reload
+      await user.click(screen.getByRole("button", { name: "Switch to light theme" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+
+      cleanup();
+      clearTokens();
+      renderApp(["/register"]);
+      expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
     });
   });
 });

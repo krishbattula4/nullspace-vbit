@@ -1,8 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { authFetch, getAccessToken } from "../lib/auth";
 import { useAuth } from "../lib/AuthContext";
+import type { StorageLike } from "../lib/draftStore";
 import type { ClientFrame, ServerFrame } from "../lib/protocol";
+import { createWsClient, type WsClient, type WsClientOptions } from "../lib/wsClient";
+import {
+  createPlaintextTransport,
+  type PlaintextTransportApi,
+} from "./plaintextTransport";
 import { createMessagingSession, type MessagingSession } from "./session";
+import type {
+  MessagingTransport,
+  MessagingTransportSnapshot,
+} from "./transport";
 import {
   MessagingContext,
   type KeysStatus,
@@ -37,7 +47,7 @@ const defaultTimer: MessagingTimer = {
 
 export interface MessagingProviderProps {
   children: ReactNode;
-  /** Transport callback used by `SecureMessenger` to send outgoing `ClientFrame`s. */
+  /** Transport callback override for sending outgoing `ClientFrame`s. */
   sendFrame?: (frame: ClientFrame) => void | Promise<void>;
   /** Optional socket event source emitting `"frame"` events with `ServerFrame`s. */
   socket?: MessagingSocket | null;
@@ -45,6 +55,19 @@ export interface MessagingProviderProps {
   timer?: MessagingTimer;
   /** Interval between background key-publication runs (defaults to 6 hours). */
   publishIntervalMs?: number;
+  /** Optional WebSocket client factory override (defaults to `createWsClient`). */
+  wsClientFactory?: (options?: WsClientOptions) => WsClient;
+  /** Optional replacement transport factory (used in tests and P3.6b swap). */
+  createTransport?: (options: {
+    userId: string;
+    sendFrame: (frame: ClientFrame) => void | Promise<void>;
+  }) => MessagingTransport;
+  /** Optional REST API override for the default plaintext transport. */
+  transportApi?: PlaintextTransportApi;
+  /** Optional draft storage override for deterministic unit tests. */
+  draftStorage?: StorageLike | null;
+  /** Optional ACK timeout override (defaults to 10,000 ms). */
+  ackTimeoutMs?: number;
 }
 
 interface InternalMessagingState {
@@ -54,11 +77,33 @@ interface InternalMessagingState {
   keysStatus: KeysStatus;
 }
 
+interface InternalTransportState {
+  userId: string | null;
+  transport: MessagingTransport | null;
+  snapshot: MessagingTransportSnapshot;
+}
+
 const IDLE_STATE: InternalMessagingState = {
   userId: null,
   status: "idle",
   session: null,
   keysStatus: "idle",
+};
+
+const IDLE_TRANSPORT_SNAPSHOT: MessagingTransportSnapshot = {
+  connectionStatus: "disconnected",
+  conversations: [],
+  conversationsLoading: false,
+  conversationsError: null,
+  activeConversationId: null,
+  timelines: {},
+  drafts: {},
+};
+
+const IDLE_TRANSPORT_STATE: InternalTransportState = {
+  userId: null,
+  transport: null,
+  snapshot: IDLE_TRANSPORT_SNAPSHOT,
 };
 
 export function MessagingProvider({
@@ -67,17 +112,39 @@ export function MessagingProvider({
   socket,
   timer = defaultTimer,
   publishIntervalMs = KEY_PUBLISH_INTERVAL_MS,
+  wsClientFactory,
+  createTransport,
+  transportApi,
+  draftStorage,
+  ackTimeoutMs,
 }: MessagingProviderProps) {
   const { user } = useAuth();
   const userId = user?.user_id ?? null;
 
   const [state, setState] = useState<InternalMessagingState>(IDLE_STATE);
+  const [transportState, setTransportState] =
+    useState<InternalTransportState>(IDLE_TRANSPORT_STATE);
 
   const sendFrameRef = useRef(sendFrame);
   sendFrameRef.current = sendFrame;
 
   const timerRef = useRef(timer);
   timerRef.current = timer;
+
+  const wsClientFactoryRef = useRef(wsClientFactory);
+  wsClientFactoryRef.current = wsClientFactory;
+
+  const createTransportRef = useRef(createTransport);
+  createTransportRef.current = createTransport;
+
+  const transportApiRef = useRef(transportApi);
+  transportApiRef.current = transportApi;
+
+  const draftStorageRef = useRef(draftStorage);
+  draftStorageRef.current = draftStorage;
+
+  const ackTimeoutMsRef = useRef(ackTimeoutMs);
+  ackTimeoutMsRef.current = ackTimeoutMs;
 
   useEffect(() => {
     if (!userId) {
@@ -159,6 +226,85 @@ export function MessagingProvider({
     };
   }, [userId, publishIntervalMs]);
 
+  useEffect(() => {
+    if (!userId) {
+      setTransportState(IDLE_TRANSPORT_STATE);
+      return;
+    }
+
+    let cancelled = false;
+    const wsClient = socket
+      ? null
+      : (wsClientFactoryRef.current ?? createWsClient)({ getToken: getAccessToken });
+
+    const forwardSendFrame = (frame: ClientFrame) => {
+      if (sendFrameRef.current) {
+        return sendFrameRef.current(frame);
+      }
+      if (wsClient) {
+        wsClient.send(frame);
+        return;
+      }
+      throw new Error("Messaging transport is not connected");
+    };
+
+    const transport = createTransportRef.current
+      ? createTransportRef.current({ userId, sendFrame: forwardSendFrame })
+      : createPlaintextTransport({
+          userId,
+          authFetch,
+          sendFrame: forwardSendFrame,
+          api: transportApiRef.current,
+          draftStorage: draftStorageRef.current,
+          ackTimeoutMs: ackTimeoutMsRef.current,
+        });
+
+    setTransportState({
+      userId,
+      transport,
+      snapshot: transport.getSnapshot(),
+    });
+
+    const unsubTransport = transport.subscribe((nextSnapshot) => {
+      if (cancelled) return;
+      setTransportState((prev) =>
+        prev.transport === transport ? { ...prev, snapshot: nextSnapshot } : prev,
+      );
+    });
+
+    // Live WsClient frames route strictly to the active transport (never SecureMessenger/historySync).
+    const unsubWsFrame = wsClient
+      ? wsClient.on("frame", (frame) => {
+          transport.handleServerFrame(frame);
+        })
+      : null;
+
+    const unsubWsStatus = wsClient
+      ? wsClient.on("status", (nextStatus) => {
+          transport.handleConnectionStatus(nextStatus);
+        })
+      : null;
+
+    if (wsClient) {
+      transport.handleConnectionStatus(wsClient.getStatus());
+      // Defer WebSocket connection past React StrictMode's synchronous mount/unmount cycle.
+      void Promise.resolve().then(() => {
+        if (!cancelled) {
+          wsClient.connect();
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      unsubWsFrame?.();
+      unsubWsStatus?.();
+      unsubTransport();
+      transport.dispose();
+      wsClient?.dispose();
+    };
+  }, [userId, socket]);
+
   const activeSession = state.userId === userId ? state.session : null;
 
   useEffect(() => {
@@ -173,19 +319,82 @@ export function MessagingProvider({
     };
   }, [activeSession, socket]);
 
+  const activeTransport =
+    userId && transportState.userId === userId ? transportState.transport : null;
+
+  const transportActions = useMemo(
+    () => ({
+      setActiveConversation: (conversationId: string | null) => {
+        activeTransport?.setActiveConversation(conversationId);
+      },
+      refreshConversations: async () => {
+        if (activeTransport) {
+          await activeTransport.refreshConversations();
+        }
+      },
+      startConversation: async (peerId: string) => {
+        if (!activeTransport) {
+          throw new Error("Messaging transport is not ready");
+        }
+        return activeTransport.startConversation(peerId);
+      },
+      loadOlderMessages: async (conversationId: string) => {
+        if (activeTransport) {
+          await activeTransport.loadOlderMessages(conversationId);
+        }
+      },
+      retryLoadMessages: async (conversationId: string) => {
+        if (activeTransport) {
+          await activeTransport.retryLoadMessages(conversationId);
+        }
+      },
+      sendMessage: (conversationId: string, text: string) => {
+        if (!activeTransport) {
+          return { ok: false as const, error: "Messaging transport is not ready" };
+        }
+        return activeTransport.sendMessage(conversationId, text);
+      },
+      retryMessage: (conversationId: string, clientMsgId: string) => {
+        if (!activeTransport) {
+          return { ok: false as const, error: "Messaging transport is not ready" };
+        }
+        return activeTransport.retryMessage(conversationId, clientMsgId);
+      },
+      setDraft: (conversationId: string, text: string) => {
+        activeTransport?.setDraft(conversationId, text);
+      },
+      markConversationRead: (conversationId: string) => {
+        activeTransport?.markConversationRead(conversationId);
+      },
+    }),
+    [activeTransport],
+  );
+
   const value = useMemo<MessagingContextValue>(() => {
-    if (!userId) {
-      return { status: "idle", session: null, keysStatus: "idle" };
-    }
-    if (state.userId !== userId) {
-      return { status: "starting", session: null, keysStatus: "idle" };
-    }
+    const snap = activeTransport ? transportState.snapshot : IDLE_TRANSPORT_SNAPSHOT;
+
+    const baseStatus: MessagingStatus = !userId
+      ? "idle"
+      : state.userId !== userId
+        ? "starting"
+        : state.status;
+    const baseKeysStatus: KeysStatus =
+      !userId || state.userId !== userId ? "idle" : state.keysStatus;
+
     return {
-      status: state.status,
-      session: state.session,
-      keysStatus: state.keysStatus,
+      status: baseStatus,
+      session: activeSession,
+      keysStatus: baseKeysStatus,
+      connectionStatus: snap.connectionStatus,
+      conversations: snap.conversations,
+      conversationsLoading: snap.conversationsLoading,
+      conversationsError: snap.conversationsError,
+      activeConversationId: snap.activeConversationId,
+      timelines: snap.timelines,
+      drafts: snap.drafts,
+      ...transportActions,
     };
-  }, [userId, state]);
+  }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);
 
   return <MessagingContext.Provider value={value}>{children}</MessagingContext.Provider>;
 }

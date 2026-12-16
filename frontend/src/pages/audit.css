@@ -1,15 +1,15 @@
 .audit-page {
   --audit-surface: var(--panel);
-  --audit-card-bg: #ffffff;
-  --audit-border: #cbd5e1;
-  --audit-hex-bg: #0f172a;
+  --audit-card-bg: var(--surface);
+  --audit-border: var(--border);
+  --audit-hex-bg: var(--hex-bg);
   --audit-hex-text: #e2e8f0;
-  --audit-compare-local-bg: #e8f5e9;
-  --audit-compare-local-border: #a5d6a7;
-  --audit-badge-bg: #fdecea;
-  --audit-badge-border: #f5c2c0;
+  --audit-compare-local-bg: var(--green-surface);
+  --audit-compare-local-border: var(--green-border);
+  --audit-badge-bg: var(--error-bg);
+  --audit-badge-border: var(--error-border);
   --audit-badge-text: var(--red);
-  --audit-focus: #1d4ed8;
+  --audit-focus: var(--focus-ring);
 
   display: flex;
   flex-direction: column;
@@ -254,6 +254,7 @@
 .audit-hex-box {
   background: var(--audit-hex-bg);
   color: var(--audit-hex-text);
+  border: 1px solid var(--audit-border);
   border-radius: 8px;
   padding: 0.9rem 1rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -314,7 +315,12 @@
 .audit-skeleton-card {
   height: 112px;
   border-radius: 10px;
-  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background: linear-gradient(
+    90deg,
+    var(--skeleton-base) 25%,
+    var(--skeleton-highlight) 50%,
+    var(--skeleton-base) 75%
+  );
   background-size: 200% 100%;
   animation: audit-shimmer 1.4s infinite linear;
 }

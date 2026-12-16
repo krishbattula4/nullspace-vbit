@@ -28,11 +28,16 @@ import {
   type RegisterRequest,
 } from "./auth";
 
+import { clearSessionRedirectState } from "./authRedirect";
+
+export type AuthEndReason = "none" | "expired" | "logged_out";
+
 export interface AuthContextValue {
   user: AuthUser | null;
   isLoading: boolean;
   isAuthenticated: boolean;
   isOffline: boolean;
+  authEndReason?: AuthEndReason;
   login: (username: string, password: string, keepSignedIn?: boolean) => Promise<AuthUser>;
   register: (input: RegisterRequest) => Promise<AuthUser>;
   logout: () => Promise<void>;
@@ -43,6 +48,7 @@ interface RestoreResult {
   user: AuthUser | null;
   offline: boolean;
   storageKind: RefreshStorageKind | null;
+  authEndReason: AuthEndReason;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -50,16 +56,21 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 async function attemptSessionRestore(): Promise<RestoreResult> {
   const refreshToken = getRefreshToken();
   if (!refreshToken) {
-    return { user: null, offline: false, storageKind: null };
+    return { user: null, offline: false, storageKind: null, authEndReason: "none" };
   }
   try {
     const accessToken = await refreshAccessToken();
     const restored = await fetchCurrentUserDirect(accessToken);
-    return { user: restored, offline: false, storageKind: getRefreshStorageKind() };
+    return {
+      user: restored,
+      offline: false,
+      storageKind: getRefreshStorageKind(),
+      authEndReason: "none",
+    };
   } catch (err) {
     if (err instanceof AuthError && isTerminalAuthError(err.status, err.detail)) {
       clearTokens();
-      return { user: null, offline: false, storageKind: null };
+      return { user: null, offline: false, storageKind: null, authEndReason: "expired" };
     }
     const stillHasRefreshToken = Boolean(getRefreshToken());
     const isOfflineError =
@@ -69,6 +80,7 @@ async function attemptSessionRestore(): Promise<RestoreResult> {
       user: null,
       offline: isOfflineError,
       storageKind: isOfflineError ? getRefreshStorageKind() : null,
+      authEndReason: "none",
     };
   }
 }
@@ -77,6 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isOffline, setIsOffline] = useState<boolean>(false);
+  const [authEndReason, setAuthEndReason] = useState<AuthEndReason>("none");
   // Preserved across React 18 StrictMode double-mount so single-use refresh runs only once.
   const restorePromiseRef = useRef<Promise<RestoreResult> | null>(null);
   const sessionEpochRef = useRef(0);
@@ -103,6 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         persistUserId(null);
       }
       setIsOffline(result.offline);
+      setAuthEndReason(result.authEndReason);
       setIsLoading(false);
     },
     [persistUserId],
@@ -118,6 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setUser(null);
       setIsOffline(false);
+      setAuthEndReason("expired");
     });
     const unsubscribeOffline = setOfflineStateListener((offline) => {
       setIsOffline(offline);
@@ -136,6 +151,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         sessionEpochRef.current += 1;
         sessionKindRef.current = null;
         clearTokens();
+        clearSessionRedirectState();
+        setAuthEndReason("logged_out");
         setUser(null);
         setIsOffline(false);
         setIsLoading(false);
@@ -238,6 +255,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (storageKind === "local") {
           persistUserId(currentUser.user_id);
         }
+        clearSessionRedirectState();
+        setAuthEndReason("none");
         setIsOffline(false);
         setIsLoading(false);
         return currentUser;
@@ -278,6 +297,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (wasPersistent) {
       persistUserId(null);
     }
+    clearSessionRedirectState();
+    setAuthEndReason("logged_out");
     setUser(null);
     setIsOffline(false);
     setIsLoading(false);
@@ -290,12 +311,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isLoading,
       isAuthenticated: user !== null,
       isOffline,
+      authEndReason,
       login,
       register,
       logout,
       retryConnection,
     }),
-    [user, isLoading, isOffline, login, register, logout, retryConnection],
+    [user, isLoading, isOffline, authEndReason, login, register, logout, retryConnection],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

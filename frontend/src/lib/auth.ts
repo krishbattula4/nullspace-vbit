@@ -1,3 +1,5 @@
+import { clearSessionRedirectState, markSessionExpired } from "./authRedirect";
+
 export const REFRESH_TOKEN_STORAGE_KEY = "nullspace.refresh";
 export const USER_ID_STORAGE_KEY = "nullspace.user";
 export const AUTH_REFRESH_LOCK_NAME = "nullspace-auth-refresh";
@@ -236,10 +238,16 @@ function notifyOffline(offline: boolean): void {
 }
 
 function redirectToLogin(): void {
-  authFailureListener?.();
   const loc = globalThis.location;
-  if (!loc) return;
+  if (!loc) {
+    markSessionExpired(null);
+    authFailureListener?.();
+    return;
+  }
   if (loc.pathname === "/login") return;
+  const currentDestination = `${loc.pathname ?? ""}${loc.search ?? ""}${loc.hash ?? ""}`;
+  markSessionExpired(currentDestination);
+  authFailureListener?.();
   if (typeof loc.assign === "function") {
     loc.assign("/login");
   } else {
@@ -582,6 +590,7 @@ export async function fetchCurrentUserDirect(token: string): Promise<AuthUser> {
 export async function logoutUser(): Promise<void> {
   const refreshToken = getRefreshToken();
   clearTokens();
+  clearSessionRedirectState();
   notifyOffline(false);
 
   if (!refreshToken) {
