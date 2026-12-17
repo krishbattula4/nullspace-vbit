@@ -1,3 +1,6 @@
+import { clearSessionRedirectState, markSessionExpired } from "./authRedirect";
+import { clearUserSessionStorage } from "./draftStore";
+
 export const REFRESH_TOKEN_STORAGE_KEY = "nullspace.refresh";
 export const USER_ID_STORAGE_KEY = "nullspace.user";
 export const AUTH_REFRESH_LOCK_NAME = "nullspace-auth-refresh";
@@ -236,10 +239,16 @@ function notifyOffline(offline: boolean): void {
 }
 
 function redirectToLogin(): void {
-  authFailureListener?.();
   const loc = globalThis.location;
-  if (!loc) return;
+  if (!loc) {
+    markSessionExpired(null);
+    authFailureListener?.();
+    return;
+  }
   if (loc.pathname === "/login") return;
+  const currentDestination = `${loc.pathname ?? ""}${loc.search ?? ""}${loc.hash ?? ""}`;
+  markSessionExpired(currentDestination);
+  authFailureListener?.();
   if (typeof loc.assign === "function") {
     loc.assign("/login");
   } else {
@@ -579,9 +588,22 @@ export async function fetchCurrentUserDirect(token: string): Promise<AuthUser> {
   return (await res.json()) as AuthUser;
 }
 
-export async function logoutUser(): Promise<void> {
+export async function logoutUser(userId?: string): Promise<void> {
+  const storageKind = getRefreshStorageKind();
+  let resolvedUserId = userId ?? null;
+  if (!resolvedUserId && storageKind === "local") {
+    try {
+      resolvedUserId = getLocalStorage()?.getItem(USER_ID_STORAGE_KEY) ?? null;
+    } catch {
+      resolvedUserId = null;
+    }
+  }
   const refreshToken = getRefreshToken();
   clearTokens();
+  clearSessionRedirectState();
+  if (resolvedUserId) {
+    clearUserSessionStorage(resolvedUserId);
+  }
   notifyOffline(false);
 
   if (!refreshToken) {

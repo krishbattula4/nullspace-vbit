@@ -1,5 +1,11 @@
 import { createContext, useContext } from "react";
 import type { MessagingSession } from "./session";
+import type {
+  ConnectionStatus,
+  ConversationItem,
+  ConversationTimelineState,
+  SendMessageResult,
+} from "./transport";
 
 export type MessagingStatus = "idle" | "starting" | "ready" | "error";
 
@@ -9,6 +15,22 @@ export interface MessagingContextValue {
   status: MessagingStatus;
   session: MessagingSession | null;
   keysStatus: KeysStatus;
+  connectionStatus: ConnectionStatus;
+  conversations: ConversationItem[];
+  conversationsLoading: boolean;
+  conversationsError: string | null;
+  activeConversationId: string | null;
+  timelines: Record<string, ConversationTimelineState>;
+  drafts: Record<string, string>;
+  setActiveConversation: (conversationId: string | null) => void;
+  refreshConversations: () => Promise<void>;
+  startConversation: (peerId: string) => Promise<ConversationItem>;
+  loadOlderMessages: (conversationId: string) => Promise<void>;
+  retryLoadMessages: (conversationId: string) => Promise<void>;
+  sendMessage: (conversationId: string, text: string) => SendMessageResult;
+  retryMessage: (conversationId: string, clientMsgId: string) => SendMessageResult;
+  setDraft: (conversationId: string, text: string) => void;
+  markConversationRead: (conversationId: string) => void;
 }
 
 export const MessagingContext = createContext<MessagingContextValue | null>(null);

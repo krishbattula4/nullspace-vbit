@@ -406,8 +406,22 @@ describe("AuditPage", () => {
     expect(auditLink).toHaveAttribute("href", "/audit");
   });
 
-  it("keeps audit.css light-only without prefers-color-scheme: dark", () => {
+  it("keeps audit.css free of prefers-color-scheme: dark while using theme tokens and rendering in dark theme", async () => {
     const cssText = readFileSync(resolve(__dirname, "audit.css"), "utf8");
     expect(cssText).not.toMatch(/prefers-color-scheme\s*:\s*dark/i);
+    expect(cssText).toContain("--audit-card-bg: var(--surface);");
+    expect(cssText).toContain("--audit-compare-local-bg: var(--green-surface);");
+    expect(cssText).toContain("--audit-badge-bg: var(--error-bg);");
+
+    vi.spyOn(authModule, "authFetch").mockImplementation(async () =>
+      jsonResponse(FULL_AUDIT_FIXTURE),
+    );
+    document.documentElement.setAttribute("data-theme", "dark");
+    render(<AuditPage />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "What the server knows about you" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("alice_demo")).toBeInTheDocument();
+    document.documentElement.removeAttribute("data-theme");
   });
 });

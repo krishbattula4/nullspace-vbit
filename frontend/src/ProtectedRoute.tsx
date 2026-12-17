@@ -4,7 +4,7 @@ import { getRefreshToken } from "./lib/auth";
 import { useAuth } from "./lib/AuthContext";
 
 export function ProtectedRoute({ children }: { children?: ReactNode }) {
-  const { isAuthenticated, isLoading, isOffline } = useAuth();
+  const { isAuthenticated, isLoading, isOffline, authEndReason } = useAuth();
   const location = useLocation();
 
   if (isLoading) {
@@ -23,7 +23,16 @@ export function ProtectedRoute({ children }: { children?: ReactNode }) {
         </section>
       );
     }
-    return <Navigate to="/login" replace state={{ from: location }} />;
+    if (authEndReason === "logged_out") {
+      return <Navigate to="/login" replace />;
+    }
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: location, sessionExpired: authEndReason === "expired" }}
+      />
+    );
   }
 
   return <>{children ?? <Outlet />}</>;

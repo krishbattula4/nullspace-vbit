@@ -12,7 +12,9 @@ import type { AuthUser } from "../lib/auth";
 import type { ServerFrame } from "../lib/protocol";
 import { MessageStore } from "../store/messageStore";
 import { FakeKeyServer } from "../test/fakeKeyServer";
+import { encodePlaintextBody, type PlaintextTransportApi } from "./plaintextTransport";
 import type { MessagingSession } from "./session";
+import type { MessagingTransport, MessagingTransportSnapshot } from "./transport";
 import {
   KEY_PUBLISH_INTERVAL_MS,
   MessagingProvider,
@@ -20,6 +22,8 @@ import {
   type MessagingTimer,
 } from "./MessagingProvider";
 import { useMessaging } from "./useMessaging";
+import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
+import type { ClientFrame } from "../lib/protocol";
 
 const sessionTracker = vi.hoisted(() => ({
   created: [] as MessagingSession[],
@@ -74,6 +78,8 @@ vi.mock("../lib/AuthContext", () => ({
 vi.mock("../lib/auth", () => ({
   authFetch: (path: string, init?: RequestInit) => authMock.authFetch(path, init),
   getAccessToken: () => authMock.getAccessToken(),
+  getRefreshToken: () => null,
+  refreshAccessToken: vi.fn(),
 }));
 
 function makeAuthUser(userId: string, username: string): AuthUser {
@@ -118,7 +124,27 @@ describe("MessagingProvider & useMessaging", () => {
   }
 
   beforeEach(() => {
+    localStorage.clear();
     vi.stubGlobal("crypto", webcrypto);
+    // Prevent existing key-publishing tests from opening real network WebSockets in jsdom.
+    vi.stubGlobal(
+      "WebSocket",
+      class NoopWebSocket {
+        static readonly CONNECTING = 0;
+        static readonly OPEN = 1;
+        static readonly CLOSING = 2;
+        static readonly CLOSED = 3;
+        readyState = 0;
+        onopen: ((ev: unknown) => void) | null = null;
+        onmessage: ((ev: unknown) => void) | null = null;
+        onclose: ((ev: unknown) => void) | null = null;
+        onerror: ((ev: unknown) => void) | null = null;
+        send() {}
+        close() {
+          this.readyState = 3;
+        }
+      },
+    );
     // jsdom's ArrayBuffer differs from Node's realm ArrayBuffer returned by fake-indexeddb/structuredClone
     const origHasInstance = Object.getOwnPropertyDescriptor(
       ArrayBuffer,
@@ -447,5 +473,244 @@ describe("MessagingProvider & useMessaging", () => {
 
     unmount();
     expect(unsubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes live WsClient frames strictly to PlaintextTransport without calling SecureMessenger or historySync, and isolates drafts per user", async () => {
+    const aliceId = crypto.randomUUID();
+    const bobId = crypto.randomUUID();
+    const convId = crypto.randomUUID();
+    const msgId = crypto.randomUUID();
+    userIdsToClean.add(aliceId);
+    userIdsToClean.add(bobId);
+
+    class MockWsClient implements WsClient {
+      status: WsConnectionStatus = "disconnected";
+      disposed = false;
+      connected = false;
+      sentFrames: ClientFrame[] = [];
+      listeners = new Map<WsEventName, Set<WsEventHandler<WsEventName>>>();
+
+      connect() {
+        this.connected = true;
+      }
+      disconnect() {
+        this.setStatus("disconnected");
+      }
+      dispose() {
+        this.disposed = true;
+        this.listeners.clear();
+      }
+      send(frame: ClientFrame) {
+        this.sentFrames.push(frame);
+      }
+      isAuthenticated() {
+        return this.status === "authenticated";
+      }
+      isDisposed() {
+        return this.disposed;
+      }
+      getStatus() {
+        return this.status;
+      }
+      getUserId() {
+        return authMock.user?.user_id ?? null;
+      }
+      on<K extends WsEventName>(event: K, handler: WsEventHandler<K>) {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(handler as WsEventHandler<WsEventName>);
+        return () => set?.delete(handler as WsEventHandler<WsEventName>);
+      }
+      setStatus(next: WsConnectionStatus) {
+        this.status = next;
+        for (const h of this.listeners.get("status") ?? []) {
+          (h as WsEventHandler<"status">)(next);
+        }
+      }
+      emitFrame(frame: ServerFrame) {
+        for (const h of this.listeners.get("frame") ?? []) {
+          (h as WsEventHandler<"frame">)(frame);
+        }
+      }
+    }
+
+    const clients: MockWsClient[] = [];
+    const api: PlaintextTransportApi = {
+      listConversations: vi.fn().mockResolvedValue([
+        {
+          id: convId,
+          peer: {
+            user_id: bobId,
+            username: "bob",
+            display_name: "Bob",
+            created_at: "2026-12-01T00:00:00.000000Z",
+          },
+          createdAt: "2026-12-01T00:00:00.000000Z",
+          lastMessageAt: null,
+          unreadCount: 0,
+        },
+      ]),
+      createConversation: vi.fn(),
+      fetchMessages: vi.fn().mockResolvedValue([]),
+    };
+
+    let latestCtx!: ReturnType<typeof useMessaging>;
+    function TransportProbe() {
+      latestCtx = useMessaging();
+      return (
+        <div>
+          <span data-testid="keys-status">{latestCtx.keysStatus}</span>
+          <span data-testid="conn-status">{latestCtx.connectionStatus}</span>
+          <span data-testid="conv-count">{latestCtx.conversations.length}</span>
+          <span data-testid="draft-val">{latestCtx.drafts[convId] ?? ""}</span>
+          <span data-testid="msg-count">
+            {latestCtx.timelines[convId]?.messages.length ?? 0}
+          </span>
+        </div>
+      );
+    }
+
+    authMock.user = makeAuthUser(aliceId, "alice");
+    const { rerender } = render(
+      <MessagingProvider
+        wsClientFactory={() => {
+          const c = new MockWsClient();
+          clients.push(c);
+          return c;
+        }}
+        transportApi={api}
+      >
+        <TransportProbe />
+      </MessagingProvider>,
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("keys-status")).toHaveTextContent("ok");
+      },
+      { timeout: 10_000 },
+    );
+
+    await waitFor(() => {
+      expect(clients).toHaveLength(1);
+      expect(clients[0].connected).toBe(true);
+    });
+
+    const activeSession = Array.from(sessionTracker.openSet)[0];
+    const secureHandleSpy = vi.spyOn(activeSession, "handleServerFrame");
+    const syncSpy = vi.spyOn(activeSession, "syncConversation");
+
+    await act(async () => {
+      clients[0].setStatus("authenticated");
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("conn-status")).toHaveTextContent("authenticated");
+      expect(screen.getByTestId("conv-count")).toHaveTextContent("1");
+    });
+
+    // Save a draft for Alice
+    await act(async () => {
+      latestCtx.setDraft(convId, "Alice draft");
+    });
+    expect(screen.getByTestId("draft-val")).toHaveTextContent("Alice draft");
+
+    // Incoming plaintext MESSAGE frame goes strictly to PlaintextTransport
+    await act(async () => {
+      clients[0].emitFrame({
+        v: 1,
+        type: "MESSAGE",
+        message_id: msgId,
+        conversation_id: convId,
+        sender_id: bobId,
+        version_no: 1,
+        ctype: 1,
+        body: encodePlaintextBody("Plaintext hello"),
+        created_at: "2026-12-10T12:00:00Z",
+      });
+    });
+
+    expect(screen.getByTestId("msg-count")).toHaveTextContent("1");
+    expect(latestCtx.timelines[convId].messages[0].text).toBe("Plaintext hello");
+    expect(secureHandleSpy).not.toHaveBeenCalled();
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    // Switch to Bob: Alice's WsClient is disposed, Bob has no Alice draft
+    authMock.user = makeAuthUser(bobId, "bob");
+    rerender(
+      <MessagingProvider
+        wsClientFactory={() => {
+          const c = new MockWsClient();
+          clients.push(c);
+          return c;
+        }}
+        transportApi={api}
+      >
+        <TransportProbe />
+      </MessagingProvider>,
+    );
+
+    await waitFor(() => {
+      expect(clients[0].disposed).toBe(true);
+      expect(clients).toHaveLength(2);
+    });
+    expect(screen.getByTestId("draft-val")).toHaveTextContent("");
+    expect(screen.getByTestId("msg-count")).toHaveTextContent("0");
+  });
+
+  it("supports swapping transport via createTransport boundary", async () => {
+    const aliceId = trackUserId("swap-alice");
+    authMock.user = makeAuthUser(aliceId, "alice");
+
+    const customSnapshot: MessagingTransportSnapshot = {
+      connectionStatus: "authenticated",
+      conversations: [],
+      conversationsLoading: false,
+      conversationsError: null,
+      activeConversationId: null,
+      timelines: {},
+      drafts: { c1: "from-custom-transport" },
+    };
+
+    const customTransport: MessagingTransport = {
+      getSnapshot: () => customSnapshot,
+      subscribe: () => () => {},
+      handleServerFrame: vi.fn(),
+      handleConnectionStatus: vi.fn(),
+      setActiveConversation: vi.fn(),
+      refreshConversations: vi.fn().mockResolvedValue(undefined),
+      startConversation: vi.fn(),
+      loadOlderMessages: vi.fn().mockResolvedValue(undefined),
+      retryLoadMessages: vi.fn().mockResolvedValue(undefined),
+      sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "custom-id" }),
+      retryMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "custom-id" }),
+      setDraft: vi.fn(),
+      markConversationRead: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    function SwapProbe() {
+      const ctx = useMessaging();
+      return (
+        <div>
+          <span data-testid="swap-status">{ctx.connectionStatus}</span>
+          <span data-testid="swap-draft">{ctx.drafts.c1}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <MessagingProvider createTransport={() => customTransport}>
+        <SwapProbe />
+      </MessagingProvider>,
+    );
+
+    expect(screen.getByTestId("swap-status")).toHaveTextContent("authenticated");
+    expect(screen.getByTestId("swap-draft")).toHaveTextContent("from-custom-transport");
+    unmount();
+    expect(customTransport.dispose).toHaveBeenCalledTimes(1);
   });
 });
