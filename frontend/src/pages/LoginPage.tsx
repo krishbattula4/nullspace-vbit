@@ -1,13 +1,14 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { AuthError } from "../lib/auth";
+import {
+  clearSessionRedirectState,
+  extractSessionExpiredFromState,
+  readSessionExpiredFlag,
+  resolvePostLoginDestination,
+  SESSION_EXPIRED_MESSAGE,
+} from "../lib/authRedirect";
 import { useAuth } from "../lib/AuthContext";
-
-interface LocationState {
-  from?: {
-    pathname?: string;
-  };
-}
 
 interface LoginErrors {
   username?: string;
@@ -22,7 +23,7 @@ function getLastUsername(): string {
 }
 
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, authEndReason } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -34,7 +35,9 @@ export function LoginPage() {
   const [errors, setErrors] = useState<LoginErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const destination = (location.state as LocationState | null)?.from?.pathname || "/chat";
+  const sessionExpired =
+    authEndReason !== "logged_out" &&
+    (extractSessionExpiredFromState(location.state) || readSessionExpiredFlag());
   const formError = retrySeconds > 0
     ? `Too many attempts. Try again in ${retrySeconds} seconds`
     : errors.form;
@@ -65,13 +68,15 @@ export function LoginPage() {
       return;
     }
 
+    const postLoginDestination = resolvePostLoginDestination(location);
     setErrors({});
     setIsSubmitting(true);
 
     try {
       await login(trimmedUsername, password, keepSignedIn);
+      clearSessionRedirectState();
       try { window.localStorage.setItem(LAST_USERNAME_KEY, trimmedUsername); } catch { /* ignore */ }
-      navigate(destination, { replace: true });
+      navigate(postLoginDestination, { replace: true });
     } catch (err) {
       if (err instanceof AuthError && err.status === 429) {
         const seconds = err.retryAfterSeconds ?? 30;
@@ -93,6 +98,12 @@ export function LoginPage() {
     <section className="card auth-card">
       <h1>Log in</h1>
       <p className="muted">Sign in to continue to your encrypted conversations.</p>
+
+      {sessionExpired && (
+        <p className="session-expired-notice" role="status">
+          {SESSION_EXPIRED_MESSAGE}
+        </p>
+      )}
 
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         {formError && (

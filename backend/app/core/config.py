@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     rate_limit_bundle_user_window: int = Field(default=3600, ge=1)
     rate_limit_ws_message_count: int = Field(default=30, ge=1)
     rate_limit_ws_message_window: int = Field(default=10, ge=1)
+    rate_limit_audit_count: int = Field(default=20, ge=1)
+    rate_limit_audit_window: int = Field(default=60, ge=1)
 
     enable_hsts: bool = False
     max_body_auth_bytes: int = Field(default=16 * 1024, ge=1)

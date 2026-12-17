@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, conversations, health, keys, users, ws
+from app.api import audit, auth, conversations, health, keys, users, ws
 from app.core.body_limit import BodyLimitMiddleware
 from app.core.config import get_settings
 from app.core.db import dispose_engine
@@ -54,6 +54,7 @@ def create_app() -> FastAPI:
     app.include_router(users.router)
     app.include_router(conversations.router)
     app.include_router(keys.router)
+    app.include_router(audit.router)
     return app
 
 

@@ -1,15 +1,208 @@
-import { useParams } from "react-router-dom";
+import { useEffect, useMemo } from "react";
+import { Link, useParams } from "react-router-dom";
+import { Avatar } from "../components/Avatar";
+import { ChatTimeline } from "../components/ChatTimeline";
+import { ConversationList } from "../components/ConversationList";
+import { MessageComposer } from "../components/MessageComposer";
+import type { ConnectionStatus } from "../messaging/transport";
+import { useMessaging } from "../messaging/useMessaging";
+import "./chat.css";
+
+function getConnectionBadge(status: ConnectionStatus): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case "authenticated":
+      return { label: "Connected", className: "chat-status-pill chat-status-ok" };
+    case "connecting":
+      return { label: "Connecting...", className: "chat-status-pill chat-status-warn" };
+    case "authenticating":
+      return { label: "Authenticating...", className: "chat-status-pill chat-status-warn" };
+    case "reconnecting":
+      return { label: "Reconnecting...", className: "chat-status-pill chat-status-warn" };
+    case "auth_failed":
+      return { label: "Session expired", className: "chat-status-pill chat-status-error" };
+    case "disconnected":
+    default:
+      return { label: "Disconnected", className: "chat-status-pill chat-status-warn" };
+  }
+}
 
 export function ChatPage() {
-  const { conversationId } = useParams();
-  // P2.6 builds the conversation list, chat view and composer here.
+  const { conversationId } = useParams<{ conversationId?: string }>();
+  const {
+    conversations,
+    conversationsLoading,
+    conversationsError,
+    connectionStatus,
+    timelines,
+    setActiveConversation,
+    refreshConversations,
+  } = useMessaging();
+
+  useEffect(() => {
+    setActiveConversation(conversationId ?? null);
+    return () => {
+      setActiveConversation(null);
+    };
+  }, [conversationId, setActiveConversation]);
+
+  const activeConversation = useMemo(
+    () =>
+      conversationId
+        ? conversations.find((conv) => conv.id === conversationId) ?? null
+        : null,
+    [conversationId, conversations],
+  );
+
+  const activeTimeline = conversationId ? timelines[conversationId] : undefined;
+  const connectionBadge = getConnectionBadge(connectionStatus);
+
+  const isLoadingMissingConversation =
+    Boolean(conversationId) &&
+    !activeConversation &&
+    ((conversationsLoading && conversations.length === 0) ||
+      Boolean(activeTimeline?.isLoadingInitial));
+
+  const isErrorLoadingConversations =
+    Boolean(conversationId) &&
+    !activeConversation &&
+    !isLoadingMissingConversation &&
+    Boolean(conversationsError) &&
+    conversations.length === 0;
+
   return (
-    <section className="card">
-      <h1>Chat</h1>
-      <p className="muted">
-        {conversationId ? `Conversation ${conversationId}` : "No conversation selected."} Implemented in
-        task P2.6.
-      </p>
+    <section
+      className={`chat-shell${conversationId ? " chat-has-active" : ""}`}
+      aria-label="Chat workspace"
+    >
+      <div className="chat-sidebar-pane">
+        <ConversationList />
+      </div>
+
+      <div className="chat-main-pane">
+        {!conversationId && (
+          <div className="chat-welcome">
+            <h2>Select a conversation</h2>
+            <p>
+              Choose a conversation from the list or search for a username to start chatting.
+            </p>
+          </div>
+        )}
+
+        {conversationId && activeConversation && (
+          <>
+            <header className="chat-pane-header">
+              <Link
+                to="/chat"
+                className="chat-back-btn"
+                aria-label="Back to conversations"
+              >
+                <span aria-hidden="true">&#x2190;</span> Back
+              </Link>
+              <Avatar
+                seed={activeConversation.peer.user_id}
+                displayName={activeConversation.peer.display_name}
+                username={activeConversation.peer.username}
+                size="md"
+                decorative
+              />
+              <div className="chat-header-peer">
+                <h2 className="chat-header-name">{activeConversation.peer.display_name}</h2>
+                <span className="chat-header-username">
+                  @{activeConversation.peer.username}
+                </span>
+              </div>
+              <span className={connectionBadge.className} role="status" aria-live="polite">
+                {connectionBadge.label}
+              </span>
+            </header>
+
+            <ChatTimeline
+              conversationId={activeConversation.id}
+              peer={activeConversation.peer}
+            />
+            <MessageComposer
+              conversationId={activeConversation.id}
+              peerDisplayName={activeConversation.peer.display_name}
+            />
+          </>
+        )}
+
+        {conversationId && !activeConversation && (
+          <>
+            <header className="chat-pane-header">
+              <Link
+                to="/chat"
+                className="chat-back-btn"
+                aria-label="Back to conversations"
+              >
+                <span aria-hidden="true">&#x2190;</span> Back
+              </Link>
+              <div className="chat-header-peer">
+                <h2 className="chat-header-name">Conversation</h2>
+              </div>
+              <span className={connectionBadge.className} role="status" aria-live="polite">
+                {connectionBadge.label}
+              </span>
+            </header>
+
+            {isLoadingMissingConversation && (
+              <div
+                className="timeline-skeleton-stack"
+                style={{ padding: "1rem" }}
+                aria-busy="true"
+                aria-label="Loading conversation"
+              >
+                <div className="timeline-skeleton-bubble" />
+                <div className="timeline-skeleton-bubble timeline-skeleton-bubble-own" />
+                <div className="timeline-skeleton-bubble" />
+              </div>
+            )}
+
+            {isErrorLoadingConversations && (
+              <div className="chat-not-found" role="alert">
+                <h2>Unable to load conversation</h2>
+                <p>{conversationsError}</p>
+                <div className="chat-state-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void refreshConversations()}
+                  >
+                    Try again
+                  </button>
+                  <Link to="/chat" className="btn-secondary chat-state-link">
+                    Back to conversations
+                  </Link>
+                </div>
+              </div>
+            )}
+
+            {!isLoadingMissingConversation && !isErrorLoadingConversations && (
+              <div className="chat-not-found" role="status">
+                <h2>Conversation not found</h2>
+                <p>
+                  This conversation does not exist or you do not have access to it.
+                </p>
+                <div className="chat-state-actions">
+                  <Link to="/chat" className="btn-primary chat-state-link">
+                    Back to conversations
+                  </Link>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void refreshConversations()}
+                  >
+                    Refresh
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </section>
   );
 }

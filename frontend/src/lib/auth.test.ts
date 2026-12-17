@@ -15,6 +15,11 @@ import {
   setOfflineStateListener,
   setTokens,
 } from "./auth";
+import {
+  RETURN_TO_STORAGE_KEY,
+  SESSION_EXPIRED_STORAGE_KEY,
+  markSessionExpired,
+} from "./authRedirect";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -196,6 +201,39 @@ describe("auth token management", () => {
     expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBeNull();
     expect(locationAssignSpy).toHaveBeenCalledTimes(1);
     expect(locationAssignSpy).toHaveBeenCalledWith("/login");
+    expect(sessionStorage.getItem(SESSION_EXPIRED_STORAGE_KEY)).toBe("1");
+    expect(sessionStorage.getItem(RETURN_TO_STORAGE_KEY)).toBe("/chat");
+  });
+
+  it("preserves /chat/:conversationId in sessionStorage on session expiry and clears expiry state on logout", async () => {
+    vi.stubGlobal("location", {
+      pathname: "/chat/conv-expiry-99",
+      search: "",
+      hash: "",
+      href: "http://localhost:5173/chat/conv-expiry-99",
+      assign: locationAssignSpy,
+    });
+    setTokens("expired-access", "revoked-refresh");
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401))
+      .mockResolvedValueOnce(jsonResponse({ detail: "token_expired" }, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await authFetch("/conversations");
+
+    expect(res.status).toBe(401);
+    expect(locationAssignSpy).toHaveBeenCalledWith("/login");
+    expect(sessionStorage.getItem(SESSION_EXPIRED_STORAGE_KEY)).toBe("1");
+    expect(sessionStorage.getItem(RETURN_TO_STORAGE_KEY)).toBe("/chat/conv-expiry-99");
+
+    // Normal logout clears any stored session expiry marker and return destination.
+    markSessionExpired("/chat/conv-expiry-99");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(null, { status: 204 })));
+    await logoutUser();
+    expect(sessionStorage.getItem(SESSION_EXPIRED_STORAGE_KEY)).toBeNull();
+    expect(sessionStorage.getItem(RETURN_TO_STORAGE_KEY)).toBeNull();
   });
 
   it("deduplicates five simultaneous refresh calls into one /auth/refresh request and clears shared promise afterwards", async () => {

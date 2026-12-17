@@ -6,9 +6,9 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import jwt
 import pytest
 from httpx import AsyncClient
-from jose import jwt
 from pydantic import ValidationError
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
@@ -395,7 +395,7 @@ def test_decode_token_claims_validation(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(TokenInvalid, match="Token missing required claim 'jti'"):
         decode_token(no_jti, expected_type="access")
 
-    # 3. Missing exp when jose options permit
+    # 3. Missing exp when decode options permit
     no_exp = jwt.encode(
         {"sub": str(uuid.uuid4()), "type": "access", "jti": str(uuid.uuid4())},
         settings.jwt_secret,
@@ -405,7 +405,7 @@ def test_decode_token_claims_validation(monkeypatch: pytest.MonkeyPatch) -> None
     orig_decode = jwt.decode
 
     def fake_decode(*args, **kwargs):
-        opts = {**kwargs, "options": {"verify_exp": False, "require_exp": False}}
+        opts = {**kwargs, "options": {"verify_exp": False, "require": []}}
         claims = orig_decode(*args, **opts)
         claims.pop("exp", None)
         return claims
