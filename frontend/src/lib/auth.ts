@@ -1,4 +1,5 @@
 import { clearSessionRedirectState, markSessionExpired } from "./authRedirect";
+import { clearUserSessionStorage } from "./draftStore";
 
 export const REFRESH_TOKEN_STORAGE_KEY = "nullspace.refresh";
 export const USER_ID_STORAGE_KEY = "nullspace.user";
@@ -587,10 +588,22 @@ export async function fetchCurrentUserDirect(token: string): Promise<AuthUser> {
   return (await res.json()) as AuthUser;
 }
 
-export async function logoutUser(): Promise<void> {
+export async function logoutUser(userId?: string): Promise<void> {
+  const storageKind = getRefreshStorageKind();
+  let resolvedUserId = userId ?? null;
+  if (!resolvedUserId && storageKind === "local") {
+    try {
+      resolvedUserId = getLocalStorage()?.getItem(USER_ID_STORAGE_KEY) ?? null;
+    } catch {
+      resolvedUserId = null;
+    }
+  }
   const refreshToken = getRefreshToken();
   clearTokens();
   clearSessionRedirectState();
+  if (resolvedUserId) {
+    clearUserSessionStorage(resolvedUserId);
+  }
   notifyOffline(false);
 
   if (!refreshToken) {

@@ -4,8 +4,18 @@ import {
   DEFAULT_HISTORY_PAGE_SIZE as CHAT_API_DEFAULT_PAGE_SIZE,
   type ConversationApiRecord,
 } from "../lib/chatApi";
-import { createDraftStore, type DraftStore, type StorageLike } from "../lib/draftStore";
-import type { ServerHistoryMessage } from "../lib/history";
+import {
+  createDraftStore,
+  getUnreadSessionEpoch,
+  getUnreadStorageKey,
+  registerUnreadCleanup,
+  resolveStorage,
+  UNREAD_STORAGE_PREFIX,
+  type DraftStorageKind,
+  type DraftStore,
+  type StorageLike,
+} from "../lib/draftStore";
+import { normalizeTimestamp, type ServerHistoryMessage } from "../lib/history";
 import {
   MAX_BODY_BYTES,
   encodeClientFrame,
@@ -34,7 +44,7 @@ export type { ConversationApiRecord };
 export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
 export const DEFAULT_ACK_TIMEOUT_MS = 10_000;
 export const DEFAULT_HISTORY_PAGE_SIZE = CHAT_API_DEFAULT_PAGE_SIZE;
-export const UNREAD_STORAGE_PREFIX = "nullspace.unread.";
+export { UNREAD_STORAGE_PREFIX };
 
 const BASE64_CHUNK_SIZE = 8192;
 const textEncoder = new TextEncoder();
@@ -74,6 +84,7 @@ export interface PlaintextTransportOptions {
   sendFrame: (frame: ClientFrame) => void | Promise<void>;
   api?: PlaintextTransportApi;
   draftStorage?: StorageLike | null;
+  storageKind?: DraftStorageKind;
   timer?: PlaintextTransportTimer;
   ackTimeoutMs?: number;
   pageSize?: number;
@@ -91,24 +102,14 @@ interface PendingConversationActivity {
   unreadDelta: number;
 }
 
+interface RefreshOverlapAnchor {
+  ids: Set<string>;
+  clientMsgIds: Set<string>;
+}
+
 interface StoredUnreadEntry {
   unreadCount: number;
   lastReadAt: string | null;
-}
-
-function resolveDefaultStorage(): StorageLike | null {
-  try {
-    if (typeof globalThis.localStorage === "undefined") {
-      return null;
-    }
-    return globalThis.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-function getUnreadStorageKey(userId: string): string {
-  return `${UNREAD_STORAGE_PREFIX}${userId}`;
 }
 
 function loadUnreadMapForUser(
@@ -262,14 +263,59 @@ function pickHigherStatus(
   return DELIVERY_RANK[incoming] >= DELIVERY_RANK[current] ? incoming : current;
 }
 
+function sortableTimestamp(ts: string): string {
+  try {
+    return normalizeTimestamp(ts);
+  } catch {
+    return ts;
+  }
+}
+
 function compareTimelineMessages(a: TimelineMessage, b: TimelineMessage): number {
-  if (a.createdAt < b.createdAt) return -1;
-  if (a.createdAt > b.createdAt) return 1;
+  const tsA = sortableTimestamp(a.createdAt);
+  const tsB = sortableTimestamp(b.createdAt);
+  if (tsA < tsB) return -1;
+  if (tsA > tsB) return 1;
   const keyA = a.id ?? a.localKey;
   const keyB = b.id ?? b.localKey;
   if (keyA < keyB) return -1;
   if (keyA > keyB) return 1;
   return 0;
+}
+
+function compareHistoryMessages(a: ServerHistoryMessage, b: ServerHistoryMessage): number {
+  const tsA = sortableTimestamp(a.createdAt);
+  const tsB = sortableTimestamp(b.createdAt);
+  if (tsA < tsB) return -1;
+  if (tsA > tsB) return 1;
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
+function findOldestHistoryMessage(page: ServerHistoryMessage[]): ServerHistoryMessage | null {
+  if (page.length === 0) return null;
+  let oldest = page[0];
+  for (let i = 1; i < page.length; i++) {
+    if (compareHistoryMessages(page[i], oldest) < 0) {
+      oldest = page[i];
+    }
+  }
+  return oldest;
+}
+
+function overlapsRefreshAnchor(
+  page: ServerHistoryMessage[],
+  anchor: RefreshOverlapAnchor,
+): boolean {
+  if (anchor.ids.size === 0 && anchor.clientMsgIds.size === 0) {
+    return false;
+  }
+  return page.some(
+    (msg) =>
+      anchor.ids.has(msg.id) ||
+      (msg.clientMsgId !== null && anchor.clientMsgIds.has(msg.clientMsgId)),
+  );
 }
 
 function compareConversationsNewestFirst(a: ConversationItem, b: ConversationItem): number {
@@ -302,6 +348,7 @@ export function createPlaintextTransport(
     sendFrame,
     api = createChatApi(authFetch),
     draftStorage,
+    storageKind = "local",
     timer = defaultTransportTimer,
     ackTimeoutMs = DEFAULT_ACK_TIMEOUT_MS,
     pageSize = DEFAULT_HISTORY_PAGE_SIZE,
@@ -310,8 +357,9 @@ export function createPlaintextTransport(
   } = options;
 
   const resolvedStorage =
-    draftStorage === undefined ? resolveDefaultStorage() : draftStorage;
+    draftStorage === undefined ? resolveStorage(storageKind) : draftStorage;
   const draftStore: DraftStore = createDraftStore(userId, resolvedStorage);
+  const createdUnreadEpoch = getUnreadSessionEpoch(userId);
   let unreadMap: Record<string, StoredUnreadEntry> = loadUnreadMapForUser(
     userId,
     resolvedStorage,
@@ -321,8 +369,12 @@ export function createPlaintextTransport(
   const pendingConversationActivity = new Map<string, PendingConversationActivity>();
   const initialRequestSeq = new Map<string, number>();
   const olderRequestSeq = new Map<string, number>();
+  const historyLoadedConversations = new Set<string>();
+  const historyRefreshNeeded = new Set<string>();
+  const refreshOverlapAnchors = new Map<string, RefreshOverlapAnchor>();
 
   let disposed = false;
+  let loggedOut = false;
   let lastMicros = 0;
   let conversationsRefreshSeq = 0;
 
@@ -433,11 +485,18 @@ export function createPlaintextTransport(
     return unreadMap[conversationId]?.unreadCount ?? 0;
   }
 
+  function isUnreadPersistenceActive(): boolean {
+    return !disposed && !loggedOut && getUnreadSessionEpoch(userId) === createdUnreadEpoch;
+  }
+
   function saveUnreadEntry(
     conversationId: string,
     unreadCount: number,
     lastReadAt?: string | null,
   ): void {
+    if (!isUnreadPersistenceActive()) {
+      return;
+    }
     const prev = unreadMap[conversationId];
     const nextLastReadAt =
       lastReadAt !== undefined
@@ -672,10 +731,35 @@ export function createPlaintextTransport(
     }
   }
 
+  function markConversationForRefresh(conversationId: string): void {
+    const timeline = getTimeline(conversationId);
+    const hasLoadedHistory = historyLoadedConversations.has(conversationId);
+
+    // An unopened conversation with no cached messages has no pre-disconnect history to anchor
+    // against; skip creating an empty anchor so live messages arriving before a later disconnect
+    // are captured on that subsequent reconnect.
+    if (!hasLoadedHistory && timeline.messages.length === 0) {
+      return;
+    }
+
+    if (historyRefreshNeeded.has(conversationId)) {
+      return;
+    }
+
+    const ids = new Set<string>();
+    const clientMsgIds = new Set<string>();
+    for (const msg of timeline.messages) {
+      if (msg.id) ids.add(msg.id);
+      if (msg.clientMsgId) clientMsgIds.add(msg.clientMsgId);
+    }
+    refreshOverlapAnchors.set(conversationId, { ids, clientMsgIds });
+    historyRefreshNeeded.add(conversationId);
+  }
+
   function mergeHistoryPage(
     conversationId: string,
     page: ServerHistoryMessage[],
-    optionsArg: { replaceHasMore?: boolean } = {},
+    optionsArg: { hasMoreOlderOverride?: boolean } = {},
   ): void {
     const timeline = getTimeline(conversationId);
     const byId = new Map<string, TimelineMessage>();
@@ -762,9 +846,10 @@ export function createPlaintextTransport(
     }
 
     mergedList.sort(compareTimelineMessages);
-    const nextHasMore = optionsArg.replaceHasMore
-      ? page.length >= pageSize
-      : timeline.hasMoreOlder;
+    const nextHasMore =
+      optionsArg.hasMoreOlderOverride !== undefined
+        ? optionsArg.hasMoreOlderOverride
+        : timeline.hasMoreOlder;
 
     setTimeline(conversationId, {
       ...timeline,
@@ -791,17 +876,69 @@ export function createPlaintextTransport(
     const current = getTimeline(conversationId);
     setTimeline(conversationId, {
       ...current,
-      isLoadingInitial: current.messages.length === 0,
+      isLoadingInitial: true,
       error: null,
     });
 
     try {
-      const page = await api.fetchMessages(conversationId, { limit: pageSize });
-      if (disposed || initialRequestSeq.get(conversationId) !== seq) {
-        return;
+      const isFirstHistoryLoad = !historyLoadedConversations.has(conversationId);
+      const anchor = refreshOverlapAnchors.get(conversationId);
+      const hasAnchorEntries =
+        anchor !== undefined && (anchor.ids.size > 0 || anchor.clientMsgIds.size > 0);
+      const shouldCoverGap =
+        historyRefreshNeeded.has(conversationId) &&
+        (!isFirstHistoryLoad || hasAnchorEntries);
+
+      const fetchedMessages: ServerHistoryMessage[] = [];
+      const seenPageMessageIds = new Set<string>();
+      let beforeCursor: string | undefined;
+      let lastPageLength = 0;
+
+      while (true) {
+        const page = await api.fetchMessages(
+          conversationId,
+          beforeCursor !== undefined
+            ? { before: beforeCursor, limit: pageSize }
+            : { limit: pageSize },
+        );
+        if (disposed || initialRequestSeq.get(conversationId) !== seq) {
+          return;
+        }
+        fetchedMessages.push(...page);
+        lastPageLength = page.length;
+
+        if (!shouldCoverGap || page.length === 0 || page.length < pageSize) {
+          break;
+        }
+        if (anchor && overlapsRefreshAnchor(page, anchor)) {
+          break;
+        }
+        const oldestMsg = findOldestHistoryMessage(page);
+        if (
+          !oldestMsg ||
+          oldestMsg.id === beforeCursor ||
+          seenPageMessageIds.has(oldestMsg.id)
+        ) {
+          break;
+        }
+        for (const msg of page) {
+          seenPageMessageIds.add(msg.id);
+        }
+        beforeCursor = oldestMsg.id;
       }
-      mergeHistoryPage(conversationId, page, {
-        replaceHasMore: current.messages.every((m) => m.id === null),
+
+      historyLoadedConversations.add(conversationId);
+      historyRefreshNeeded.delete(conversationId);
+      refreshOverlapAnchors.delete(conversationId);
+
+      const hasMoreOlderOverride = isFirstHistoryLoad
+        ? lastPageLength >= pageSize
+        : lastPageLength < pageSize
+          ? false
+          : undefined;
+
+      mergeHistoryPage(conversationId, fetchedMessages, {
+        hasMoreOlderOverride,
       });
     } catch (err) {
       if (disposed || initialRequestSeq.get(conversationId) !== seq) {
@@ -926,6 +1063,30 @@ export function createPlaintextTransport(
     }
   }
 
+  function cleanupTimersAndListeners(): void {
+    disposed = true;
+    for (const pending of pendingAcks.values()) {
+      timer.clearTimeout(pending.timerId);
+    }
+    pendingAcks.clear();
+    pendingConversationActivity.clear();
+    listeners.clear();
+  }
+
+  const unregisterUnreadCleanup = registerUnreadCleanup(userId, () => {
+    loggedOut = true;
+    unreadMap = {};
+    snapshot = { ...snapshot, drafts: {} };
+    if (userId && resolvedStorage) {
+      try {
+        resolvedStorage.removeItem(getUnreadStorageKey(userId));
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    cleanupTimersAndListeners();
+  });
+
   return {
     getSnapshot(): MessagingTransportSnapshot {
       return snapshot;
@@ -983,8 +1144,24 @@ export function createPlaintextTransport(
       }
 
       if (prevStatus !== "authenticated") {
+        const knownConversationIds = new Set<string>([
+          ...historyLoadedConversations,
+          ...Object.keys(snapshot.timelines),
+          ...snapshot.conversations.map((c) => c.id),
+        ]);
+        for (const convId of knownConversationIds) {
+          if (convId === snapshot.activeConversationId) continue;
+          markConversationForRefresh(convId);
+          const tl = snapshot.timelines[convId];
+          if (tl?.isLoadingInitial) {
+            initialRequestSeq.set(convId, (initialRequestSeq.get(convId) ?? 0) + 1);
+            setTimeline(convId, { ...tl, isLoadingInitial: false });
+          }
+        }
+
         void refreshConversations();
         if (snapshot.activeConversationId) {
+          markConversationForRefresh(snapshot.activeConversationId);
           void loadInitialMessages(snapshot.activeConversationId);
         }
       }
@@ -999,8 +1176,10 @@ export function createPlaintextTransport(
 
       markConversationRead(conversationId);
       const timeline = getTimeline(conversationId);
-      const hasServerHistory = timeline.messages.some((m) => m.id !== null);
-      if (!hasServerHistory && !timeline.isLoadingInitial) {
+      const needsHistory =
+        !historyLoadedConversations.has(conversationId) ||
+        historyRefreshNeeded.has(conversationId);
+      if (needsHistory && !timeline.isLoadingInitial) {
         void loadInitialMessages(conversationId);
       }
     },
@@ -1067,12 +1246,8 @@ export function createPlaintextTransport(
         if (disposed || olderRequestSeq.get(conversationId) !== seq) {
           return;
         }
-        mergeHistoryPage(conversationId, page, { replaceHasMore: false });
-        const updated = getTimeline(conversationId);
-        setTimeline(conversationId, {
-          ...updated,
-          hasMoreOlder: page.length >= pageSize,
-          isLoadingOlder: false,
+        mergeHistoryPage(conversationId, page, {
+          hasMoreOlderOverride: page.length >= pageSize,
         });
       } catch (err) {
         if (disposed || olderRequestSeq.get(conversationId) !== seq) {
@@ -1202,13 +1377,9 @@ export function createPlaintextTransport(
 
     dispose(): void {
       if (disposed) return;
-      disposed = true;
-      for (const pending of pendingAcks.values()) {
-        timer.clearTimeout(pending.timerId);
-      }
-      pendingAcks.clear();
-      pendingConversationActivity.clear();
-      listeners.clear();
+      unregisterUnreadCleanup();
+      draftStore.dispose?.();
+      cleanupTimersAndListeners();
     },
   };
 }

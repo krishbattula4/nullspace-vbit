@@ -29,6 +29,7 @@ import {
 } from "./auth";
 
 import { clearSessionRedirectState } from "./authRedirect";
+import { clearUserSessionStorage } from "./draftStore";
 
 export type AuthEndReason = "none" | "expired" | "logged_out";
 
@@ -38,6 +39,7 @@ export interface AuthContextValue {
   isAuthenticated: boolean;
   isOffline: boolean;
   authEndReason?: AuthEndReason;
+  storageKind?: RefreshStorageKind | null;
   login: (username: string, password: string, keepSignedIn?: boolean) => Promise<AuthUser>;
   register: (input: RegisterRequest) => Promise<AuthUser>;
   logout: () => Promise<void>;
@@ -90,11 +92,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isOffline, setIsOffline] = useState<boolean>(false);
   const [authEndReason, setAuthEndReason] = useState<AuthEndReason>("none");
+  const [storageKind, setStorageKind] = useState<RefreshStorageKind | null>(() =>
+    getRefreshStorageKind(),
+  );
   // Preserved across React 18 StrictMode double-mount so single-use refresh runs only once.
   const restorePromiseRef = useRef<Promise<RestoreResult> | null>(null);
   const sessionEpochRef = useRef(0);
+  const userRef = useRef<AuthUser | null>(user);
+  userRef.current = user;
   // Tracked in a ref because clearTokens() removes the refresh token before authFailureListener runs.
   const sessionKindRef = useRef<RefreshStorageKind | null>(getRefreshStorageKind());
+
+  const setSessionKind = useCallback((kind: RefreshStorageKind | null) => {
+    sessionKindRef.current = kind;
+    setStorageKind(kind);
+  }, []);
 
   const persistUserId = useCallback((userId: string | null) => {
     try {
@@ -108,7 +120,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applyRestoreResult = useCallback(
     (result: RestoreResult) => {
       const wasPersistent = sessionKindRef.current === "local";
-      sessionKindRef.current = result.storageKind;
+      setSessionKind(result.storageKind);
       setUser(result.user);
       if (result.user && result.storageKind === "local") {
         persistUserId(result.user.user_id);
@@ -119,14 +131,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthEndReason(result.authEndReason);
       setIsLoading(false);
     },
-    [persistUserId],
+    [persistUserId, setSessionKind],
   );
 
   useEffect(() => {
     const unsubscribeFailure = setAuthFailureListener(() => {
       sessionEpochRef.current += 1;
       const wasPersistent = sessionKindRef.current === "local";
-      sessionKindRef.current = null;
+      setSessionKind(null);
       if (wasPersistent) {
         persistUserId(null);
       }
@@ -141,7 +153,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsubscribeFailure();
       unsubscribeOffline();
     };
-  }, [persistUserId]);
+  }, [persistUserId, setSessionKind]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -149,7 +161,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (sessionKindRef.current === "session") return;
       if (event.newValue === null) {
         sessionEpochRef.current += 1;
-        sessionKindRef.current = null;
+        setSessionKind(null);
+        const logoutUserId = user?.user_id ?? event.oldValue;
+        if (logoutUserId) {
+          clearUserSessionStorage(logoutUserId);
+        }
         clearTokens();
         clearSessionRedirectState();
         setAuthEndReason("logged_out");
@@ -165,7 +181,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
-  }, [user]);
+  }, [user, setSessionKind]);
 
   useEffect(() => {
     let active = true;
@@ -202,7 +218,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (!getRefreshToken()) {
-      sessionKindRef.current = null;
+      setSessionKind(null);
       setIsOffline(false);
       setIsLoading(false);
       return;
@@ -212,7 +228,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const result = await attemptSessionRestore();
     if (sessionEpochRef.current !== startEpoch) return;
     applyRestoreResult(result);
-  }, [user, applyRestoreResult]);
+  }, [user, applyRestoreResult, setSessionKind]);
 
   useEffect(() => {
     if (!isOffline || typeof window === "undefined") {
@@ -244,15 +260,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (sessionEpochRef.current !== startEpoch) {
         throw new AuthError("Session cleared during login", 401, "not_authenticated");
       }
-      const storageKind: RefreshStorageKind = keepSignedIn ? "local" : "session";
-      sessionKindRef.current = storageKind;
+      const nextStorageKind: RefreshStorageKind = keepSignedIn ? "local" : "session";
+      setSessionKind(nextStorageKind);
       try {
         const currentUser = await fetchCurrentUserDirect(tokens.access_token);
         if (sessionEpochRef.current !== startEpoch) {
           throw new AuthError("Session cleared during login", 401, "not_authenticated");
         }
         setUser(currentUser);
-        if (storageKind === "local") {
+        if (nextStorageKind === "local") {
           persistUserId(currentUser.user_id);
         }
         clearSessionRedirectState();
@@ -268,7 +284,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         ) {
           clearTokens();
           const wasPersistent = sessionKindRef.current === "local";
-          sessionKindRef.current = null;
+          setSessionKind(null);
           if (wasPersistent) {
             persistUserId(null);
           }
@@ -279,7 +295,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [persistUserId],
+    [persistUserId, setSessionKind],
   );
 
   const register = useCallback(
@@ -293,17 +309,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async (): Promise<void> => {
     sessionEpochRef.current += 1;
     const wasPersistent = sessionKindRef.current === "local";
-    sessionKindRef.current = null;
+    let logoutUserId = userRef.current?.user_id ?? null;
+    if (!logoutUserId && wasPersistent) {
+      try {
+        logoutUserId = window.localStorage.getItem(USER_ID_STORAGE_KEY);
+      } catch {
+        logoutUserId = null;
+      }
+    }
+    setSessionKind(null);
     if (wasPersistent) {
       persistUserId(null);
+    }
+    if (logoutUserId) {
+      clearUserSessionStorage(logoutUserId);
     }
     clearSessionRedirectState();
     setAuthEndReason("logged_out");
     setUser(null);
     setIsOffline(false);
     setIsLoading(false);
-    await logoutUser();
-  }, [persistUserId]);
+    await logoutUser(logoutUserId ?? undefined);
+  }, [persistUserId, setSessionKind]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -312,12 +339,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isAuthenticated: user !== null,
       isOffline,
       authEndReason,
+      storageKind,
       login,
       register,
       logout,
       retryConnection,
     }),
-    [user, isLoading, isOffline, authEndReason, login, register, logout, retryConnection],
+    [user, isLoading, isOffline, authEndReason, storageKind, login, register, logout, retryConnection],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { authFetch, getAccessToken } from "../lib/auth";
 import { useAuth } from "../lib/AuthContext";
-import type { StorageLike } from "../lib/draftStore";
+import {
+  clearUserSessionStorage,
+  type DraftStorageKind,
+  type StorageLike,
+} from "../lib/draftStore";
 import type { ClientFrame, ServerFrame } from "../lib/protocol";
 import { createWsClient, type WsClient, type WsClientOptions } from "../lib/wsClient";
 import {
@@ -118,8 +122,11 @@ export function MessagingProvider({
   draftStorage,
   ackTimeoutMs,
 }: MessagingProviderProps) {
-  const { user } = useAuth();
+  const { user, storageKind, authEndReason } = useAuth();
   const userId = user?.user_id ?? null;
+  const effectiveStorageKind: DraftStorageKind =
+    storageKind === "session" ? "session" : "local";
+  const prevUserIdRef = useRef<string | null>(null);
 
   const [state, setState] = useState<InternalMessagingState>(IDLE_STATE);
   const [transportState, setTransportState] =
@@ -227,6 +234,17 @@ export function MessagingProvider({
   }, [userId, publishIntervalMs]);
 
   useEffect(() => {
+    const prevUserId = prevUserIdRef.current;
+    prevUserIdRef.current = userId;
+    if (prevUserId && !userId && authEndReason !== "expired") {
+      clearUserSessionStorage(
+        prevUserId,
+        draftStorageRef.current ? [draftStorageRef.current] : [],
+      );
+    }
+  }, [userId, authEndReason]);
+
+  useEffect(() => {
     if (!userId) {
       setTransportState(IDLE_TRANSPORT_STATE);
       return;
@@ -256,6 +274,7 @@ export function MessagingProvider({
           sendFrame: forwardSendFrame,
           api: transportApiRef.current,
           draftStorage: draftStorageRef.current,
+          storageKind: effectiveStorageKind,
           ackTimeoutMs: ackTimeoutMsRef.current,
         });
 
@@ -303,7 +322,7 @@ export function MessagingProvider({
       transport.dispose();
       wsClient?.dispose();
     };
-  }, [userId, socket]);
+  }, [userId, socket, effectiveStorageKind]);
 
   const activeSession = state.userId === userId ? state.session : null;
 

@@ -14,10 +14,18 @@ import {
   SESSION_EXPIRED_STORAGE_KEY,
   markSessionExpired,
 } from "../lib/authRedirect";
+import {
+  DRAFT_STORAGE_PREFIX,
+  getDraftStorageKey,
+} from "../lib/draftStore";
 import { THEME_STORAGE_KEY } from "../lib/theme";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
-import type { PlaintextTransportApi } from "../messaging/plaintextTransport";
+import {
+  encodePlaintextBody,
+  UNREAD_STORAGE_PREFIX,
+  type PlaintextTransportApi,
+} from "../messaging/plaintextTransport";
 import { routes } from "../router";
 import { MessageStore } from "../store/messageStore";
 
@@ -1791,6 +1799,387 @@ describe("Authentication pages and protected routing", () => {
       renderApp(["/register"]);
       expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
       expect(document.documentElement).toHaveAttribute("data-theme", "light");
+    });
+  });
+
+  describe("Draft persistence, Keep me signed in, and logout cleanup", () => {
+    const ALICE_ID = "11111111-1111-4111-8111-111111111111";
+    const BOB_ID = "22222222-2222-4222-8222-222222222222";
+    const PEER_ID = "33333333-3333-4333-8333-333333333333";
+    const CONV_1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const CONV_2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    function createControllableWsClient() {
+      let status: WsConnectionStatus = "disconnected";
+      const listeners = new Map<WsEventName, Set<WsEventHandler<WsEventName>>>();
+      const client: WsClient & {
+        setStatus: (next: WsConnectionStatus) => void;
+        emitFrame: (frame: Parameters<WsEventHandler<"frame">>[0]) => void;
+      } = {
+        connect: () => {
+          client.setStatus("authenticated");
+        },
+        disconnect: () => {
+          client.setStatus("disconnected");
+        },
+        dispose: () => {
+          listeners.clear();
+        },
+        send: () => {},
+        isAuthenticated: () => status === "authenticated",
+        isDisposed: () => false,
+        getStatus: () => status,
+        getUserId: () => null,
+        on: <K extends WsEventName>(event: K, handler: WsEventHandler<K>) => {
+          let set = listeners.get(event);
+          if (!set) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(handler as WsEventHandler<WsEventName>);
+          return () => set?.delete(handler as WsEventHandler<WsEventName>);
+        },
+        setStatus: (next: WsConnectionStatus) => {
+          status = next;
+          for (const h of listeners.get("status") ?? []) {
+            (h as WsEventHandler<"status">)(next);
+          }
+        },
+        emitFrame: (frame) => {
+          for (const h of listeners.get("frame") ?? []) {
+            (h as WsEventHandler<"frame">)(frame);
+          }
+        },
+      };
+      return client;
+    }
+
+    function createTwoConvApi(
+      customFetchMessages?: PlaintextTransportApi["fetchMessages"],
+    ): PlaintextTransportApi {
+      return {
+        listConversations: vi.fn().mockResolvedValue([
+          {
+            id: CONV_1,
+            peer: {
+              user_id: PEER_ID,
+              username: "charlie",
+              display_name: "Charlie",
+              created_at: "2026-12-01T00:00:00.000000Z",
+            },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:00:00.000000Z",
+            unreadCount: 0,
+          },
+          {
+            id: CONV_2,
+            peer: {
+              user_id: "44444444-4444-4444-8444-444444444444",
+              username: "dana",
+              display_name: "Dana",
+              created_at: "2026-12-01T00:00:00.000000Z",
+            },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T09:00:00.000000Z",
+            unreadCount: 0,
+          },
+        ]),
+        createConversation: vi.fn(),
+        fetchMessages: customFetchMessages ?? vi.fn().mockResolvedValue([]),
+      };
+    }
+
+    function renderChatSessionApp(
+      initialEntries: string[],
+      api: PlaintextTransportApi,
+      onWsClient?: (client: ReturnType<typeof createControllableWsClient>) => void,
+    ) {
+      const existingFetch = globalThis.fetch;
+      if (typeof existingFetch === "function") {
+        vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/keys/count")) {
+            return jsonResponse({ one_time_prekeys: 50, signed_prekey_id: 1 });
+          }
+          if (url.endsWith("/keys/bundle")) {
+            return jsonResponse({ identity_changed: false });
+          }
+          return existingFetch(input, init);
+        });
+      }
+
+      render(
+        <AuthProvider>
+          <MessagingProvider
+            wsClientFactory={() => {
+              const client = createControllableWsClient();
+              onWsClient?.(client);
+              return client;
+            }}
+            transportApi={api}
+          >
+            <MemoryRouter initialEntries={initialEntries}>
+              <RoutesUnderTest />
+            </MemoryRouter>
+          </MessagingProvider>
+        </AuthProvider>,
+      );
+
+      return {
+        getPathname: () => screen.getByTestId("current-pathname").textContent ?? "",
+      };
+    }
+
+    it("Test C: clears localStorage and sessionStorage draft and unread keys on logout and blocks pending writes", async () => {
+      const pendingFetchDeferred = createDeferred<never[]>();
+      const api = createTwoConvApi(vi.fn(() => pendingFetchDeferred.promise));
+      let wsClient: ReturnType<typeof createControllableWsClient> | null = null;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", db: "ok" });
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "alice-access",
+            refresh_token: "alice-refresh",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: ALICE_ID,
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-12-01T00:00:00Z",
+          });
+        }
+        if (url.endsWith("/auth/logout")) {
+          return new Response(null, { status: 204 });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderChatSessionApp(["/login"], api, (c) => {
+        wsClient = c;
+      });
+
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+
+      // Open CONV_1 and type an unsent draft
+      await user.click(await screen.findByText("Charlie"));
+      const composer = await screen.findByLabelText("Message Charlie");
+      await user.type(composer, "Unsent secret draft");
+
+      const draftKey = getDraftStorageKey(ALICE_ID);
+      const unreadKey = `${UNREAD_STORAGE_PREFIX}${ALICE_ID}`;
+      expect(localStorage.getItem(draftKey)).toContain("Unsent secret draft");
+
+      // Receive an unread message in CONV_2 so unread storage is written
+      await act(async () => {
+        wsClient?.emitFrame({
+          v: 1,
+          type: "MESSAGE",
+          message_id: "55555555-5555-4555-8555-555555555555",
+          conversation_id: CONV_2,
+          sender_id: "44444444-4444-4444-8444-444444444444",
+          version_no: 1,
+          ctype: 1,
+          body: encodePlaintextBody("Unread message"),
+          created_at: "2026-12-10T10:05:00Z",
+        });
+      });
+      expect(localStorage.getItem(unreadKey)).not.toBeNull();
+
+      // Mirror keys in sessionStorage as well to ensure logout clears both locations
+      sessionStorage.setItem(draftKey, JSON.stringify({ [CONV_1]: "Session copy" }));
+      sessionStorage.setItem(unreadKey, JSON.stringify({ [CONV_2]: { unreadCount: 1, lastReadAt: null } }));
+
+      // Trigger logout
+      await user.click(screen.getByRole("button", { name: "Logout" }));
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+
+      expect(localStorage.getItem(draftKey)).toBeNull();
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+      expect(localStorage.getItem(unreadKey)).toBeNull();
+      expect(sessionStorage.getItem(unreadKey)).toBeNull();
+
+      // Pending async fetch resolving after logout must not recreate keys
+      await act(async () => {
+        pendingFetchDeferred.resolve([]);
+        await Promise.resolve();
+      });
+
+      expect(localStorage.getItem(draftKey)).toBeNull();
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+      expect(localStorage.getItem(unreadKey)).toBeNull();
+      expect(sessionStorage.getItem(unreadKey)).toBeNull();
+    });
+
+    it("Test D: stores drafts in sessionStorage (not localStorage) when Keep me signed in is disabled and restores across switches and navigation", async () => {
+      const api = createTwoConvApi();
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", db: "ok" });
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: "session-access",
+            refresh_token: "session-refresh-1",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/refresh")) {
+          return jsonResponse({
+            access_token: "session-access-2",
+            refresh_token: "session-refresh-2",
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: ALICE_ID,
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-12-01T00:00:00Z",
+          });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const mount1 = renderChatSessionApp(["/login"], api);
+
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByLabelText("Keep me signed in"));
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(mount1.getPathname()).toBe("/chat");
+      });
+
+      // Open Charlie (CONV_1) and type draft
+      await user.click(await screen.findByText("Charlie"));
+      await user.type(await screen.findByLabelText("Message Charlie"), "Session draft for Charlie");
+
+      const draftKey = `${DRAFT_STORAGE_PREFIX}${ALICE_ID}`;
+      expect(sessionStorage.getItem(draftKey)).toContain("Session draft for Charlie");
+      expect(localStorage.getItem(draftKey)).toBeNull();
+
+      // Switch to Dana (CONV_2), type another draft, then switch back to Charlie
+      await user.click(screen.getByText("Dana"));
+      await user.type(await screen.findByLabelText("Message Dana"), "Session draft for Dana");
+      await user.click(screen.getByText("Charlie"));
+      expect(await screen.findByLabelText("Message Charlie")).toHaveValue(
+        "Session draft for Charlie",
+      );
+
+      // Navigate to /audit and back to /chat/conv-1
+      await user.click(screen.getByRole("link", { name: "Server audit" }));
+      expect(mount1.getPathname()).toBe("/audit");
+      await user.click(screen.getByRole("link", { name: "Chat" }));
+      await user.click(await screen.findByText("Charlie"));
+      expect(await screen.findByLabelText("Message Charlie")).toHaveValue(
+        "Session draft for Charlie",
+      );
+      expect(localStorage.getItem(draftKey)).toBeNull();
+
+      // Simulate reload within the same browser session
+      const savedRefresh = sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY);
+      cleanup();
+      clearTokens();
+      if (savedRefresh) {
+        sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, savedRefresh);
+      }
+
+      renderChatSessionApp([`/chat/${CONV_1}`], api);
+      expect(await screen.findByLabelText("Message Charlie")).toHaveValue(
+        "Session draft for Charlie",
+      );
+      expect(localStorage.getItem(draftKey)).toBeNull();
+    });
+
+    it("Test E: stores drafts in localStorage when Keep me signed in is enabled and isolates drafts per user", async () => {
+      const api = createTwoConvApi();
+      let activeUsername = "alice";
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", db: "ok" });
+        if (url.endsWith("/auth/login")) {
+          return jsonResponse({
+            access_token: `${activeUsername}-access`,
+            refresh_token: `${activeUsername}-refresh`,
+            token_type: "bearer",
+            expires_in: 900,
+          });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({
+            user_id: activeUsername === "alice" ? ALICE_ID : BOB_ID,
+            username: activeUsername,
+            display_name: activeUsername === "alice" ? "Alice" : "Bob",
+            created_at: "2026-12-01T00:00:00Z",
+          });
+        }
+        if (url.endsWith("/auth/logout")) {
+          return new Response(null, { status: 204 });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      const { getPathname } = renderChatSessionApp(["/login"], api);
+
+      // Keep me signed in is checked by default
+      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+
+      await user.click(await screen.findByText("Charlie"));
+      await user.type(await screen.findByLabelText("Message Charlie"), "Alice local draft");
+
+      const aliceDraftKey = getDraftStorageKey(ALICE_ID);
+      expect(localStorage.getItem(aliceDraftKey)).toContain("Alice local draft");
+      expect(sessionStorage.getItem(aliceDraftKey)).toBeNull();
+
+      // Logout Alice and login as Bob -> Bob must never see Alice's draft
+      await user.click(screen.getByRole("button", { name: "Logout" }));
+      await waitFor(() => {
+        expect(getPathname()).toBe("/login");
+      });
+      expect(localStorage.getItem(aliceDraftKey)).toBeNull();
+
+      // Even if Alice still had a draft in storage (e.g., another session), Bob stays isolated
+      localStorage.setItem(aliceDraftKey, JSON.stringify({ [CONV_1]: "Leaked Alice draft" }));
+
+      activeUsername = "bob";
+      await user.clear(screen.getByLabelText("Username"));
+      await user.type(screen.getByLabelText("Username"), "bob");
+      await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => {
+        expect(getPathname()).toBe("/chat");
+      });
+
+      await user.click(await screen.findByText("Charlie"));
+      expect(await screen.findByLabelText("Message Charlie")).toHaveValue("");
     });
   });
 });
