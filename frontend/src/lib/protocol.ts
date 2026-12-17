@@ -141,6 +141,8 @@ export interface ServerAckFrame {
   client_msg_id: string;
   message_id: string;
   status: "SENT" | "QUEUED";
+  /** Server creation time of the message: the same instant the recipient sees. */
+  created_at: string;
 }
 
 export interface ServerDeliveredFrame {
@@ -171,12 +173,16 @@ export interface ServerDeleteFrame {
   v: 1;
   type: "DELETE";
   message_id: string;
+  /** Server time of the deletion. */
+  at: string;
 }
 
 export interface ServerRetractFrame {
   v: 1;
   type: "RETRACT";
   message_id: string;
+  /** Server time of the retraction. */
+  at: string;
 }
 
 export interface ServerTypingFrame {
@@ -198,7 +204,10 @@ export interface ServerErrorFrame {
   type: "ERROR";
   code: string;
   detail?: string;
+  /** Set when the error concerns a MESSAGE the client sent. */
   client_msg_id?: string;
+  /** Set when the error concerns an EDIT, DELETE or RETRACT of an existing message. */
+  message_id?: string;
 }
 
 export type ServerFrame =
@@ -400,12 +409,13 @@ export function parseServerFrame(raw: string): ServerFrame | AuthOkFrame | PingF
     }
 
     case "ACK": {
-      assertExactKeys(obj, ["v", "type", "client_msg_id", "message_id", "status"]);
+      assertExactKeys(obj, ["v", "type", "client_msg_id", "message_id", "status", "created_at"]);
       validateUuid(obj.client_msg_id, "client_msg_id");
       validateUuid(obj.message_id, "message_id");
       if (obj.status !== "SENT" && obj.status !== "QUEUED") {
         throw new ProtocolError("invalid_frame", "status must be SENT or QUEUED");
       }
+      validateTimestamp(obj.created_at, "created_at");
       return obj as unknown as ServerAckFrame;
     }
 
@@ -448,14 +458,16 @@ export function parseServerFrame(raw: string): ServerFrame | AuthOkFrame | PingF
     }
 
     case "DELETE": {
-      assertExactKeys(obj, ["v", "type", "message_id"]);
+      assertExactKeys(obj, ["v", "type", "message_id", "at"]);
       validateUuid(obj.message_id, "message_id");
+      validateTimestamp(obj.at, "at");
       return obj as unknown as ServerDeleteFrame;
     }
 
     case "RETRACT": {
-      assertExactKeys(obj, ["v", "type", "message_id"]);
+      assertExactKeys(obj, ["v", "type", "message_id", "at"]);
       validateUuid(obj.message_id, "message_id");
+      validateTimestamp(obj.at, "at");
       return obj as unknown as ServerRetractFrame;
     }
 
@@ -476,7 +488,7 @@ export function parseServerFrame(raw: string): ServerFrame | AuthOkFrame | PingF
     }
 
     case "ERROR": {
-      assertAllowedKeys(obj, ["v", "type", "code"], ["detail", "client_msg_id"]);
+      assertAllowedKeys(obj, ["v", "type", "code"], ["detail", "client_msg_id", "message_id"]);
       if (typeof obj.code !== "string" || obj.code.length === 0) {
         throw new ProtocolError("invalid_frame", "code must be non-empty string");
       }
@@ -485,6 +497,9 @@ export function parseServerFrame(raw: string): ServerFrame | AuthOkFrame | PingF
       }
       if ("client_msg_id" in obj && obj.client_msg_id !== undefined) {
         validateUuid(obj.client_msg_id, "client_msg_id");
+      }
+      if ("message_id" in obj && obj.message_id !== undefined) {
+        validateUuid(obj.message_id, "message_id");
       }
       return obj as unknown as ServerErrorFrame;
     }

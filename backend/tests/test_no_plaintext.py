@@ -7,8 +7,10 @@ import uuid
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import CheckConstraint, Column, MetaData, Table, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, TypeCoerce
 from sqlalchemy.types import (
     Date,
     DateTime,
@@ -30,6 +32,11 @@ from app.models.conversation import Conversation
 from app.models.media import Media
 from app.models.message import Message, MessageStatus
 from app.models.message_version import MessageVersion, VersionAction
+
+ALLOWED_MEDIA_TEXT_COLUMNS = {
+    "storage_path",  # server-generated file path (UUID), never client-supplied
+    "mime_type",     # metadata only; the server always stores application/octet-stream (P6.2)
+}
 
 
 def _create_user_and_tokens(
@@ -287,13 +294,103 @@ async def test_valid_base64_body_accepted_as_opaque_payload(
 # ============================================================================
 
 
+ALLOWED_SCALAR_COLUMN_TYPES = (
+    Uuid,
+    Integer,
+    SmallInteger,
+    Numeric,
+    DateTime,
+    Date,
+    Time,
+    LargeBinary,
+)
+
+
+def _extract_enum_in_constraint_values(
+    ck: CheckConstraint,
+    col: Column[Any],
+) -> set[str] | None:
+    """Return allowed values if `ck` is a `col IN (...)` CHECK constraint, else None."""
+    if list(ck.columns) != [col]:
+        return None
+    expr = ck.sqltext
+    if not isinstance(expr, BinaryExpression) or expr.operator is not operators.in_op:
+        return None
+    lhs = expr.left.clause if isinstance(expr.left, TypeCoerce) else expr.left
+    if lhs is not col:
+        return None
+    rhs = expr.right
+    if not isinstance(rhs, BindParameter) or not isinstance(rhs.value, list | tuple | set):
+        return None
+    return {str(v) for v in rhs.value}
+
+
+def _assert_enum_column_constrained(
+    table: Table,
+    col: Column[Any],
+    col_type: Enum,
+) -> None:
+    """Verify VARCHAR-backed Enum columns enforce declared values via a table CHECK constraint."""
+    expected_values = {str(v) for v in col_type.enums}
+    assert expected_values, (
+        f"Enum column '{col.name}' in table '{table.name}' declares no enum values."
+    )
+    if col_type.native_enum:
+        return
+
+    assert col_type.create_constraint is True, (
+        f"VARCHAR-backed Enum column '{col.name}' in table '{table.name}' "
+        f"must set create_constraint=True."
+    )
+    matching_constraints = [
+        ck
+        for ck in table.constraints
+        if isinstance(ck, CheckConstraint)
+        and _extract_enum_in_constraint_values(ck, col) == expected_values
+    ]
+    assert matching_constraints, (
+        f"VARCHAR-backed Enum column '{col.name}' in table '{table.name}' lacks a "
+        f"CHECK constraint restricting values to {sorted(expected_values)}."
+    )
+
+
+def _assert_table_columns_no_plaintext(
+    table: Table,
+    allowed_text_columns: set[str] | None = None,
+) -> None:
+    """Assert table has no unrestricted String/Text columns or unconstrained VARCHAR enums."""
+    for col in table.columns:
+        col_type = col.type
+        is_enum = isinstance(col_type, Enum)
+        is_allowed_scalar = isinstance(col_type, ALLOWED_SCALAR_COLUMN_TYPES)
+        is_plain_text = isinstance(col_type, String | Text) and not is_enum
+
+        if is_plain_text:
+            if allowed_text_columns is None:
+                assert not is_plain_text, (
+                    f"Plain string/text column '{col.name}' found in table '{table.name}'. "
+                    f"Nullspace requires zero plaintext content on the server."
+                )
+            else:
+                assert col.name in allowed_text_columns, (
+                    f"Unexpected plain string/text column '{col.name}' in table '{table.name}'. "
+                    f"Only non-content file metadata ({allowed_text_columns}) is allowed."
+                )
+        else:
+            if is_enum:
+                _assert_enum_column_constrained(table, col, col_type)
+            assert is_enum or is_allowed_scalar, (
+                f"Unexpected type {col_type!r} for column '{col.name}' in '{table.name}'"
+            )
+
+
 def test_models_have_no_plaintext_content_columns() -> None:
     """Inspect SQLAlchemy metadata for messages, message_versions, and media tables.
 
     Asserts that no column uses a plain String or Text type for message content:
-    - messages: strictly UUID, Integer, DateTime, and Enum (status).
+    - messages: strictly UUID, Integer, DateTime, and CHECK-constrained Enum (status).
     - message_versions: strictly UUID, Integer, SmallInteger, DateTime, LargeBinary (ciphertext),
-      and Enum (action).
+      and CHECK-constrained Enum (action).
     - media: sha256 is LargeBinary; storage_path (Text) and mime_type (String) are strictly
       file metadata, not message content.
     - None of the three tables has any column named 'text', 'content', 'plaintext', 'body',
@@ -304,51 +401,16 @@ def test_models_have_no_plaintext_content_columns() -> None:
     assert MessageVersion.__tablename__ in Base.metadata.tables
     assert Media.__tablename__ in Base.metadata.tables
 
-    allowed_scalar_types = (
-        Uuid,
-        Integer,
-        SmallInteger,
-        Numeric,
-        DateTime,
-        Date,
-        Time,
-        LargeBinary,
-    )
-
-    # 1. Inspect messages table: zero String or Text columns; only Enum, UUID, Integer, DateTime
+    # 1. Inspect messages table: zero String or Text columns; only constrained Enum & scalars
     messages_table = Base.metadata.tables["messages"]
-    for col in messages_table.columns:
-        col_type = col.type
-        is_enum = isinstance(col_type, Enum)
-        is_allowed_scalar = isinstance(col_type, allowed_scalar_types)
-        is_plain_text = isinstance(col_type, String | Text) and not is_enum
-
-        assert not is_plain_text, (
-            f"Plain string/text column '{col.name}' found in table 'messages'. "
-            f"Nullspace requires zero plaintext content on the server."
-        )
-        assert is_enum or is_allowed_scalar, (
-            f"Unexpected type {col_type!r} for column '{col.name}' in 'messages'"
-        )
+    _assert_table_columns_no_plaintext(messages_table)
 
     # 2. Inspect message_versions table: ciphertext must be LargeBinary; zero String/Text columns
     versions_table = Base.metadata.tables["message_versions"]
     assert isinstance(versions_table.c.ciphertext.type, LargeBinary), (
         "message_versions.ciphertext must be LargeBinary (BYTEA)"
     )
-    for col in versions_table.columns:
-        col_type = col.type
-        is_enum = isinstance(col_type, Enum)
-        is_allowed_scalar = isinstance(col_type, allowed_scalar_types)
-        is_plain_text = isinstance(col_type, String | Text) and not is_enum
-
-        assert not is_plain_text, (
-            f"Plain string/text column '{col.name}' found in table 'message_versions'. "
-            f"Nullspace requires zero plaintext content on the server."
-        )
-        assert is_enum or is_allowed_scalar, (
-            f"Unexpected type {col_type!r} for column '{col.name}' in 'message_versions'"
-        )
+    _assert_table_columns_no_plaintext(versions_table)
 
     # 3. Inspect media table: sha256 must be LargeBinary;
     # storage_path and mime_type are file metadata
@@ -356,20 +418,11 @@ def test_models_have_no_plaintext_content_columns() -> None:
     assert isinstance(media_table.c.sha256.type, LargeBinary), (
         "media.sha256 must be LargeBinary (BYTEA)"
     )
-    allowed_media_text_columns = {"storage_path", "mime_type"}
-    for col in media_table.columns:
-        col_type = col.type
-        is_enum = isinstance(col_type, Enum)
-        is_allowed_scalar = isinstance(col_type, allowed_scalar_types)
-        if isinstance(col_type, String | Text) and not is_enum:
-            assert col.name in allowed_media_text_columns, (
-                f"Unexpected plain string/text column '{col.name}' in table 'media'. "
-                f"Only non-content file metadata ({allowed_media_text_columns}) is allowed."
-            )
-        else:
-            assert is_enum or is_allowed_scalar, (
-                f"Unexpected type {col_type!r} for column '{col.name}' in 'media'"
-            )
+    assert ALLOWED_MEDIA_TEXT_COLUMNS <= {c.name for c in media_table.columns}
+    _assert_table_columns_no_plaintext(
+        media_table,
+        allowed_text_columns=ALLOWED_MEDIA_TEXT_COLUMNS,
+    )
 
     # 4. Across all three tables, assert no column is named after plaintext content keywords
     forbidden_content_column_names = {"text", "content", "plaintext", "body", "message"}
@@ -380,3 +433,61 @@ def test_models_have_no_plaintext_content_columns() -> None:
                 f"Table '{table_name}' contains a column named '{col.name}', "
                 f"which violates the zero-plaintext content rule."
             )
+
+
+def test_unconstrained_varchar_enum_rejected_by_metadata_check() -> None:
+    """Isolated synthetic metadata proves unconstrained or misconstrained VARCHAR enums fail."""
+    # 1. Unconstrained VARCHAR enum (create_constraint=False) must fail
+    bad_meta_unconstrained = MetaData()
+    bad_table_unconstrained = Table(
+        "synthetic_bad_unconstrained",
+        bad_meta_unconstrained,
+        Column("id", Uuid, primary_key=True),
+        Column("status", Enum("SENT", "QUEUED", native_enum=False, create_constraint=False)),
+    )
+    with pytest.raises(AssertionError, match="create_constraint=True"):
+        _assert_table_columns_no_plaintext(bad_table_unconstrained)
+
+    # 2. Unrelated CHECK constraint mentioning the column name must fail
+    bad_meta_unrelated_ck = MetaData()
+    bad_col_unrelated = Column(
+        "status",
+        Enum("SENT", "QUEUED", native_enum=False, create_constraint=False),
+    )
+    bad_table_unrelated = Table(
+        "synthetic_bad_unrelated_ck",
+        bad_meta_unrelated_ck,
+        Column("id", Uuid, primary_key=True),
+        bad_col_unrelated,
+        CheckConstraint("length(status) > 0", name="ck_unrelated_status_len"),
+    )
+    bad_col_unrelated.type.create_constraint = True
+    with pytest.raises(AssertionError, match="lacks a CHECK constraint restricting values"):
+        _assert_table_columns_no_plaintext(bad_table_unrelated)
+
+    # 3. CHECK constraint with wrong allowed values must fail
+    bad_meta_wrong_vals = MetaData()
+    bad_col_wrong_vals = Column(
+        "status",
+        Enum("SENT", "QUEUED", native_enum=False, create_constraint=False),
+    )
+    bad_table_wrong_vals = Table(
+        "synthetic_bad_wrong_vals",
+        bad_meta_wrong_vals,
+        Column("id", Uuid, primary_key=True),
+        bad_col_wrong_vals,
+        CheckConstraint(bad_col_wrong_vals.in_(["SENT", "OTHER"]), name="ck_wrong_vals"),
+    )
+    bad_col_wrong_vals.type.create_constraint = True
+    with pytest.raises(AssertionError, match="lacks a CHECK constraint restricting values"):
+        _assert_table_columns_no_plaintext(bad_table_wrong_vals)
+
+    # 4. Properly constrained VARCHAR enum passes
+    good_meta = MetaData()
+    good_table = Table(
+        "synthetic_good",
+        good_meta,
+        Column("id", Uuid, primary_key=True),
+        Column("status", Enum("SENT", "QUEUED", native_enum=False, create_constraint=True)),
+    )
+    _assert_table_columns_no_plaintext(good_table)

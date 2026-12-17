@@ -1,0 +1,95 @@
+import type { ServerFrame } from "../lib/protocol";
+import type { WsConnectionStatus } from "../lib/wsClient";
+
+export type ConnectionStatus = WsConnectionStatus;
+
+export type MessageDeliveryState =
+  | "SENDING"
+  | "SENT"
+  | "QUEUED"
+  | "DELIVERED"
+  | "READ"
+  | "FAILED";
+
+export interface ChatPeer {
+  user_id: string;
+  username: string;
+  display_name: string;
+  created_at: string;
+}
+
+export interface ConversationItem {
+  id: string;
+  peer: ChatPeer;
+  createdAt: string;
+  lastMessageAt: string | null;
+  unreadCount: number;
+}
+
+export interface TimelineMessage {
+  /** Stable React key (`clientMsgId` for local sends, server `id` for remote/history items). */
+  localKey: string;
+  id: string | null;
+  clientMsgId: string | null;
+  conversationId: string;
+  senderId: string;
+  isOwn: boolean;
+  text: string;
+  decodeFailed: boolean;
+  /** Canonical 6-digit microsecond UTC ISO-8601 timestamp ending in Z. */
+  createdAt: string;
+  status: MessageDeliveryState;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface ConversationTimelineState {
+  messages: TimelineMessage[];
+  isLoadingInitial: boolean;
+  isLoadingOlder: boolean;
+  hasMoreOlder: boolean;
+  error: string | null;
+}
+
+export type SendMessageResult =
+  | { ok: true; clientMsgId: string }
+  | { ok: false; error: string };
+
+export interface MessagingTransportSnapshot {
+  connectionStatus: ConnectionStatus;
+  conversations: ConversationItem[];
+  conversationsLoading: boolean;
+  conversationsError: string | null;
+  activeConversationId: string | null;
+  timelines: Record<string, ConversationTimelineState>;
+  drafts: Record<string, string>;
+}
+
+export const EMPTY_TIMELINE_STATE: ConversationTimelineState = {
+  messages: [],
+  isLoadingInitial: false,
+  isLoadingOlder: false,
+  hasMoreOlder: false,
+  error: null,
+};
+
+/**
+ * Transport abstraction consumed by `MessagingProvider` and UI components.
+ * Keeps UI components agnostic to plaintext (P2.6) vs E2EE (P3.6b) internals.
+ */
+export interface MessagingTransport {
+  getSnapshot(): MessagingTransportSnapshot;
+  subscribe(listener: (snapshot: MessagingTransportSnapshot) => void): () => void;
+  handleServerFrame(frame: ServerFrame): void;
+  handleConnectionStatus(status: ConnectionStatus): void;
+  setActiveConversation(conversationId: string | null): void;
+  refreshConversations(): Promise<void>;
+  startConversation(peerId: string): Promise<ConversationItem>;
+  loadOlderMessages(conversationId: string): Promise<void>;
+  retryLoadMessages(conversationId: string): Promise<void>;
+  sendMessage(conversationId: string, text: string): SendMessageResult;
+  retryMessage(conversationId: string, clientMsgId: string): SendMessageResult;
+  setDraft(conversationId: string, text: string): void;
+  markConversationRead(conversationId: string): void;
+  dispose(): void;
+}

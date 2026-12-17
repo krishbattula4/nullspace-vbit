@@ -30,6 +30,26 @@ export interface SignalStoreSignedPreKeyOperations extends StorageType {
   ): Promise<void>;
 }
 
+/** The range the key directory accepts (see backend/app/api/key_schemas.py). */
+export const MIN_REGISTRATION_ID = 1;
+export const MAX_REGISTRATION_ID = 16380;
+
+export function isUsableRegistrationId(id: number): boolean {
+  return Number.isInteger(id) && id >= MIN_REGISTRATION_ID && id <= MAX_REGISTRATION_ID;
+}
+
+/**
+ * The library draws from 0 to 16383, but the server rejects 0 and 16381 to 16383. A user who
+ * kept one of those could never publish keys, so draw again until the value is usable.
+ */
+export function newRegistrationId(): number {
+  let id = KeyHelper.generateRegistrationId();
+  while (!isUsableRegistrationId(id)) {
+    id = KeyHelper.generateRegistrationId();
+  }
+  return id;
+}
+
 export async function ensureIdentity(store: SignalStoreIdentityOperations): Promise<IdentityData> {
   let [identityKeyPair, registrationId] = await Promise.all([
     store.getIdentityKeyPair(),
@@ -38,11 +58,15 @@ export async function ensureIdentity(store: SignalStoreIdentityOperations): Prom
 
   if (!identityKeyPair || registrationId === undefined) {
     identityKeyPair = await KeyHelper.generateIdentityKeyPair();
-    registrationId = KeyHelper.generateRegistrationId();
+    registrationId = newRegistrationId();
     await Promise.all([
       store.setIdentityKeyPair(identityKeyPair),
       store.setLocalRegistrationId(registrationId),
     ]);
+  } else if (!isUsableRegistrationId(registrationId)) {
+    // Repair a device that already stored an unusable id; the identity key is unchanged.
+    registrationId = newRegistrationId();
+    await store.setLocalRegistrationId(registrationId);
   }
 
   return {

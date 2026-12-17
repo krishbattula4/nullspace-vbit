@@ -4,28 +4,38 @@ Handles conversation validation, message persistence, recipient delivery,
 and sender acknowledgment.
 """
 import base64
+import binascii
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import WebSocket
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.config import get_settings
 from app.core.db import get_session_factory
+from app.core.ratelimit import limiter
 from app.models.conversation import Conversation
 from app.models.message import Message, MessageStatus
 from app.models.message_version import MessageVersion, VersionAction
 from app.ws.envelope import (
+    MAX_BODY_BYTES,
+    ClientEditFrame,
     ClientMessageFrame,
     EnvelopeError,
     ack_frame,
+    edit_frame,
     error_frame,
     message_frame,
+    validate_uuid_str,
 )
 from app.ws.registry import registry
 
 log = logging.getLogger("nullspace.ws.router")
+
+MAX_EDIT_RETRIES: int = 3
 
 
 def _format_iso_z(dt: datetime) -> str:
@@ -42,6 +52,84 @@ def _format_iso_z(dt: datetime) -> str:
     return iso
 
 
+def _is_ws_rate_limited(sender_id: uuid.UUID) -> bool:
+    """Enforce per-user WebSocket message/edit sliding-window rate limit."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return False
+    allowed, _ = limiter.hit(
+        "ws_message",
+        str(sender_id),
+        settings.rate_limit_ws_message_count,
+        settings.rate_limit_ws_message_window,
+    )
+    return not allowed
+
+
+def _get_recipient_id(conversation: Conversation, sender_id: uuid.UUID) -> uuid.UUID:
+    """Return the other participant UUID in a two-party conversation."""
+    return (
+        conversation.user_b_id
+        if sender_id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+
+
+def _is_version_uniqueness_conflict(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError is caused by (message_id, version_no) uniqueness."""
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    # Check underlying driver exception first (asyncpg sets constraint_name on orig.__cause__)
+    cause = getattr(orig, "__cause__", None)
+    candidates = [cause, orig] if cause is not None else [orig]
+    for candidate in candidates:
+        sqlstate = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        constraint_name = getattr(candidate, "constraint_name", None)
+        if constraint_name is not None:
+            return (
+                sqlstate == "23505"
+                and constraint_name == "uq_message_versions_message_id_version_no"
+            )
+
+    msg = str(orig)
+    return (
+        "uq_message_versions_message_id_version_no" in msg
+        or "UNIQUE constraint failed: message_versions.message_id, message_versions.version_no"
+        in msg
+    )
+
+
+def _validate_message_version_invariants(
+    current_version: int,
+    ver_rows: list[tuple[int, VersionAction, datetime | None]],
+) -> int | None:
+    """Validate consecutive append-only MessageVersion invariants.
+
+    Returns the next version_no (current_version + 1) when consistent, or None
+    if the persisted message/version rows violate structural invariants.
+    """
+    if current_version < 1 or not ver_rows:
+        return None
+
+    ordered_rows = sorted(ver_rows, key=lambda r: r[0])
+    expected_versions = list(range(1, len(ordered_rows) + 1))
+    if [row[0] for row in ordered_rows] != expected_versions:
+        return None
+
+    if ordered_rows[0][1] != VersionAction.CREATE:
+        return None
+
+    if any(row[1] == VersionAction.CREATE for row in ordered_rows[1:]):
+        return None
+
+    if current_version != len(ordered_rows):
+        return None
+
+    return current_version + 1
+
+
 async def handle_message_frame(
     sender_id: uuid.UUID,
     websocket: WebSocket,
@@ -55,6 +143,11 @@ async def handle_message_frame(
     4. Relays ciphertext to recipient via registry.send_to_user if online.
     5. Sends ACK frame strictly to the originating WebSocket.
     """
+    if _is_ws_rate_limited(sender_id):
+        err = EnvelopeError("rate_limited")
+        await websocket.send_json(error_frame(err, client_msg_id=frame.client_msg_id))
+        return
+
     try:
         conv_id = uuid.UUID(frame.conversation_id)
         client_msg_id = uuid.UUID(frame.client_msg_id)
@@ -95,16 +188,13 @@ async def handle_message_frame(
                 client_msg_id=frame.client_msg_id,
                 message_id=str(existing_msg.id),
                 status=status_val,
+                created_at=_format_iso_z(existing_msg.created_at),
             )
             await websocket.send_json(ack)
             return
 
         # D (prep). Determine recipient
-        recipient_id = (
-            conversation.user_b_id
-            if sender_id == conversation.user_a_id
-            else conversation.user_a_id
-        )
+        recipient_id = _get_recipient_id(conversation, sender_id)
         is_recipient_online = registry.is_online(recipient_id)
         initial_status = (
             MessageStatus.SENT if is_recipient_online else MessageStatus.QUEUED
@@ -156,6 +246,7 @@ async def handle_message_frame(
                     client_msg_id=frame.client_msg_id,
                     message_id=str(existing_msg.id),
                     status=status_val,
+                    created_at=_format_iso_z(existing_msg.created_at),
                 )
                 await websocket.send_json(ack)
                 return
@@ -184,5 +275,175 @@ async def handle_message_frame(
             client_msg_id=frame.client_msg_id,
             message_id=str(msg.id),
             status=delivery_status,
+            created_at=_format_iso_z(msg.created_at),
         )
         await websocket.send_json(ack)
+
+
+async def handle_edit_frame(
+    sender_id: uuid.UUID,
+    websocket: WebSocket,
+    frame: ClientEditFrame,
+) -> None:
+    """Handle incoming client EDIT frame.
+
+    1. Enforces per-user WebSocket rate limits and decodes ciphertext bytes.
+    2. Validates target message, conversation membership, sender ownership, and
+       lifecycle state (rejecting edits of deleted or retracted messages).
+    3. Atomically appends an EDIT MessageVersion and updates Message.current_version
+       within a single transaction, retrying up to MAX_EDIT_RETRIES times (4 total
+       attempts) on (message_id, version_no) uniqueness conflicts using a fresh
+       AsyncSession and recomputed state on each attempt.
+    4. After commit, delivers the EDIT server frame strictly to the recipient via
+       registry.send_to_user (no sender ACK or echo).
+    """
+    if _is_ws_rate_limited(sender_id):
+        err = EnvelopeError("rate_limited")
+        await websocket.send_json(error_frame(err, message_id=frame.message_id))
+        return
+
+    try:
+        canonical_msg_id = validate_uuid_str(frame.message_id, "message_id")
+        msg_id = uuid.UUID(canonical_msg_id)
+    except EnvelopeError:
+        err = EnvelopeError("invalid_frame", "Invalid UUID")
+        await websocket.send_json(error_frame(err))
+        return
+
+    try:
+        ciphertext_bytes = base64.b64decode(frame.body, validate=True)
+    except (binascii.Error, ValueError):
+        err = EnvelopeError("invalid_frame", "Invalid base64 payload")
+        await websocket.send_json(error_frame(err, message_id=canonical_msg_id))
+        return
+
+    if len(ciphertext_bytes) == 0 or len(ciphertext_bytes) > MAX_BODY_BYTES:
+        err = EnvelopeError("invalid_frame", "Invalid decoded body size")
+        await websocket.send_json(error_frame(err, message_id=canonical_msg_id))
+        return
+
+    err_to_send: EnvelopeError | None = None
+    recipient_id: uuid.UUID | None = None
+    out_frame: dict[str, Any] | None = None
+
+    session_factory = get_session_factory()
+    for attempt in range(MAX_EDIT_RETRIES + 1):
+        async with session_factory() as session:
+            # Single-statement join observes Message and MessageVersion rows under one
+            # consistent MVCC snapshot (avoiding torn READ COMMITTED reads).
+            target_stmt = (
+                select(
+                    Message,
+                    Conversation,
+                    MessageVersion.version_no,
+                    MessageVersion.action,
+                    MessageVersion.erased_at,
+                )
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .outerjoin(MessageVersion, MessageVersion.message_id == Message.id)
+                .where(Message.id == msg_id)
+                .order_by(MessageVersion.version_no.asc())
+            )
+            rows = (await session.execute(target_stmt)).all()
+
+            if not rows:
+                err_to_send = EnvelopeError("message_not_found")
+                break
+
+            msg, conversation = rows[0][0], rows[0][1]
+            if sender_id not in (conversation.user_a_id, conversation.user_b_id):
+                err_to_send = EnvelopeError("message_not_found")
+                break
+
+            if msg.sender_id != sender_id:
+                err_to_send = EnvelopeError("forbidden", "only the sender may edit")
+                break
+
+            ver_rows = [
+                (row[2], row[3], row[4])
+                for row in rows
+                if row[2] is not None and row[3] is not None
+            ]
+            next_version = _validate_message_version_invariants(
+                msg.current_version,
+                ver_rows,
+            )
+            if next_version is None:
+                log.error(
+                    "message version invariant violation: "
+                    "message_id=%s current_version=%s version_count=%s",
+                    msg_id,
+                    msg.current_version,
+                    len(ver_rows),
+                )
+                err_to_send = EnvelopeError(
+                    "internal_error",
+                    "message version state inconsistent",
+                )
+                break
+
+            if any(
+                action == VersionAction.DELETE or erased_at is not None
+                for _, action, erased_at in ver_rows
+            ):
+                err_to_send = EnvelopeError("forbidden", "cannot edit a deleted message")
+                break
+
+            if any(action == VersionAction.RETRACT for _, action, _ in ver_rows):
+                err_to_send = EnvelopeError("forbidden", "cannot edit a retracted message")
+                break
+
+            now = datetime.now(UTC)
+            new_ver = MessageVersion(
+                id=uuid.uuid4(),
+                message_id=msg.id,
+                version_no=next_version,
+                ctype=frame.ctype,
+                ciphertext=ciphertext_bytes,
+                action=VersionAction.EDIT,
+                actor_id=sender_id,
+                created_at=now,
+            )
+            msg.current_version = next_version
+            session.add(new_ver)
+
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_version_uniqueness_conflict(exc):
+                    if attempt < MAX_EDIT_RETRIES:
+                        continue
+                    log.warning(
+                        "edit retry limit exhausted: message_id=%s actor_id=%s",
+                        msg_id,
+                        sender_id,
+                    )
+                    err_to_send = EnvelopeError(
+                        "internal_error",
+                        "concurrent edit conflict; please retry",
+                    )
+                    break
+                raise
+            except Exception:
+                await session.rollback()
+                raise
+
+            # Capture outbound payload from committed in-memory state
+            # (expire_on_commit=False; all fields explicitly assigned) before exiting session.
+            recipient_id = _get_recipient_id(conversation, sender_id)
+            out_frame = edit_frame(
+                message_id=str(msg.id),
+                version_no=new_ver.version_no,
+                ctype=frame.ctype,
+                body=frame.body,
+                edited_at=_format_iso_z(new_ver.created_at),
+            )
+            break
+
+    if err_to_send is not None:
+        await websocket.send_json(error_frame(err_to_send, message_id=canonical_msg_id))
+        return
+
+    assert recipient_id is not None and out_frame is not None
+    await registry.send_to_user(recipient_id, out_frame)

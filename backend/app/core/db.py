@@ -35,7 +35,7 @@ def get_engine() -> AsyncEngine:
     global _engine, _session_factory
     if _engine is None:
         settings = get_settings()
-        kwargs: dict = {"pool_pre_ping": True}
+        kwargs: dict = {"pool_pre_ping": True, "hide_parameters": True}
         if settings.app_env == "test":
             kwargs["poolclass"] = NullPool
         _engine = create_async_engine(settings.sqlalchemy_url, **kwargs)

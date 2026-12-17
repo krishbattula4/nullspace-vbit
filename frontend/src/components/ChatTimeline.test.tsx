@@ -1,0 +1,533 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatPeer, TimelineMessage } from "../messaging/transport";
+import type { MessagingContextValue } from "../messaging/useMessaging";
+import { ChatTimeline } from "./ChatTimeline";
+
+const mockUseMessaging = vi.fn<() => MessagingContextValue>();
+
+vi.mock("../messaging/useMessaging", () => ({
+  useMessaging: () => mockUseMessaging(),
+}));
+
+const ALICE_ID = "11111111-1111-4111-8111-111111111111";
+const BOB_ID = "22222222-2222-4222-8222-222222222222";
+const CONV_ID = "33333333-3333-4333-8333-333333333333";
+
+const BOB: ChatPeer = {
+  user_id: BOB_ID,
+  username: "bob",
+  display_name: "Bob Builder",
+  created_at: "2026-12-01T00:00:00.000000Z",
+};
+
+function makeMsg(
+  overrides: Partial<TimelineMessage> & { localKey: string; createdAt: string },
+): TimelineMessage {
+  return {
+    id: overrides.localKey,
+    clientMsgId: null,
+    conversationId: CONV_ID,
+    senderId: BOB_ID,
+    isOwn: false,
+    text: "Hello",
+    decodeFailed: false,
+    status: "SENT",
+    ...overrides,
+  };
+}
+
+function makeMessagingValue(
+  overrides: Partial<MessagingContextValue> = {},
+): MessagingContextValue {
+  return {
+    status: "ready",
+    session: null,
+    keysStatus: "ok",
+    connectionStatus: "authenticated",
+    conversations: [],
+    conversationsLoading: false,
+    conversationsError: null,
+    activeConversationId: CONV_ID,
+    timelines: {
+      [CONV_ID]: {
+        messages: [],
+        isLoadingInitial: false,
+        isLoadingOlder: false,
+        hasMoreOlder: false,
+        error: null,
+      },
+    },
+    drafts: {},
+    setActiveConversation: vi.fn(),
+    refreshConversations: vi.fn().mockResolvedValue(undefined),
+    startConversation: vi.fn(),
+    loadOlderMessages: vi.fn().mockResolvedValue(undefined),
+    retryLoadMessages: vi.fn().mockResolvedValue(undefined),
+    sendMessage: vi.fn(),
+    retryMessage: vi.fn(),
+    setDraft: vi.fn(),
+    markConversationRead: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe("ChatTimeline", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders loading skeleton, empty state, and error recovery", async () => {
+    const user = userEvent.setup();
+    const retryLoadMessages = vi.fn().mockResolvedValue(undefined);
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [],
+            isLoadingInitial: true,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+        retryLoadMessages,
+      }),
+    );
+
+    const { rerender } = render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    expect(screen.getByLabelText("Loading messages")).toHaveAttribute("aria-busy", "true");
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: "Failed to load messages",
+          },
+        },
+        retryLoadMessages,
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Failed to load messages");
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retryLoadMessages).toHaveBeenCalledWith(CONV_ID);
+
+    mockUseMessaging.mockReturnValue(makeMessagingValue());
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    expect(screen.getByText("No messages yet. Say hello to Bob Builder!")).toBeInTheDocument();
+  });
+
+  it("renders messages in chronological order with Today, Yesterday, and formatted date separators", () => {
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+    const todayIso = new Date(2026, 11, 16, 10, 0, 0).toISOString();
+    const yesterdayIso = new Date(2026, 11, 15, 14, 0, 0).toISOString();
+    const olderIso = new Date(2026, 10, 20, 9, 0, 0).toISOString();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({ localKey: "m-today", text: "Today msg", createdAt: todayIso }),
+              makeMsg({ localKey: "m-older", text: "Older msg", createdAt: olderIso }),
+              makeMsg({ localKey: "m-yest", text: "Yesterday msg", createdAt: yesterdayIso }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    render(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    const separators = screen.getAllByRole("separator");
+    expect(separators).toHaveLength(3);
+    expect(separators[1]).toHaveTextContent("Yesterday");
+    expect(separators[2]).toHaveTextContent("Today");
+
+    const olderText = screen.getByText("Older msg");
+    const yestText = screen.getByText("Yesterday msg");
+    const todayText = screen.getByText("Today msg");
+    expect(
+      Boolean(olderText.compareDocumentPosition(yestText) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+    expect(
+      Boolean(yestText.compareDocumentPosition(todayText) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
+
+  it("groups consecutive messages from the same sender within 5 minutes and splits after 5 minutes", () => {
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+    const t0 = new Date(2026, 11, 16, 10, 0, 0).toISOString();
+    const t2Min = new Date(2026, 11, 16, 10, 2, 0).toISOString();
+    const t9Min = new Date(2026, 11, 16, 10, 9, 0).toISOString();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({ localKey: "m1", text: "One", createdAt: t0 }),
+              makeMsg({ localKey: "m2", text: "Two", createdAt: t2Min }),
+              makeMsg({ localKey: "m3", text: "Three", createdAt: t9Min }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { container } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const rows = container.querySelectorAll(".timeline-row");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveAttribute("data-group-start", "true");
+    expect(rows[0]).toHaveAttribute("data-group-end", "false");
+    expect(rows[1]).toHaveAttribute("data-group-start", "false");
+    expect(rows[1]).toHaveAttribute("data-group-end", "true");
+    // > 5 min gap starts a new group
+    expect(rows[2]).toHaveAttribute("data-group-start", "true");
+    expect(rows[2]).toHaveAttribute("data-group-end", "true");
+  });
+
+  it("renders Sending, Sent, Queued, Failed states, rate_limited guidance, decode fallback, and Retry", async () => {
+    const user = userEvent.setup();
+    const retryMessage = vi.fn().mockReturnValue({ ok: true, clientMsgId: "cm-fail" });
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+
+    const makeOwnTime = (min: number) => new Date(2026, 11, 16, 10, min, 0).toISOString();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        retryMessage,
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "m-sending",
+                id: null,
+                clientMsgId: "cm-send",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Sending one",
+                status: "SENDING",
+                createdAt: makeOwnTime(1),
+              }),
+              makeMsg({
+                localKey: "m-sent",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Sent one",
+                status: "SENT",
+                createdAt: makeOwnTime(7),
+              }),
+              makeMsg({
+                localKey: "m-queued",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Queued one",
+                status: "QUEUED",
+                createdAt: makeOwnTime(14),
+              }),
+              makeMsg({
+                localKey: "m-fail",
+                id: null,
+                clientMsgId: "cm-fail",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Failed one",
+                status: "FAILED",
+                errorCode: "rate_limited",
+                createdAt: makeOwnTime(21),
+              }),
+              makeMsg({
+                localKey: "m-bad",
+                text: "corrupt",
+                decodeFailed: true,
+                createdAt: makeOwnTime(25),
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { rerender } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    expect(screen.getByText("Sending...")).toBeInTheDocument();
+    expect(screen.getByText("Sent")).toBeInTheDocument();
+    expect(screen.getByText("Queued")).toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText(/wait a few seconds/i)).toBeInTheDocument();
+    expect(screen.getByText("Message can't be displayed")).toBeInTheDocument();
+
+    const retryBtn = screen.getByRole("button", { name: "Retry sending message" });
+    expect(retryBtn).toBeEnabled();
+    await user.click(retryBtn);
+    expect(retryMessage).toHaveBeenCalledWith(CONV_ID, "cm-fail");
+
+    // Disabled while disconnected
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        connectionStatus: "reconnecting",
+        retryMessage,
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "m-fail",
+                id: null,
+                clientMsgId: "cm-fail",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Failed one",
+                status: "FAILED",
+                errorMessage: "Socket closed",
+                createdAt: makeOwnTime(21),
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+    expect(screen.getByRole("button", { name: "Retry sending message" })).toBeDisabled();
+  });
+
+  it("paginates older messages and preserves scroll position across prepend", async () => {
+    const user = userEvent.setup();
+    const loadOlderMessages = vi.fn().mockResolvedValue(undefined);
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+
+    const initialMsgs = [
+      makeMsg({
+        localKey: "m-2",
+        text: "Message 2",
+        createdAt: new Date(2026, 11, 16, 10, 2, 0).toISOString(),
+      }),
+      makeMsg({
+        localKey: "m-3",
+        text: "Message 3",
+        createdAt: new Date(2026, 11, 16, 10, 3, 0).toISOString(),
+      }),
+    ];
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: initialMsgs,
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: true,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { rerender } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const logEl = screen.getByRole("log");
+    let mockScrollHeight = 500;
+    Object.defineProperty(logEl, "scrollHeight", {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(logEl, "clientHeight", {
+      configurable: true,
+      value: 300,
+    });
+    logEl.scrollTop = 120;
+
+    await user.click(screen.getByRole("button", { name: "Load older messages" }));
+    expect(loadOlderMessages).toHaveBeenCalledWith(CONV_ID);
+
+    // Simulate older page loaded and prepended, increasing scrollHeight by +240px
+    mockScrollHeight = 740;
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "m-1",
+                text: "Older Message 1",
+                createdAt: new Date(2026, 11, 16, 10, 1, 0).toISOString(),
+              }),
+              ...initialMsgs,
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    // Scroll position preserved: 120 + (740 - 500) = 360
+    expect(logEl.scrollTop).toBe(360);
+  });
+
+  it("auto-scrolls near bottom, shows New messages button when scrolled up, and scrolls on click respecting reduced motion", async () => {
+    const user = userEvent.setup();
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        matches: query === "(prefers-reduced-motion: reduce)",
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+
+    const m1 = makeMsg({
+      localKey: "m1",
+      text: "First",
+      createdAt: new Date(2026, 11, 16, 10, 0, 0).toISOString(),
+    });
+    const m2 = makeMsg({
+      localKey: "m2",
+      text: "Second",
+      createdAt: new Date(2026, 11, 16, 10, 1, 0).toISOString(),
+    });
+    const m3 = makeMsg({
+      localKey: "m3",
+      text: "Third while scrolled up",
+      createdAt: new Date(2026, 11, 16, 10, 2, 0).toISOString(),
+    });
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [m1],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { rerender } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const logEl = screen.getByRole("log");
+    const scrollToSpy = vi.fn((opts?: ScrollToOptions) => {
+      if (opts && typeof opts.top === "number") {
+        logEl.scrollTop = opts.top;
+      }
+    });
+    logEl.scrollTo = scrollToSpy as unknown as typeof logEl.scrollTo;
+
+    let currentScrollHeight = 1000;
+    Object.defineProperty(logEl, "scrollHeight", {
+      configurable: true,
+      get: () => currentScrollHeight,
+    });
+    Object.defineProperty(logEl, "clientHeight", {
+      configurable: true,
+      value: 400,
+    });
+
+    // User is near bottom (distance = 1000 - 550 - 400 = 50 <= 80) -> auto-scrolls on m2
+    logEl.scrollTop = 550;
+    fireEvent.scroll(logEl);
+    scrollToSpy.mockClear();
+
+    currentScrollHeight = 1100;
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [m1, m2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 1100, behavior: "auto" });
+    expect(screen.queryByRole("button", { name: /New messages/i })).not.toBeInTheDocument();
+
+    // User scrolls up far (> 80px from bottom) -> m3 does NOT auto-scroll, shows "New messages"
+    logEl.scrollTop = 100;
+    fireEvent.scroll(logEl);
+    scrollToSpy.mockClear();
+
+    currentScrollHeight = 1200;
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [m1, m2, m3],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    const jumpBtn = screen.getByRole("button", { name: /New messages/i });
+    expect(jumpBtn).toBeInTheDocument();
+
+    // Clicking "New messages" scrolls to bottom and hides the button
+    await user.click(jumpBtn);
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 1200, behavior: "auto" });
+    expect(screen.queryByRole("button", { name: /New messages/i })).not.toBeInTheDocument();
+
+    vi.unstubAllGlobals();
+  });
+});

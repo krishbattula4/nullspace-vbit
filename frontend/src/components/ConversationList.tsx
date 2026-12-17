@@ -1,0 +1,412 @@
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  ChatApiError,
+  createChatApi,
+  MAX_USER_SEARCH_QUERY_LEN,
+  MIN_USER_SEARCH_QUERY_LEN,
+} from "../lib/chatApi";
+import type { ChatPeer, ConversationItem } from "../messaging/transport";
+import { useMessaging } from "../messaging/useMessaging";
+import { Avatar } from "./Avatar";
+import "../pages/chat.css";
+
+export const USER_SEARCH_DEBOUNCE_MS = 250;
+
+const defaultChatApi = createChatApi();
+
+export interface ConversationListProps {
+  /** Optional user search function override (defaults to `createChatApi().searchUsers`). */
+  searchUsers?: (query: string, options?: { signal?: AbortSignal }) => Promise<ChatPeer[]>;
+  /** Optional callback invoked after selecting or starting a conversation. */
+  onSelectConversation?: (conversationId: string) => void;
+  /** Debounce delay in milliseconds for remote user search (defaults to 250ms). */
+  debounceMs?: number;
+}
+
+function compareConversationsNewestFirst(a: ConversationItem, b: ConversationItem): number {
+  const timeA = a.lastMessageAt ?? a.createdAt;
+  const timeB = b.lastMessageAt ?? b.createdAt;
+  if (timeA > timeB) return -1;
+  if (timeA < timeB) return 1;
+  if (a.id > b.id) return -1;
+  if (a.id < b.id) return 1;
+  return 0;
+}
+
+function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function formatConversationTime(iso: string | null, now: Date = new Date()): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+
+  if (isSameLocalDay(date, now)) {
+    return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameLocalDay(date, yesterday)) {
+    return "Yesterday";
+  }
+
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+  return date.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+}
+
+export function ConversationList({
+  searchUsers = defaultChatApi.searchUsers,
+  onSelectConversation,
+  debounceMs = USER_SEARCH_DEBOUNCE_MS,
+}: ConversationListProps) {
+  const {
+    conversations,
+    conversationsLoading,
+    conversationsError,
+    activeConversationId,
+    refreshConversations,
+    startConversation,
+  } = useMessaging();
+  const navigate = useNavigate();
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [userResults, setUserResults] = useState<ChatPeer[]>([]);
+  const [isSearchingUsers, setIsSearchingUsers] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchCompletedFor, setSearchCompletedFor] = useState("");
+  const [searchRetryTick, setSearchRetryTick] = useState(0);
+  const [startingPeerId, setStartingPeerId] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+
+  const trimmedQuery = searchQuery.trim();
+  const isQueryTooShort =
+    trimmedQuery.length > 0 && trimmedQuery.length < MIN_USER_SEARCH_QUERY_LEN;
+  const isQueryTooLong = trimmedQuery.length > MAX_USER_SEARCH_QUERY_LEN;
+  const canSearchUsers =
+    trimmedQuery.length >= MIN_USER_SEARCH_QUERY_LEN &&
+    trimmedQuery.length <= MAX_USER_SEARCH_QUERY_LEN;
+
+  useEffect(() => {
+    if (!canSearchUsers) {
+      setUserResults([]);
+      setIsSearchingUsers(false);
+      setSearchError(null);
+      setSearchCompletedFor("");
+      return;
+    }
+
+    let cancelled = false;
+    let controller: AbortController | null = null;
+    setIsSearchingUsers(true);
+    setSearchError(null);
+
+    const timerId = globalThis.setTimeout(() => {
+      if (cancelled) return;
+      controller = new AbortController();
+      void searchUsers(trimmedQuery, { signal: controller.signal })
+        .then((users) => {
+          if (cancelled) return;
+          setUserResults(users);
+          setSearchCompletedFor(trimmedQuery);
+          setIsSearchingUsers(false);
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return;
+          }
+          if (
+            typeof err === "object" &&
+            err !== null &&
+            "name" in err &&
+            (err as { name?: unknown }).name === "AbortError"
+          ) {
+            return;
+          }
+          setUserResults([]);
+          setSearchCompletedFor("");
+          setIsSearchingUsers(false);
+          if (err instanceof ChatApiError && err.status === 429) {
+            setSearchError(err.message);
+          } else {
+            setSearchError(
+              err instanceof Error ? err.message : "Unable to search users right now.",
+            );
+          }
+        });
+    }, debounceMs);
+
+    return () => {
+      cancelled = true;
+      globalThis.clearTimeout(timerId);
+      controller?.abort();
+    };
+  }, [canSearchUsers, trimmedQuery, debounceMs, searchUsers, searchRetryTick]);
+
+  const sortedConversations = useMemo(
+    () => [...conversations].sort(compareConversationsNewestFirst),
+    [conversations],
+  );
+
+  const filteredConversations = useMemo(() => {
+    if (!trimmedQuery) return sortedConversations;
+    const qLower = trimmedQuery.toLowerCase();
+    return sortedConversations.filter(
+      (conv) =>
+        conv.peer.display_name.toLowerCase().includes(qLower) ||
+        conv.peer.username.toLowerCase().includes(qLower),
+    );
+  }, [sortedConversations, trimmedQuery]);
+
+  const existingPeerIds = useMemo(
+    () => new Set(conversations.map((c) => c.peer.user_id)),
+    [conversations],
+  );
+
+  const newUserResults = useMemo(
+    () => userResults.filter((peer) => !existingPeerIds.has(peer.user_id)),
+    [userResults, existingPeerIds],
+  );
+
+  const handleSelectConversation = (conversationId: string) => {
+    onSelectConversation?.(conversationId);
+    navigate(`/chat/${conversationId}`);
+  };
+
+  const handleStartConversation = async (peer: ChatPeer) => {
+    if (startingPeerId !== null) return;
+    setStartingPeerId(peer.user_id);
+    setStartError(null);
+    try {
+      const created = await startConversation(peer.user_id);
+      setSearchQuery("");
+      onSelectConversation?.(created.id);
+      navigate(`/chat/${created.id}`);
+    } catch (err) {
+      setStartError(
+        err instanceof Error ? err.message : "Unable to start conversation. Please try again.",
+      );
+    } finally {
+      setStartingPeerId(null);
+    }
+  };
+
+  const showInitialSkeleton = conversationsLoading && conversations.length === 0;
+  const showInitialError = Boolean(conversationsError) && conversations.length === 0;
+  const showEmptyConversations =
+    !showInitialSkeleton &&
+    !showInitialError &&
+    !trimmedQuery &&
+    sortedConversations.length === 0;
+  const showNoMatches =
+    Boolean(trimmedQuery) &&
+    filteredConversations.length === 0 &&
+    !isSearchingUsers &&
+    !searchError &&
+    (!canSearchUsers || (searchCompletedFor === trimmedQuery && newUserResults.length === 0));
+
+  return (
+    <aside className="conv-sidebar" aria-label="Conversations">
+      <div className="conv-header">
+        <h1 className="conv-title">Chat</h1>
+        <div className="conv-search-wrap">
+          <label className="sr-only" htmlFor="conv-search-input">
+            Search conversations or users
+          </label>
+          <input
+            id="conv-search-input"
+            type="search"
+            className="conv-search-input"
+            placeholder="Search people or chats..."
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (startError) setStartError(null);
+            }}
+          />
+          {searchQuery.length > 0 && (
+            <button
+              type="button"
+              className="conv-search-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setSearchQuery("");
+                setStartError(null);
+              }}
+            >
+              &#x2715;
+            </button>
+          )}
+        </div>
+        {isQueryTooShort && (
+          <p className="conv-search-hint">Type at least 2 characters to search for new users.</p>
+        )}
+        {isQueryTooLong && (
+          <p className="conv-search-hint">Search query must be 32 characters or fewer.</p>
+        )}
+      </div>
+
+      <div className="conv-scroll">
+        {startError && (
+          <div className="conv-error-box" role="alert">
+            <p className="conv-error-text">{startError}</p>
+          </div>
+        )}
+
+        {showInitialSkeleton && (
+          <div className="conv-skeleton-list" aria-busy="true" aria-label="Loading conversations">
+            <div className="conv-skeleton-row" />
+            <div className="conv-skeleton-row" />
+            <div className="conv-skeleton-row" />
+            <div className="conv-skeleton-row" />
+          </div>
+        )}
+
+        {showInitialError && (
+          <div className="conv-error-box" role="alert">
+            <p className="conv-error-text">{conversationsError}</p>
+            <button
+              type="button"
+              className="btn-secondary conv-retry-btn"
+              onClick={() => void refreshConversations()}
+            >
+              Try again
+            </button>
+          </div>
+        )}
+
+        {showEmptyConversations && (
+          <div className="conv-state-box">
+            <p className="conv-state-text">
+              No conversations yet. Search for a username above to start a chat.
+            </p>
+          </div>
+        )}
+
+        {filteredConversations.length > 0 && (
+          <section aria-label="Conversation list">
+            {trimmedQuery && <h2 className="conv-section-label">Conversations</h2>}
+            <ul className="conv-list">
+              {filteredConversations.map((conv) => {
+                const isActive = conv.id === activeConversationId;
+                const timeLabel = formatConversationTime(conv.lastMessageAt);
+                return (
+                  <li key={conv.id}>
+                    <button
+                      type="button"
+                      className={`conv-item-btn${isActive ? " conv-item-active" : ""}`}
+                      aria-current={isActive ? "page" : undefined}
+                      onClick={() => handleSelectConversation(conv.id)}
+                    >
+                      <Avatar
+                        seed={conv.peer.user_id}
+                        displayName={conv.peer.display_name}
+                        username={conv.peer.username}
+                        size="md"
+                        decorative
+                      />
+                      <span className="conv-item-body">
+                        <span className="conv-item-top">
+                          <span className="conv-item-name">{conv.peer.display_name}</span>
+                          {timeLabel && <span className="conv-item-time">{timeLabel}</span>}
+                        </span>
+                        <span className="conv-item-bottom">
+                          <span className="conv-item-username">@{conv.peer.username}</span>
+                          {conv.unreadCount > 0 && (
+                            <span
+                              className="conv-unread-badge"
+                              aria-label={`${conv.unreadCount} unread messages`}
+                            >
+                              {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {canSearchUsers && (
+          <section aria-label="People">
+            <h2 className="conv-section-label">People</h2>
+            {isSearchingUsers && (
+              <div className="conv-skeleton-list" aria-busy="true" aria-label="Searching users">
+                <div className="conv-skeleton-row" />
+                <div className="conv-skeleton-row" />
+              </div>
+            )}
+
+            {!isSearchingUsers && searchError && (
+              <div className="conv-error-box" role="alert">
+                <p className="conv-error-text">{searchError}</p>
+                <button
+                  type="button"
+                  className="btn-secondary conv-retry-btn"
+                  onClick={() => setSearchRetryTick((t) => t + 1)}
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+
+            {!isSearchingUsers && !searchError && newUserResults.length > 0 && (
+              <ul className="conv-list">
+                {newUserResults.map((peer) => {
+                  const isStarting = startingPeerId === peer.user_id;
+                  return (
+                    <li key={peer.user_id}>
+                      <button
+                        type="button"
+                        className="conv-item-btn"
+                        disabled={startingPeerId !== null}
+                        onClick={() => void handleStartConversation(peer)}
+                      >
+                        <Avatar
+                          seed={peer.user_id}
+                          displayName={peer.display_name}
+                          username={peer.username}
+                          size="md"
+                          decorative
+                        />
+                        <span className="conv-item-body">
+                          <span className="conv-item-top">
+                            <span className="conv-item-name">{peer.display_name}</span>
+                            {isStarting && <span className="conv-item-time">Starting...</span>}
+                          </span>
+                          <span className="conv-item-bottom">
+                            <span className="conv-item-username">@{peer.username}</span>
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {showNoMatches && (
+          <div className="conv-state-box">
+            <p className="conv-state-text">
+              No conversations or users match &ldquo;{trimmedQuery}&rdquo;.
+            </p>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

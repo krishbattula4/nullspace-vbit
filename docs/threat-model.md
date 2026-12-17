@@ -39,9 +39,13 @@ Status column: **Done** means merged to main, **Planned** means a task on the pl
 | T4 database leak | **Holds for content** | Only ciphertext and bcrypt hashes are stored. Private keys are not in the database. Retracted messages keep their ciphertext by design (see section 4) | Done |
 | T4 password cracking | **Partly holds** | bcrypt with cost set by configuration; passwords longer than 72 bytes are rejected, not truncated | Done |
 | T5 stolen unlocked device | **Does not hold** | Keys in IndexedDB are not encrypted at rest and the refresh token is in localStorage. Anyone with the profile can read history and impersonate until the session is revoked. Logout clears tokens | Accepted limitation |
-| T6 script injection | **Does not hold** | A script in the origin can read IndexedDB and localStorage. Mitigation is to keep the page free of injected HTML: React escapes by default, no `dangerouslySetInnerHTML`, strict security headers and a content security policy (P8.7) | Mitigated, Planned (P8.7) |
-| T7 brute force and flooding | **Partly holds** | Refresh tokens rotate and reuse revokes the whole family. Login rate limiting, input limits and request size caps are planned. One-time prekeys can be drained by repeated fetches; clients replenish below 20 (P3.4) | Partly done, Planned (P8.7, P3.4) |
+| T6 script injection | **Does not hold** | A script in the origin can read IndexedDB and localStorage. Mitigation is to keep the page free of injected HTML: React escapes by default, no `dangerouslySetInnerHTML`, strict API security headers (`nosniff`, `DENY`, `no-store`, backend `default-src 'none'`), and frontend-host CSP recommended in ADR-003 | API headers Done; frontend-host CSP deployment note (ADR-003) |
+| T7 brute force and flooding | **Partly holds** | Refresh tokens rotate (30-day sliding, 30s grace) and reuse revokes all tokens and closes open WS sessions (`4401 session_revoked`). Per-IP and per-username failed-login rate limits, register/refresh/search/WS-message limits, per-target/per-user prekey bundle limits, path-scoped body size caps, strict CORS, and WS Origin + token-expiry enforcement are active. Single-process in-memory limiter; multi-replica distributed limits, CAPTCHA, and network DDoS remain out of scope (ADR-003) | Done for v1 single-instance (P8.7, P3.4) |
 | Library risk | **Residual** | The browser library is a community port that Signal has not audited, with asm.js Curve25519. Revisit if Signal publishes an official browser build | Accepted, ADR 001 |
+
+### Supply-chain risk
+
+`@privacyresearch/libsignal-protocol-typescript` `0.0.16` was last published in June 2025 and is effectively unmaintained. We pin it (along with all frontend and backend dependencies, enforced via `save-exact=true`, `npm ci`, and exact `requirements*.txt` pins), keep its cryptographic test suite running in CI, and accept the residual supply-chain risk because the protocol code is small and stable and replacing it is out of scope for v1 (see ADR-004).
 
 ## 4. Edit, delete and retract are a rule, not a cryptographic guarantee
 

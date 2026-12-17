@@ -131,14 +131,16 @@ type CipherEnvelope = {
    ```
 
 2. **`ACK`**: Server acknowledgment confirming receipt and routing status of a sent message.
-   - Fields: `client_msg_id`, `message_id`, `status` (`"SENT"` or `"QUEUED"`)
+   - Fields: `client_msg_id`, `message_id`, `status` (`"SENT"` or `"QUEUED"`), `created_at`
+   - `created_at` is the server's creation time of the message, the SAME instant the recipient sees in its `MESSAGE` frame. The sender replaces its local clock time with it, so both devices order the message identically even when their clocks differ. A retransmitted message (duplicate `client_msg_id`) is answered with the ORIGINAL `created_at`.
    ```json
    {
      "v": 1,
      "type": "ACK",
      "client_msg_id": "22222222-2222-2222-2222-222222222222",
      "message_id": "44444444-4444-4444-4444-444444444444",
-     "status": "SENT"
+     "status": "SENT",
+     "created_at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
@@ -178,23 +180,25 @@ type CipherEnvelope = {
    }
    ```
 
-6. **`DELETE`**: Relayed message deletion broadcast.
-   - Fields: `message_id`
+6. **`DELETE`**: Relayed message deletion broadcast, sent to BOTH users (including the sender, who applies it when this frame arrives).
+   - Fields: `message_id`, `at` (server time of the deletion; both screens show "deleted at" with this one time)
    ```json
    {
      "v": 1,
      "type": "DELETE",
-     "message_id": "44444444-4444-4444-4444-444444444444"
+     "message_id": "44444444-4444-4444-4444-444444444444",
+     "at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
-7. **`RETRACT`**: Relayed message retraction broadcast.
-   - Fields: `message_id`
+7. **`RETRACT`**: Relayed message retraction broadcast, sent to BOTH users.
+   - Fields: `message_id`, `at` (server time of the retraction)
    ```json
    {
      "v": 1,
      "type": "RETRACT",
-     "message_id": "44444444-4444-4444-4444-444444444444"
+     "message_id": "44444444-4444-4444-4444-444444444444",
+     "at": "2026-11-19T10:00:00.123456Z"
    }
    ```
 
@@ -221,7 +225,8 @@ type CipherEnvelope = {
    ```
 
 10. **`ERROR`**: Server error frame for rejected messages or parser failures.
-    - Fields: `code` (string), `detail` (string, optional), `client_msg_id` (UUID, optional)
+    - Fields: `code` (string), `detail` (string, optional), `client_msg_id` (UUID, optional), `message_id` (UUID, optional)
+    - `client_msg_id` ties the error to a `MESSAGE` the client sent (the outgoing bubble becomes failed). `message_id` ties it to an `EDIT`, `DELETE` or `RETRACT` of an existing message (for example `forbidden`, `message_not_found`, `already_read`, `not_read`): nothing changed locally, and the UI can show which message was refused and why. An error that names neither is a generic protocol error. The server SHOULD set `message_id` for every refused `EDIT`, `DELETE` and `RETRACT`.
     ```json
     {
       "v": 1,
@@ -229,6 +234,15 @@ type CipherEnvelope = {
       "code": "invalid_frame",
       "detail": "bad UUID",
       "client_msg_id": "22222222-2222-2222-2222-222222222222"
+    }
+    ```
+    ```json
+    {
+      "v": 1,
+      "type": "ERROR",
+      "code": "forbidden",
+      "detail": "only the sender may edit",
+      "message_id": "44444444-4444-4444-4444-444444444444"
     }
     ```
 
@@ -274,6 +288,10 @@ When a received WebSocket data frame violates protocol rules or routing constrai
 | `unknown_type` | The `"type"` field is unrecognized, server-only frame sent by client, or control/client-only frame sent as data frame. |
 | `invalid_frame` | One or more fields failed validation (e.g. non-canonical UUID, invalid ctype, invalid base64, decoded payload > 65536 bytes, non-canonical padding, extra unknown fields). |
 | `conversation_not_found` | The requested conversation does not exist or the authenticated sender is not a participant in the conversation. |
+| `message_not_found` | The target message does not exist or the authenticated caller is not a participant in its conversation. |
+| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit, or editing a deleted or retracted message). |
+| `rate_limited` | The per-user WebSocket message/edit sliding-window rate limit was exceeded. |
+| `internal_error` | Unexpected server error, inconsistent persisted message version state, or concurrent edit retry limit exhausted without committing. |
 
 ### Message Routing and Persistence Flow
 
@@ -295,7 +313,38 @@ For incoming `MESSAGE` frames:
 7. **Delivery Status & Sender ACK**:
    - If `send_to_user` delivers to at least one active socket, status is `SENT`.
    - If the recipient has no active sockets (offline), status is `QUEUED`.
-   - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
+   - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`, `created_at`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
+
+### Message Edit Routing and Persistence Flow
+
+For incoming `EDIT` frames (`ClientEditFrame`):
+
+1. **Client Transmission & Envelope Validation**: The client sends `{ v: 1, type: "EDIT", message_id, ctype, body }`. Envelope parsing enforces `v == 1`, canonical lowercase `message_id` UUID, `ctype` in `{1, 3}`, non-empty canonical standard base64 `body` with decoded size `<= 65536` bytes, and no extra fields. Malformed `EDIT` frames emit `ERROR` (`invalid_frame`, `missing_version`, or `unsupported_version`) and keep the socket open; when the malformed `EDIT` frame carries a valid canonical lowercase `message_id` UUID, that `message_id` is preserved in the `ERROR` frame (invalid or unvalidated identifiers are never echoed).
+2. **Rate Limiting**: Per-user WebSocket rate limiting (`ws_message`) is enforced before database access. Exceeding the limit returns `ERROR` (`code = "rate_limited"`, `message_id`) with no writes or pushes.
+3. **Target, Membership, Ownership, Version Invariant & Lifecycle Validation**: A short-lived `AsyncSession` executes a single-statement `JOIN` / `LEFT JOIN` query loading the target `Message`, `Conversation`, and all existing `MessageVersion` rows under one consistent MVCC snapshot (preventing torn `READ COMMITTED` observations):
+   - If the message does not exist, or the authenticated caller is not `user_a_id` or `user_b_id`, the server closes the session and returns `ERROR` (`code = "message_not_found"`, `message_id`) to prevent message UUID enumeration.
+   - If the caller is a conversation participant but `message.sender_id != caller_id`, the server closes the session and returns `ERROR` (`code = "forbidden"`, `detail = "only the sender may edit"`, `message_id`).
+   - Version invariants are verified without silent repair: at least one version row must exist, `version_no` values must form a consecutive sequence `1..N` with `version_no == 1` having `action == CREATE` (and no subsequent `CREATE`), and `Message.current_version` must equal `N`. Any genuine invariant violation is logged without ciphertext or sensitive parameters, the session closes without writes, and `ERROR` (`code = "internal_error"`, `message_id`) is returned.
+   - If any existing `MessageVersion` for the message has `action` `DELETE` or `RETRACT`, or `erased_at IS NOT NULL`, the server closes the session and returns `ERROR` (`code = "forbidden"`, `message_id`) without any database writes or recipient pushes.
+4. **Atomic Ciphertext Persistence (Commit-Before-Push & Session Closure Before I/O)**:
+   - `body` is decoded from base64 into raw ciphertext bytes (`message_versions.ciphertext`); plaintext is never stored or logged.
+   - In a single database transaction, the server appends a new `MessageVersion` row (`version_no = N + 1`, `action = EDIT`, `actor_id = sender_id`, `ctype`, `ciphertext`) and updates `Message.current_version = version_no`. All previous `MessageVersion` rows are preserved unmodified.
+   - The transaction commits and all outbound frame data (`message_id`, `version_no`, `ctype`, `body`, `edited_at`) is captured from the committed in-memory state (`expire_on_commit = False`; no post-commit `refresh`). The `AsyncSession` context exits and releases its connection before any WebSocket push or error send occurs.
+5. **Optimistic Concurrency & Retry Limit (`MAX_EDIT_RETRIES = 3`)**:
+   - Up to **4 total attempts** (`1 + MAX_EDIT_RETRIES`) are performed.
+   - On `IntegrityError`, the transaction is rolled back immediately. Only `(message_id, version_no)` uniqueness conflicts (`uq_message_versions_message_id_version_no`) are retried; unrelated integrity errors (e.g. check or foreign-key violations) roll back and fail without retrying.
+   - Each retry opens a **fresh `AsyncSession`** and recomputes target existence, membership, ownership, version invariants, lifecycle state (including any concurrently committed `DELETE` or `RETRACT`), and the next `version_no`.
+   - If all 4 attempts fail due to concurrent version conflicts, no edit is committed or pushed and the server closes the session and sends `ERROR` (`code = "internal_error"`, `message_id`) to the sender.
+6. **Recipient-Only Delivery & Offline Persistence**:
+   - After commit and session closure, the server delivers the constructed `EDIT` frame (`message_id`, `version_no`, `ctype`, `body`, `edited_at`) where `edited_at` equals the committed version's `created_at` timestamp strictly to the recipient via `registry.send_to_user(recipient_id, out_frame)`.
+   - **No sender ACK or echo** is sent (matching the client's local-first `sendEdit` contract).
+   - If the recipient is offline (`send_to_user` returns `0`), the edit remains persisted in `messages` and `message_versions` and is exposed via `GET /conversations/{id}/messages` during history reconciliation.
+7. **Future `DELETE` / `RETRACT` Serialization Requirements**:
+   - Future server implementations of `DELETE` and `RETRACT` must serialize against concurrent `EDIT` transactions on the same `message_id` by acquiring the parent `messages` row lock (`SELECT ... FOR UPDATE` on `messages`) before reading or modifying `message_versions` (preserving the lock order `messages` before `message_versions`), verifying lifecycle preconditions (`read_at` / absence of prior tombstones) and version invariants, and appending the `DELETE` or `RETRACT` `MessageVersion` with the next monotonic `version_no` (updating `Message.current_version`) in the same transaction.
+   - Because `EDIT` flushes `UPDATE messages` before `INSERT message_versions` and recomputes lifecycle state in a fresh `AsyncSession` upon `(message_id, version_no)` conflict, a racing `EDIT` either blocks on `messages` until the `DELETE`/`RETRACT` commits or hits a version uniqueness conflict, rolls back, observes the committed tombstone on retry, and rejects with `forbidden` without writing or pushing.
+8. **Remaining Known Limitations**:
+   - **Concurrent Out-of-Order WebSocket Delivery**: Because `EDIT` persistence commits before `registry.send_to_user` runs without holding a cross-request delivery lock, two concurrent edits from the same sender may arrive at a recipient socket out of `version_no` order; clients resolve ordering strictly by `version_no` and `GET /conversations/{id}/messages` history reconciliation.
+   - **WebSocket Frame vs Ciphertext Size Limit**: Incoming WebSocket frames are capped at `max_message_bytes = 65536` bytes while `MAX_BODY_BYTES = 65536` validates decoded ciphertext bytes, so base64-encoded ciphertexts near the 64 KiB decoded ceiling exceed the raw JSON WebSocket frame size limit and close with `1009` (`message_too_big`).
 
 REST (HTTPS) is used for one-shot operations: `/auth/*`, `/keys/*`, `/conversations/*`, `/media/*`, `/me/audit`.
 
@@ -497,3 +546,213 @@ interface MediaPayload {
 4. **Server isolation (Asset A6)**: The server receives only multipart form data containing `conversation_id` and the encrypted `file` (`blob.bin`). It is structurally impossible for encryption keys or IVs to reach the server.
 
 
+
+## Prekey maintenance
+
+Nullspace clients autonomously replenish one-time prekeys and rotate signed prekeys via periodic maintenance runs (`maintainPrekeys`).
+
+### Replenishment Policy
+
+- **Polling**: Clients query `GET /keys/count` to check server inventory (`one_time_prekeys` available and current `signed_prekey_id`). Network failures or non-2xx responses cause maintenance to return `{ status: "skipped" }` without state changes or throwing.
+- **Low-Water Mark**: When available one-time prekeys drop below `LOW_WATER_MARK = 20`, the client replenishes `REPLENISH_BATCH = 100` new prekeys starting from `PrekeyState.nextPreKeyId`.
+- **Pre-Upload Counter Persistence**: Counter advancement is committed to IndexedDB (`nullspace-prekeys-${userId}`) *before* initiating the network upload to ensure crashes never lead to key ID reuse.
+- **Upload Contract**: One-time prekeys are uploaded via `PUT /keys/bundle` in chunks of at most `MAX_PER_UPLOAD = 200` keys alongside the newest confirmed signed prekey.
+- **Conflict Handling**: If the server rejects an upload with HTTP 409 `prekey_id_conflict` (due to an existing key ID with a different public key), the client advances `nextPreKeyId` by 1000, updates state, and retries once. If the retry fails, `{ status: "failed" }` is returned cleanly.
+
+### Signed Prekey Rotation Policy
+
+- **Rotation Schedule**: Clients rotate signed prekeys every `SIGNED_PREKEY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000` (7 days). On first run, `lastRotatedAt` is recorded without rotating.
+- **Upload & Confirmation**: Rotation publishes a new signed prekey with `id = (highest existing signed prekey id) + 1` and an empty `oneTimePreKeys` array to `PUT /keys/bundle`. Only upon receiving HTTP 200 does the client update `activeSignedPreKeyId` and `lastRotatedAt`.
+- **Upload Failure Reuse**: If a rotation PUT fails, the newly generated signed prekey is retained in the local store and reused on the next maintenance run without burning additional key IDs.
+- **Two-Key Retention Window**: After a successful rotation, the client purges from local storage all signed prekeys strictly older than the *previous* active signed prekey (`id < previousActiveSignedPreKeyId`). This retains exactly the current and previous signed prekeys so that delayed or out-of-order prekey messages decrypt successfully.
+
+### Concurrency and Cross-Tab Coordination
+
+- **Single Flight**: Concurrent maintenance calls within the same process are deduplicated via an in-process Promise map (`inFlightMap`).
+- **Web Locks API**: Cross-tab concurrency is serialized using Web Locks API lock `nullspace-prekeys-${userId}`, falling back to in-process synchronization in non-supporting environments.
+
+
+## Message payload
+
+The end-to-end encrypted payload that travels inside the Signal Double Ratchet envelope (`ClientMessageFrame.body` / `ServerMessageFrame.body`). The application server only ever sees the ciphertext envelope and has no ability to inspect or tamper with the inner plaintext.
+
+### Payload Schema
+
+Message payloads are structured as strict JSON objects with a discriminating `type` field:
+
+```typescript
+export const MAX_TEXT_CHARS = 10_000;
+
+export type TextPayload = {
+  type: "TEXT";
+  text: string;
+};
+
+export type MessagePayload = TextPayload | MediaPayload;
+```
+
+### Validation Rules
+
+- **TEXT Payload**:
+  - `type` must be `"TEXT"`.
+  - Object must contain exactly two keys: `type` and `text` (no extraneous or unknown properties permitted).
+  - `text` must be a string, non-empty after trimming, and at most `MAX_TEXT_CHARS = 10_000` characters.
+- **IMAGE Payload**:
+  - Validated strictly via `parseMediaPayload(p)`: canonical lowercase UUID `media_id`, 32-byte base64 AES-GCM key, 12-byte base64 IV, 64-character lowercase hex SHA-256 digest, allowed image MIME type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`), and size between 1 and 5 MiB.
+- **Strict Parsing**: Any invalid JSON, non-object, unknown payload `type`, extra property, or validation failure throws `MessagePayloadError`. Partial data is never accepted or returned.
+
+### Cryptographic Ordering & Ratchet Concurrency
+
+Signal Double Ratchet sessions require sequential execution per peer. Nullspace clients serialize outgoing encryption/send operations and incoming decryption operations using an in-memory per-peer promise mutex:
+- Encrypt+send for one peer and decrypt for one sender are strictly serialized.
+- Frames are transmitted over the wire in the exact sequence their ciphertexts were produced.
+- A failure in one operation (e.g. `IdentityChangedError`) does not stall or block subsequent operations in the queue.
+
+### Replay Protection & Decryption Error Containment
+
+- **Replay Protection**: Because Signal Double Ratchet decryption is non-idempotent (decrypting the same ciphertext twice throws and can corrupt ratchet state), incoming `MESSAGE` frames check if version 1 already exists in the local `MessageStore` before calling `sessions.decrypt()`. Duplicate frames are discarded safely without decrypting.
+- **Decryption Failure Containment**: If decryption or payload decoding fails on an incoming frame (e.g. corrupted ciphertext or invalid payload), the error is contained: the message record is committed locally with `decryptFailed: true` (with no plaintext version), a `decryptFailed` event is emitted, and later incoming frames continue to process without crash.
+
+## Decrypt failures
+
+When an incoming message envelope cannot be decrypted or decoded, Nullspace persists the raw ciphertext in the `failedEnvelopes` store, records the classified failure code, prevents application crashes, and allows subsequent retries.
+
+### Classification of decryption error codes
+
+The engine classifies errors into seven canonical `DecryptErrorCode` values using observed error texts from `@privacyresearch/libsignal-protocol-typescript` (v0.0.16) and WebCrypto/IndexedDB:
+
+| `DecryptErrorCode` | Real observed error message / condition | Meaning |
+|---|---|---|
+| `no_session` | `Error: No record for device <peerId>.1`<br>`Error: Missing Signed PreKey for PreKeyWhisperMessage`<br>`Error: No session to encrypt message for <address>` | No active Signal session or matching prekey exists for the sender. |
+| `bad_mac` | `Error: Bad MAC`<br>`RangeError: index out of range: ...`<br>`Error: invalid wire type <n> at offset <m>`<br>`Error: Incompatible version number on WhisperMessage <version>` | Ciphertext corruption, authentication tag mismatch, or corrupted protobuf wire bytes. |
+| `replayed_or_old` | `Error [MessageCounterError]: Message key not found. The counter was repeated or the key was not filled.` | Counter was repeated, message was previously decrypted, or ratchet counter is expired. |
+| `identity_changed` | `IdentityChangedError: Identity key changed for peer: <peerId>` | Peer's public identity key differs from the stored trust record. |
+| `payload_invalid` | `MessagePayloadError: ...` | Ciphertext decrypted successfully, but inner JSON payload failed schema or media constraints. |
+| `storage` | `DOMException: QuotaExceededError`<br>`Error: ... IndexedDB ...`<br>`Error: ... transaction ...` | Local storage quota exceeded or IndexedDB transaction aborted while persisting state. |
+| `unknown` | Any other unrecognized exception | Unexpected runtime error. |
+
+### Auto-retry policy
+
+- **Auto-retried error codes**: Only envelopes with `lastErrorCode: "unknown"` or `lastErrorCode: "storage"` and `attempts < 3`.
+  - *Rationale*: Transient errors such as disk contention, temporary storage quota exhaustion, or unclassified runtime anomalies may resolve on subsequent message processing.
+- **Excluded from auto-retry**:
+  - `bad_mac`: Ciphertext corruption or MAC failure is permanent; waiting cannot repair corrupted bits.
+  - `replayed_or_old`: Repeated or expired ratchet counters cannot be decrypted by waiting.
+  - `identity_changed`: Requires explicit user verification or acceptance of the new identity key.
+  - `payload_invalid`: The decrypted payload violates structural schema rules and will fail every subsequent parse attempt.
+- **Trigger**: Executed within the same per-peer mutex lock immediately after any successful decryption from sender $X$ (normal receive or manual retry).
+- **Batch limit**: At most 20 envelopes per trigger, processed strictly in `receivedAt` ascending order.
+
+### Ciphertext deletion policy
+
+In accordance with Section 4 of `docs/threat-model.md`, when a message is marked deleted via `MessageStore.markDeleted(id)`:
+1. All versions in the `versions` store have their `plaintext` wiped to `""`.
+2. Any corresponding record in `failedEnvelopes` is permanently deleted (`deleteFailedEnvelope(id)`).
+**Rule**: The raw ciphertext of a deleted message must not stay on the user's device.
+
+## Edit, delete and retract (client side)
+
+### Wire Formats
+
+Message modification and revocation frames are defined in the Nullspace wire protocol:
+
+- **Outgoing Client Frames** (built via `frontend/src/lib/protocol.ts`):
+  - `EDIT`: `{ v: 1, type: "EDIT", message_id: UUID, ctype: 1 | 3, body: string }`
+  - `DELETE`: `{ v: 1, type: "DELETE", message_id: UUID }`
+  - `RETRACT`: `{ v: 1, type: "RETRACT", message_id: UUID }`
+- **Incoming Server Frames**:
+  - `EDIT`: `{ v: 1, type: "EDIT", message_id: UUID, version_no: number, ctype: 1 | 3, body: string, edited_at: ISO }` (pushed to recipient only; sender does not receive an echo)
+  - `DELETE`: `{ v: 1, type: "DELETE", message_id: UUID }` (pushed to both sender and recipient)
+  - `RETRACT`: `{ v: 1, type: "RETRACT", message_id: UUID }` (pushed to both sender and recipient)
+  - `DELIVERED`: `{ v: 1, type: "DELIVERED", message_id: UUID, delivered_at: ISO }`
+  - `READ`: `{ v: 1, type: "READ", message_id: UUID, read_at: ISO }`
+
+### Authority & Pre-conditions
+
+- **Original Sender Only**: Only the author (`message.senderId === messenger.userId`) has authority to edit, delete, or retract a message. Attempts by the peer to modify a message fail validation locally (`not_sender`) and are rejected.
+- **Pre-condition Validation (`canEdit`, `canDelete`, `canRetract`)**:
+  - All three checks query local IndexedDB storage and enforce:
+    1. Message must exist locally (`not_found`).
+    2. Current user must be the sender (`not_sender`).
+    3. Status cannot be `SENDING` or `FAILED` without server confirmation (`not_confirmed`).
+    4. If already deleted (`deletedAt != null`), returns `deleted`.
+    5. If already retracted (`retractedAt != null`), returns `retracted`.
+  - Action-specific rules:
+    - `canEdit`: The latest version's plaintext must decode to a `TEXT` payload (`not_text` if image/media); text must not be empty/whitespace (`empty`) and must differ from current text (`unchanged`).
+    - `canDelete`: Message status must NOT be `READ` (`already_read` if read).
+    - `canRetract`: Message status MUST be `READ` (`not_read` if unread or delivered).
+
+### Lifecycle Invariants
+
+1. **Edits Append New Versions**: An edit creates version $n + 1$ with action `EDIT` and never overwrites earlier versions. Plaintext history is preserved in local storage.
+2. **Delete Erases Content Permanently**: Allowed only before recipient reads. Erases plaintext across all versions (`plaintext: ""`), sets `deletedAt`, purges any raw ciphertext envelope in `failedEnvelopes`, and leaves a tombstone.
+3. **Retract Collapses Presentation**: Allowed only after recipient reads. Sets `retractedAt` timestamp, preserves existing plaintexts, and prevents any further edit or deletion.
+4. **Tombstone Permanence**: Once deleted, subsequent `EDIT` frames are ignored. A retracted message can neither be edited nor deleted.
+5. **Echo Ordering & Local-First Semantics**:
+   - `sendEdit`: Local-first after write. Because the server pushes the `EDIT` frame only to the recipient, the sender stores the new version locally immediately upon successful socket transmission. Concurrent edits acquire the per-peer lock to compute sequential version numbers in send order.
+   - `sendDelete` and `sendRetract`: Server-confirmed. The sender does not modify local records on socket send. Deletion and retraction take effect when the server echoes the `DELETE` or `RETRACT` frame back to both participants.
+6. **Decryption Failures on EDIT**:
+   - Inbound `EDIT` frames from peers are decrypted inside the per-peer lock.
+   - If decryption or payload parsing fails, the error is classified via `classifyDecryptError(err)` and emitted as a `decryptFailed` event with `{ kind: "EDIT", messageId, versionNo, code }`.
+   - In accordance with the security model, corrupted or failed edits are **never auto-retried** (subsequent valid edits continue normally).
+7. **Orphan & Protocol Error Containment**:
+   - `EDIT`, `DELETE`, or `RETRACT` frames received for unknown message IDs do not throw or corrupt local state; they emit `orphanEvent` with `{ kind, messageId }`.
+   - Server `ERROR` frames lacking a `client_msg_id` correlate to connection-level or protocol errors and emit `protocolError` with `{ code, message }` without throwing.
+
+## History reconciliation
+
+Nullspace uses an end-to-end encrypted history reconciliation protocol to bring the client's local IndexedDB store into synchronization with the server after being offline, upon WebSocket reconnection, or following message-action orphans.
+
+### Triggers
+
+Reconciliation is triggered by the client in three situations:
+1. **Conversation Open**: When the user opens or switches to a conversation.
+2. **WebSocket Reconnect**: When the WebSocket connection transitions back to `OPEN` after a disconnection.
+3. **Orphan Event Handling**: When an `orphanEvent` is raised (e.g. receiving a `DELETE`, `RETRACT`, or `EDIT` frame for a message not yet known locally).
+
+### Reconciliation Algorithm
+
+Reconciliation executes inside the per-peer mutex lock (`withPeerLock(peerId)`), ensuring strictly serialized state transitions with concurrent live WebSocket traffic. The sync runner retrieves server history using keyset pagination (`GET /conversations/{id}/messages?limit=50&before=<id>`) and processes the aggregated messages through the following stages:
+
+1. **Lost ACK Repair**:
+   - Outgoing messages sent immediately prior to disconnection may have a local `SENDING` record keyed by `clientMsgId`.
+   - The engine checks server messages where `senderId === userId` and `clientMsgId` matches a local `SENDING` record.
+   - It re-keys the temporary record to the server's canonical UUID via `confirmSent(clientMsgId, serverId, createdAt)`.
+
+2. **Own-Message Recovery Limits & Placeholders**:
+   - Because the Signal Protocol enforces strict forward secrecy and ratchets sending keys forward immediately upon encryption, sending keys are never stored. A client **cannot decrypt its own sent ciphertexts** if the local record was wiped or lost.
+   - For server messages authored by this user that do not exist locally, the engine stores a placeholder `MessageRecord` with `decryptFailed: true` and `decryptErrorCode: "own_unavailable"`.
+   - Any server tombstones (`DELETE`) or retractions (`RETRACT`) on own messages are applied directly to the placeholder.
+
+3. **Global Chronological Ratchet Decryption**:
+   - For peer-authored messages, missing versions (`CREATE` or `EDIT`) with non-empty ciphertext and null `erasedAt` are collected into a unified work list.
+   - Messages already marked `deletedAt` locally, messages with existing `failedEnvelopes` (owned by `retryDecrypt`), or messages already marked `decryptFailed` (except `"own_unavailable"`) are excluded.
+   - **Critical Ordering**: The work list is sorted globally across all messages by `(version.createdAt ASC, version.id ASC)`. Because the Signal Double Ratchet requires sequential decryption in the exact order the sender encrypted, all interleaved creates and edits across different conversations or threads must be decrypted chronologically.
+   - Processing sequentially:
+     - On successful decrypt: `CREATE` stores the base message and version 1; `EDIT` appends version $n$ and updates `currentVersion`.
+     - On decrypt failure: `classifyDecryptError` categorizes the failure. A failed `CREATE` stores a `failedEnvelope`, marks the message `decryptFailed`, emits `decryptFailed`, and skips subsequent versions of that message. A failed `EDIT` emits `decryptFailed` with `{ kind: "EDIT", versionNo }` without storing the version.
+
+4. **Merge by Version Number (Never by Time)**:
+   - Edits are identified and merged strictly by `versionNo` ascending, never by timestamp.
+   - Local clocks can drift or skew arbitrarily between peers; version sequences provide monotonic total ordering for each message's lifecycle.
+
+5. **Tombstones & Retractions**:
+   - Deletions: If any server version indicates `action === "DELETE"` or `erasedAt !== null`, `markDeleted` is called to erase plaintexts across all local versions and leave a tombstone.
+   - Retractions: If any server version indicates `action === "RETRACT"`, `markRetracted` is called on the local record.
+
+6. **Status Alignment**:
+   - For own messages, server delivery and read receipts update local status monotonically:
+     - `readAt !== null` -> `READ`
+     - `deliveredAt !== null` or `status === "DELIVERED"` -> `DELIVERED`
+     - Server `QUEUED` -> `QUEUED`, `SENT` -> `SENT`.
+   - `setStatus` never moves status backward (e.g. `READ` is never downgraded to `DELIVERED`).
+
+7. **Event Notification**:
+   - The engine tracks all mutated message IDs and emits one `"update"` event per changed message, followed by a final `"synced"` event containing the `ReconcileResult` (`decrypted`, `tombstones`, `retracted`, `statusUpdates`, `failures`).
+
+### Paging, Windows & Scalability Limits
+
+- **Keyset Pagination**: Traversed backwards from newest to oldest using `limit` and `before`.
+- **Sync Limits**: Routine background sync retrieves up to `MAX_ROUTINE_MESSAGES = 500`. Explicit deep syncs cap at `MAX_TOTAL_MESSAGES = 10,000`.
+- **All-or-Nothing Safety**: If any page request fails (network error, HTTP 500, invalid JSON), the entire sync aborts cleanly returning `{ status: "skipped" }` without partially mutating the local store or corrupting the ratchet.
+- **Future Delta Endpoint**: To eliminate linear keyset scanning over large histories, a future server enhancement should provide a `GET /conversations/{id}/messages/delta?since_version=...` endpoint returning only revisions modified since the client's last synchronized state (`historyState.lastSyncAt`).

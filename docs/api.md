@@ -71,6 +71,26 @@ Returned when the requested username is already registered (case-insensitive mat
 }
 ```
 
+##### 413 Payload Too Large
+Returned when the request body exceeds the `/auth/*` size limit (default 16 KiB).
+
+**Response Body**:
+```json
+{
+  "detail": "payload_too_large"
+}
+```
+
+##### 429 Too Many Requests
+Returned when the per-IP registration rate limit is exceeded (default 20 per 3600 s). Includes `Retry-After: <seconds>`.
+
+**Response Body**:
+```json
+{
+  "detail": "rate_limited"
+}
+```
+
 ##### 422 Unprocessable Entity
 Returned when request parameters fail schema validation rules.
 
@@ -146,11 +166,26 @@ Returned when username does not exist or password does not match.
 }
 ```
 
+##### 413 Payload Too Large
+Returned when the request body exceeds the `/auth/*` size limit (default 16 KiB).
+
+##### 429 Too Many Requests
+Returned when the per-IP login limit (default 10 per 60 s) or per-username failed-login lockout (default 10 failures per 900 s) is exceeded. Includes `Retry-After: <seconds>`.
+
+**Response Body**:
+```json
+{
+  "detail": "rate_limited"
+}
+```
+
 ---
 
 ### Rotate Refresh Token
 
-Rotates a single-use refresh token and issues a new access/refresh token pair.
+Rotates a single-use refresh token and issues a new access/refresh token pair (sliding 30-day refresh lifetime).
+
+If a recently rotated refresh token is presented again within the configured grace window (`REFRESH_REUSE_GRACE_SECONDS`, default 30 seconds), the server follows the `replaced_by_jti` chain (up to 5 hops) to the live head token, rotates from that live head, and returns `200 OK`. Tokens revoked via `/auth/logout` or reuse detection are never eligible for grace.
 
 - **Method**: `POST`
 - **Path**: `/auth/refresh`
@@ -160,7 +195,7 @@ Rotates a single-use refresh token and issues a new access/refresh token pair.
 
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
-| `refresh_token` | string | Yes | Valid HS256 refresh JWT | Current active refresh token. |
+| `refresh_token` | string | Yes | Valid HS256 refresh JWT | Current active refresh token (or one rotated within the grace window). |
 
 #### Request Example
 ```json
@@ -172,7 +207,7 @@ Rotates a single-use refresh token and issues a new access/refresh token pair.
 #### Responses
 
 ##### 200 OK
-Returned when refresh token rotation succeeds.
+Returned when refresh token rotation succeeds (including via the retry grace window).
 
 **Response Body**:
 ```json
@@ -188,7 +223,7 @@ Returned when refresh token rotation succeeds.
 Returned under the following conditions:
 - **`invalid_token`**: Token is malformed, has invalid signature, missing claims, algorithm other than `HS256`, or is not type `refresh`.
 - **`token_expired`**: The refresh token has passed its expiration time.
-- **`refresh_reuse_detected`**: An already-revoked refresh token was presented. The server treats this as theft, immediately revokes **all** refresh tokens belonging to the user, and returns this error.
+- **`refresh_reuse_detected`**: An already-revoked refresh token was presented outside the grace window (or was ineligible, e.g. revoked by logout or chain exceeded 5 hops). The server treats this as theft, immediately revokes **all** refresh tokens belonging to the user, and returns this error.
 
 **Example Response Body**:
 ```json
@@ -196,6 +231,22 @@ Returned under the following conditions:
   "detail": "refresh_reuse_detected"
 }
 ```
+
+##### 503 Service Unavailable
+Returned when concurrent grace-window retries race for the live head token and lose all 3 atomic update attempts. No tokens are revoked; the client may retry after the suggested delay.
+
+- **Headers**: `Retry-After: 1`
+
+**Response Body**:
+```json
+{
+  "detail": "refresh_busy"
+}
+```
+
+##### 413 Payload Too Large / 429 Too Many Requests
+- `413 {"detail": "payload_too_large"}` if the request exceeds 16 KiB.
+- `429 {"detail": "rate_limited"}` with `Retry-After: <seconds>` if the per-IP refresh rate limit (default 60 per 60 s) is exceeded.
 
 ---
 
@@ -314,6 +365,9 @@ Returned when authentication fails. Detail: `not_authenticated`, `token_expired`
 
 ##### 422 Unprocessable Entity
 Returned when `q` is shorter than 2 characters, longer than 32 characters, or omitted.
+
+##### 429 Too Many Requests
+Returned when the per-user search rate limit (default 60 per 60 s) is exceeded. Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
 
 ---
 
@@ -685,6 +739,9 @@ Returned when the requested user does not exist or has not uploaded a prekey bun
 ##### 422 Unprocessable Entity
 Returned when `user_id` is not a valid UUID format.
 
+##### 429 Too Many Requests
+Returned when the per-requester+target limit (default 10 per 3600 s) or per-requester limit (default 60 per 3600 s) is exceeded. Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
+
 ---
 
 ### Get Key Inventory Count
@@ -716,11 +773,108 @@ Returned when authentication credentials are missing or invalid.
 
 ---
 
+## Privacy & Server Audit
+
+### Inspect Server-Held Data & Metadata
+
+Returns a read-only summary of everything the server currently stores for the authenticated caller, without exposing password hashes, tokens, `jti` values, private keys, or message plaintext.
+
+- **Method**: `GET`
+- **Path**: `/me/audit`
+- **Authentication**: Required (`Bearer <access_token>`)
+- **Rate Limit**: Per-user sliding window (`RATE_LIMIT_AUDIT_COUNT`, default 20 per `RATE_LIMIT_AUDIT_WINDOW`, default 60 s)
+
+> [!NOTE]
+> **Server-Visible Metadata**: While message plaintext, private Signal keys, file encryption keys, and plaintext passwords do not exist on the server, Nullspace v1 does **not** hide metadata. The server still sees and records who talks to whom (`peer_id`, `peer_username`), conversation and message timestamps (`created_at`, `last_message_at`), message sizes (`ciphertext_bytes`, `total_bytes`), delivery and read state (`status`, `delivered_at`, `read_at`), uploaded media counts and sizes, and active session / prekey counts.
+
+#### Responses
+
+##### 200 OK
+Returned with the caller's server-held account, key, conversation, message metadata, ciphertext sample, media, and session summary.
+
+**Response Body**:
+```json
+{
+  "user": {
+    "user_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+    "username": "alice",
+    "display_name": "Alice",
+    "created_at": "2026-12-01T10:00:00Z"
+  },
+  "identity": {
+    "identity_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUF",
+    "registration_id": 1234
+  },
+  "prekeys": {
+    "unused_one_time_count": 99,
+    "signed_prekey_id": 1,
+    "signed_prekey_created_at": "2026-12-01T10:00:05Z"
+  },
+  "conversations": [
+    {
+      "id": "11111111-2222-3333-4444-555555555555",
+      "peer_id": "22222222-3333-4444-5555-666666666666",
+      "peer_username": "bob",
+      "created_at": "2026-12-01T10:01:00Z",
+      "message_count": 2,
+      "last_message_at": "2026-12-01T10:05:00Z"
+    }
+  ],
+  "messages": [
+    {
+      "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "conversation_id": "11111111-2222-3333-4444-555555555555",
+      "created_at": "2026-12-01T10:05:00Z",
+      "status": "DELIVERED",
+      "delivered_at": "2026-12-01T10:05:01Z",
+      "read_at": null,
+      "version_count": 2,
+      "ciphertext_bytes": 128,
+      "sender_is_me": true
+    }
+  ],
+  "ciphertext_sample": {
+    "message_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "version_no": 2,
+    "ctype": 1,
+    "hex": "330a2105a1b2c3d4...",
+    "total_bytes": 128
+  },
+  "media": {
+    "media_count": 1,
+    "total_encrypted_bytes": 4096
+  },
+  "sessions": {
+    "active_sign_ins": 1
+  },
+  "fields_that_do_not_exist": [
+    "plaintext",
+    "private_keys",
+    "file_keys",
+    "plaintext_passwords"
+  ],
+  "generated_at": "2026-12-01T10:06:00Z"
+}
+```
+
+##### 401 Unauthorized
+Returned when authentication credentials are missing (`not_authenticated`), invalid (`invalid_token`), or expired (`token_expired`).
+
+##### 429 Too Many Requests
+Returned when the per-user audit rate limit is exceeded (default 20 per 60 s). Includes `Retry-After: <seconds>` and body `{"detail": "rate_limited"}`.
+
+---
+
 ## Security and Privacy Rules
 
 1. **Password Hashing**: Passwords are hashed using standard bcrypt (`$2b$`) with cost factor configured via `BCRYPT_ROUNDS` (defaults to 12).
 2. **Byte Limit**: Inputs exceeding 72 UTF-8 bytes are rejected with validation errors rather than silently truncated.
 3. **Audit & Logging**: Registration and login events log user IDs only (`user registered: user_id=<uuid>`, `user logged in: user_id=<uuid>`). Passwords, hashes, and tokens are never written to log outputs or error messages.
 4. **JWT Security**: All tokens are signed with `HS256` using `settings.jwt_secret`. Algorithm `"none"` and non-whitelisted algorithms are strictly rejected.
-5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token triggers immediate cascade revocation of all active refresh tokens for that user.
+5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token outside the short retry grace window (or one revoked by logout) triggers immediate cascade revocation of all active refresh tokens for that user.
 6. **Timing Attack Mitigation**: Login requests for non-existent users compute a dummy bcrypt verification to maintain constant-time parity with invalid password attempts.
+7. **Request Body Size Limits**: All HTTP endpoints enforce path-scoped body size caps (`/auth/*`: 16 KiB, `/keys/*`: 256 KiB, `/media/*`: 6 MiB, default: 1 MiB) and return `413 {"detail": "payload_too_large"}`.
+8. **WebSocket Close Codes (`4401`) & Message Rate Limit**:
+   - Handshake connections carrying an `Origin` header not in `CORS_ORIGINS` are refused with HTTP `403` before accept.
+   - `4401` reasons: `auth_timeout`, `invalid_token`, `token_expired` (both at handshake and when an open socket's access token passes `exp + WS_TOKEN_GRACE_SECONDS`), and `session_revoked` (all open sockets for a user are closed when refresh token reuse is detected).
+   - Exceeding the WebSocket `MESSAGE` rate limit (default 30 per 10 s per user) returns an `ERROR` frame with code `rate_limited` and matching `client_msg_id` without storing the message or closing the socket.
