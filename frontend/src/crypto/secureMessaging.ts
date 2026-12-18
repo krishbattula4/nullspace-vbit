@@ -251,20 +251,21 @@ export class SecureMessenger {
     conversationId: string,
     peerId: string,
     text: string,
+    options?: { clientMsgId?: string },
   ): Promise<{ clientMsgId: string }> {
-    return this.sendPayload(conversationId, peerId, { type: "TEXT", text });
+    return this.sendPayload(conversationId, peerId, { type: "TEXT", text }, options);
   }
 
   async sendPayload(
     conversationId: string,
     peerId: string,
     payload: MessagePayload,
+    options?: { clientMsgId?: string },
   ): Promise<{ clientMsgId: string }> {
-    return this.withPeerLock(peerId, async () => {
+    const clientMsgId = options?.clientMsgId ?? this.newId();
+    const plaintext = encodeMessagePayload(payload);
 
-      // a. clientMsgId = newId(); plaintext = encodeMessagePayload(payload)
-      const clientMsgId = this.newId();
-      const plaintext = encodeMessagePayload(payload);
+    return this.withPeerLock(peerId, async () => {
       const createdAt = this.nextCreatedAt();
 
       // b. Save the outgoing message locally FIRST: messages.putMessage(...) and messages.addVersion(...)
@@ -304,6 +305,57 @@ export class SecureMessenger {
       } catch (err) {
         // The frame never left (for example the socket is closed): do not leave the bubble
         // in SENDING forever. The ciphertext is discarded; a retry encrypts again.
+        await this.messages.setStatus(clientMsgId, "FAILED");
+        this.emit("update", { clientMsgId, status: "FAILED" });
+        throw err;
+      }
+
+      return { clientMsgId };
+    });
+  }
+
+  /**
+   * Retries a failed unconfirmed outgoing message by re-encrypting its stored plaintext
+   * with a fresh Double Ratchet message key while reusing the original `clientMsgId`
+   * so server-side idempotency prevents duplicates.
+   */
+  async retrySend(clientMsgId: string, peerId: string): Promise<{ clientMsgId: string }> {
+    return this.withPeerLock(peerId, async () => {
+      const msg =
+        (await this.messages.getByClientMsgId(clientMsgId)) ??
+        (await this.messages.getMessage(clientMsgId));
+      if (!msg || msg.id !== clientMsgId || msg.status !== "FAILED") {
+        throw new MessageActionError(
+          msg && msg.id !== clientMsgId ? "not_confirmed" : "not_found",
+          "Failed message is not eligible for retry",
+        );
+      }
+
+      const versions = await this.messages.getVersions(clientMsgId);
+      const initialVersion = versions.find((v) => v.versionNo === 1);
+      if (!initialVersion || !initialVersion.plaintext) {
+        throw new MessageActionError("not_found", "Original message payload is unavailable");
+      }
+
+      await this.messages.putMessage({
+        ...msg,
+        status: "SENDING",
+      });
+      this.emit("update", { clientMsgId, status: "SENDING" });
+
+      let envelope: { type: 1 | 3; body: string };
+      try {
+        envelope = await this.sessions.encrypt(peerId, initialVersion.plaintext);
+      } catch (err) {
+        await this.messages.setStatus(clientMsgId, "FAILED");
+        this.emit("update", { clientMsgId, status: "FAILED" });
+        throw err;
+      }
+
+      const frame = messageFrame(msg.conversationId, clientMsgId, envelope.type, envelope.body);
+      try {
+        await this.send(frame);
+      } catch (err) {
         await this.messages.setStatus(clientMsgId, "FAILED");
         this.emit("update", { clientMsgId, status: "FAILED" });
         throw err;
@@ -1276,16 +1328,20 @@ export class SecureMessenger {
       case "ACK": {
         // Adopt the SERVER's creation time: the recipient orders this message by it too, so both
         // devices agree even when their clocks differ.
-        await this.messages.confirmSent(frame.client_msg_id, {
-          messageId: frame.message_id,
-          status: frame.status,
-          createdAt: frame.created_at,
-        });
-        this.emit("update", {
-          clientMsgId: frame.client_msg_id,
-          messageId: frame.message_id,
-          status: frame.status,
-        });
+        try {
+          await this.messages.confirmSent(frame.client_msg_id, {
+            messageId: frame.message_id,
+            status: frame.status,
+            createdAt: frame.created_at,
+          });
+          this.emit("update", {
+            clientMsgId: frame.client_msg_id,
+            messageId: frame.message_id,
+            status: frame.status,
+          });
+        } catch {
+          // Never throw from frame handler (e.g. if store closed during teardown)
+        }
         break;
       }
 

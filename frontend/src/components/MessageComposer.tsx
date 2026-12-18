@@ -42,7 +42,7 @@ export function MessageComposer({
   conversationId,
   peerDisplayName,
 }: MessageComposerProps) {
-  const { drafts, connectionStatus, sendMessage, setDraft } = useMessaging();
+  const { drafts, connectionStatus, keysStatus, sendMessage, setDraft } = useMessaging();
   const draft = drafts[conversationId] ?? "";
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -68,14 +68,17 @@ export function MessageComposer({
   }, [draft, conversationId]);
 
   const isAuthenticated = connectionStatus === "authenticated";
+  const missingLocalKeys = keysStatus === "missing_local_keys";
   const isOverLimit = draft.length > MAX_TEXT_CHARS;
   const isNearLimit = draft.length >= CHAR_WARNING_THRESHOLD;
   const hasNonEmptyText = draft.trim().length > 0;
-  const canSend = isAuthenticated && hasNonEmptyText && !isOverLimit;
-  const connectionNotice = getConnectionNotice(connectionStatus);
+  const canSend = isAuthenticated && !missingLocalKeys && hasNonEmptyText && !isOverLimit;
+  const connectionNotice = missingLocalKeys
+    ? "Encryption keys are missing on this browser. Sending is disabled."
+    : getConnectionNotice(connectionStatus);
 
   const submitMessage = () => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated || missingLocalKeys) {
       return;
     }
     if (isOverLimit) {

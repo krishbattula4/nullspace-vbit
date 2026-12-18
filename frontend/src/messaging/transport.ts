@@ -1,5 +1,12 @@
+import type { VerificationState } from "../crypto/verification";
+import type { ChatApi } from "../lib/chatApi";
 import type { ServerFrame } from "../lib/protocol";
 import type { WsConnectionStatus } from "../lib/wsClient";
+
+export type MessagingApi = Pick<
+  ChatApi,
+  "listConversations" | "createConversation" | "fetchMessages"
+>;
 
 export type ConnectionStatus = WsConnectionStatus;
 
@@ -63,6 +70,7 @@ export interface MessagingTransportSnapshot {
   activeConversationId: string | null;
   timelines: Record<string, ConversationTimelineState>;
   drafts: Record<string, string>;
+  peerTrustStates?: Record<string, VerificationState>;
 }
 
 export const EMPTY_TIMELINE_STATE: ConversationTimelineState = {

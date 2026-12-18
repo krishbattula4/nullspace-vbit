@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IndexedDBSignalStore, areArrayBuffersEqual } from "../crypto/IndexedDBSignalStore";
 import { decodeMessagePayload } from "../crypto/messagePayload";
-import { wipePrekeyState } from "../crypto/prekeyMaintenance";
+import { maintainPrekeys, wipePrekeyState } from "../crypto/prekeyMaintenance";
+import { provisionKeys } from "../crypto/provision";
 import type { KeyChangeEvent } from "../crypto/session";
 import type { TrustRecord } from "../crypto/verification";
 import { API_URL } from "../lib/api";
@@ -429,7 +430,16 @@ describe("messaging/session: createMessagingSession", () => {
       }),
     );
     relay.registerSession(sessionB2);
-    await sessionB2.publishKeys();
+    // Explicit device re-provisioning (ensureKeysPublished refuses to silently overwrite server keys per NN5)
+    const bobAuthFetch = keyServer.createAuthFetch(userB);
+    const { bundle } = await provisionKeys(userB, sessionB2.signalStore);
+    const putRes = await bobAuthFetch("/keys/bundle", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bundle),
+    });
+    expect(putRes.ok).toBe(true);
+    await maintainPrekeys({ userId: userB, store: sessionB2.signalStore, authFetch: bobAuthFetch });
 
     const bobNewKey = (await sessionB2.signalStore.getIdentityKeyPair())!.pubKey;
     expect(areArrayBuffersEqual(bobOldKey, bobNewKey)).toBe(false);

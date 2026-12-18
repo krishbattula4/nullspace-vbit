@@ -12,6 +12,7 @@ import {
   syncConversationHistory,
   type SyncConversationHistoryResult,
 } from "../crypto/historySync";
+import type { ServerHistoryMessage } from "../lib/history";
 import { MessageStore } from "../store/messageStore";
 import { API_URL } from "../lib/api";
 import type { ClientFrame, ServerFrame } from "../lib/protocol";
@@ -38,6 +39,15 @@ export interface MessagingSession {
   syncConversation(
     conversationId: string,
     peerId: string,
+    options?: {
+      fetchPage?: (
+        conversationId: string,
+        opts: { before?: string; limit: number },
+      ) => Promise<ServerHistoryMessage[]>;
+      pageSize?: number;
+      maxPages?: number;
+      fullResync?: boolean;
+    },
   ): Promise<SyncConversationHistoryResult>;
   onKeyChanged(listener: MessagingKeyChangeListener): () => void;
   close(): void;
@@ -115,6 +125,15 @@ export function createMessagingSession(
     async syncConversation(
       conversationId: string,
       peerId: string,
+      syncOptions?: {
+        fetchPage?: (
+          conversationId: string,
+          opts: { before?: string; limit: number },
+        ) => Promise<ServerHistoryMessage[]>;
+        pageSize?: number;
+        maxPages?: number;
+        fullResync?: boolean;
+      },
     ): Promise<SyncConversationHistoryResult> {
       if (closed) {
         return { status: "skipped", reason: "Session closed" };
@@ -126,6 +145,10 @@ export function createMessagingSession(
           conversationId,
           peerId,
           authFetch,
+          fetchPage: syncOptions?.fetchPage,
+          pageSize: syncOptions?.pageSize,
+          maxPages: syncOptions?.maxPages,
+          fullResync: syncOptions?.fullResync,
         });
       } catch (err) {
         return {

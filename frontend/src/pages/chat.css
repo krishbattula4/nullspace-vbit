@@ -826,6 +826,21 @@
   color: var(--red);
 }
 
+.chat-security-banner {
+  padding: 0.55rem 1rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  line-height: 1.4;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.chat-security-banner-error {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--red);
+}
+
 .chat-welcome,
 .chat-not-found {
   margin: auto;

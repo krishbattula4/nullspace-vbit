@@ -6,6 +6,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useRoutes } from "react-router-dom";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
+import * as keyPublisherModule from "../crypto/keyPublisher";
 import { AuthProvider } from "../lib/AuthContext";
 import { REFRESH_TOKEN_STORAGE_KEY, USER_ID_STORAGE_KEY, authFetch, clearTokens, getAccessToken } from "../lib/auth";
 import {
@@ -16,16 +17,13 @@ import {
 } from "../lib/authRedirect";
 import {
   DRAFT_STORAGE_PREFIX,
+  UNREAD_STORAGE_PREFIX,
   getDraftStorageKey,
 } from "../lib/draftStore";
 import { THEME_STORAGE_KEY } from "../lib/theme";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
-import {
-  encodePlaintextBody,
-  UNREAD_STORAGE_PREFIX,
-  type PlaintextTransportApi,
-} from "../messaging/plaintextTransport";
+import type { MessagingApi } from "../messaging/transport";
 import { routes } from "../router";
 import { MessageStore } from "../store/messageStore";
 
@@ -84,7 +82,7 @@ function createStubWsClient(): WsClient {
   };
 }
 
-const stubTransportApi: PlaintextTransportApi = {
+const stubTransportApi: MessagingApi = {
   listConversations: async () => [],
   createConversation: async () => {
     throw new Error("Unexpected createConversation in auth test");
@@ -93,20 +91,6 @@ const stubTransportApi: PlaintextTransportApi = {
 };
 
 function renderApp(initialEntries: string[], strictMode = false) {
-  const existingFetch = globalThis.fetch;
-  if (typeof existingFetch === "function") {
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/keys/count")) {
-        return jsonResponse({ one_time_prekeys: 50, signed_prekey_id: 1 });
-      }
-      if (url.endsWith("/keys/bundle")) {
-        return jsonResponse({ identity_changed: false });
-      }
-      return existingFetch(input, init);
-    });
-  }
-
   const tree = (
     <AuthProvider>
       <MessagingProvider wsClientFactory={createStubWsClient} transportApi={stubTransportApi}>
@@ -140,6 +124,10 @@ describe("Authentication pages and protected routing", () => {
     localStorage.clear();
     sessionStorage.clear();
     document.documentElement.removeAttribute("data-theme");
+    vi.spyOn(keyPublisherModule, "ensureKeysPublished").mockResolvedValue({
+      status: "ok",
+      published: false,
+    });
   });
 
   afterEach(() => {
@@ -1855,8 +1843,8 @@ describe("Authentication pages and protected routing", () => {
     }
 
     function createTwoConvApi(
-      customFetchMessages?: PlaintextTransportApi["fetchMessages"],
-    ): PlaintextTransportApi {
+      customFetchMessages?: MessagingApi["fetchMessages"],
+    ): MessagingApi {
       return {
         listConversations: vi.fn().mockResolvedValue([
           {
@@ -1891,23 +1879,9 @@ describe("Authentication pages and protected routing", () => {
 
     function renderChatSessionApp(
       initialEntries: string[],
-      api: PlaintextTransportApi,
+      api: MessagingApi,
       onWsClient?: (client: ReturnType<typeof createControllableWsClient>) => void,
     ) {
-      const existingFetch = globalThis.fetch;
-      if (typeof existingFetch === "function") {
-        vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = String(input);
-          if (url.endsWith("/keys/count")) {
-            return jsonResponse({ one_time_prekeys: 50, signed_prekey_id: 1 });
-          }
-          if (url.endsWith("/keys/bundle")) {
-            return jsonResponse({ identity_changed: false });
-          }
-          return existingFetch(input, init);
-        });
-      }
-
       render(
         <AuthProvider>
           <MessagingProvider
@@ -1993,11 +1967,13 @@ describe("Authentication pages and protected routing", () => {
           sender_id: "44444444-4444-4444-8444-444444444444",
           version_no: 1,
           ctype: 1,
-          body: encodePlaintextBody("Unread message"),
+          body: btoa("opaque-encrypted-unread-message"),
           created_at: "2026-12-10T10:05:00Z",
         });
       });
-      expect(localStorage.getItem(unreadKey)).not.toBeNull();
+      await waitFor(() => {
+        expect(localStorage.getItem(unreadKey)).not.toBeNull();
+      });
 
       // Mirror keys in sessionStorage as well to ensure logout clears both locations
       sessionStorage.setItem(draftKey, JSON.stringify({ [CONV_1]: "Session copy" }));

@@ -9,7 +9,7 @@ import { MAX_TEXT_CHARS } from "../crypto/messagePayload";
 import * as AuthContextModule from "../lib/AuthContext";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
-import type { PlaintextTransportApi } from "../messaging/plaintextTransport";
+import type { MessagingApi } from "../messaging/transport";
 import * as useMessagingModule from "../messaging/useMessaging";
 import type { MessagingContextValue } from "../messaging/useMessaging";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
@@ -141,7 +141,7 @@ describe("MessageComposer", () => {
       }
     }
 
-    const api: PlaintextTransportApi = {
+    const api: MessagingApi = {
       listConversations: vi.fn().mockResolvedValue([]),
       createConversation: vi.fn(),
       fetchMessages: vi.fn().mockResolvedValue([]),

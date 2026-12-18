@@ -139,6 +139,13 @@ Comprehensive end-to-end verification lifecycle tests covering complete multi-st
 - **Scenario 2 (`VERIFIED -> KEY_CHANGED`)**: Bob re-provisions with a fresh store and sends a prekey message to Alice. Verifies that Alice successfully decrypts and delivers the message, exactly one `KeyChangeEvent` is emitted, and `attachVerification`'s `onKeyChanged` callback receives both the `KeyChangeEvent` and the updated `TrustRecord` (powering the in-app banner warning).
 - **Scenario 3 (`KEY_CHANGED -> VERIFIED`)**: Following outgoing key change detection (`IdentityChangedError`), Alice invokes `acceptNewIdentity` to resume communication (state remains `KEY_CHANGED`). Alice and Bob verify matching new safety numbers (which differ from pre-change numbers), and invoke `markVerified` to transition to `VERIFIED` with cleared history and active Double Ratchet.
 
+### 9. `encryptedTransport.test.ts` & `MessagingProvider.test.tsx`
+Tests the E2EE chat transport layer wired into React (`P3.6b`):
+- Offline send blocking & draft preservation, sync validation, optimistic `SENDING` insert, ciphertext-only wire frames without plaintext/base64 leaks.
+- Strict fail-closed policy: no plaintext fallback on encrypt error and `"Message can't be displayed"` for undecryptable or plain-base64 server payloads; zero console/error leaks of keys, ciphertext, or message text.
+- Startup key publication ordering, pre-ready frame buffering, own sent history hydration from `MessageStore`, `missing_local_keys` guard, and `KEY_CHANGED` alert propagation without auto-accept.
+- ACK timeout (`FAILED`), `ERROR` / disconnect recovery, late ACK reconciliation, idempotent `client_msg_id` Retry with fresh ratchet ciphertext, serialized concurrent `historySync` + live frames, cross-tab Web Locks + `BroadcastChannel` coordination, pagination, unread isolation, and StrictMode / user-switch isolation.
+
 ---
 
 ## Backend tests
@@ -194,7 +201,8 @@ From the repository root, with the backend virtualenv active and Node 22 or newe
 
 It migrates a temporary SQLite database, starts the backend on a free port, runs
 `frontend/src/integration/realBackend.itest.ts` (register, publish keys, X3DH and ratchet over the
-real WebSocket, offline recovery from history, outsider rejection, key change after a new device),
+real WebSocket, offline recovery from history, outsider rejection, key change after a new device,
+and end-to-end delivery through `createEncryptedTransport` + `createWsClient`),
 then scans every database value and the server log for the plaintext marker. It is not part of
 `npm test` or CI. It does not cover PostgreSQL, a real browser, or features whose server half is not
 built yet (delivery and read receipts, edit, delete, retract, offline flush, media).

@@ -8,6 +8,10 @@ export interface SyncConversationHistoryArgs {
   conversationId: string;
   peerId: string;
   authFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  fetchPage?: (
+    conversationId: string,
+    options: { before?: string; limit: number },
+  ) => Promise<ServerHistoryMessage[]>;
   pageSize?: number;
   maxPages?: number;
   fullResync?: boolean;
@@ -29,7 +33,7 @@ const inFlightSyncs = new Map<string, Promise<SyncConversationHistoryResult>>();
  * requiring reverse keyset-paging from the head of the conversation.
  *
  * Execution guarantees:
- * - Single-flight per conversation: concurrent sync calls share the active in-flight request set.
+ * - Single-flight per user+conversation: concurrent sync calls share the active in-flight request set.
  * - All-or-nothing: every page is fetched and validated before any state changes or decryptions occur.
  *   Any network error, non-2xx status, invalid JSON, or HistoryParseError safely aborts the sync without
  *   touching the local message store.
@@ -37,16 +41,17 @@ const inFlightSyncs = new Map<string, Promise<SyncConversationHistoryResult>>();
 export async function syncConversationHistory(
   args: SyncConversationHistoryArgs,
 ): Promise<SyncConversationHistoryResult> {
-  const existing = inFlightSyncs.get(args.conversationId);
+  const scopeKey = `${args.messenger.userId ?? args.messages.userId}:${args.conversationId}`;
+  const existing = inFlightSyncs.get(scopeKey);
   if (existing) {
     return existing;
   }
 
   const syncPromise = executeSync(args).finally(() => {
-    inFlightSyncs.delete(args.conversationId);
+    inFlightSyncs.delete(scopeKey);
   });
 
-  inFlightSyncs.set(args.conversationId, syncPromise);
+  inFlightSyncs.set(scopeKey, syncPromise);
   return syncPromise;
 }
 
@@ -63,46 +68,61 @@ async function executeSync(
     let reachedEnd = false;
 
     while (pagesFetched < maxPages) {
-      let url = `/conversations/${encodeURIComponent(args.conversationId)}/messages?limit=${pageSize}`;
-      if (beforeCursor) {
-        url += `&before=${encodeURIComponent(beforeCursor)}`;
-      }
-
-      let res: Response;
-      try {
-        res = await args.authFetch(url);
-      } catch (err) {
-        return {
-          status: "skipped",
-          reason: `Network error: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-
-      if (!res.ok) {
-        return {
-          status: "skipped",
-          reason: `Server responded with HTTP ${res.status}`,
-        };
-      }
-
-      let data: unknown;
-      try {
-        data = await res.json();
-      } catch (err) {
-        return {
-          status: "skipped",
-          reason: `Failed to parse response JSON: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-
       let page: ServerHistoryMessage[];
-      try {
-        page = parseHistoryPage(data);
-      } catch (err) {
-        return {
-          status: "skipped",
-          reason: `History validation error: ${err instanceof Error ? err.message : String(err)}`,
-        };
+
+      if (args.fetchPage) {
+        try {
+          page = await args.fetchPage(args.conversationId, {
+            before: beforeCursor ?? undefined,
+            limit: pageSize,
+          });
+        } catch (err) {
+          return {
+            status: "skipped",
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+      } else {
+        let url = `/conversations/${encodeURIComponent(args.conversationId)}/messages?limit=${pageSize}`;
+        if (beforeCursor) {
+          url += `&before=${encodeURIComponent(beforeCursor)}`;
+        }
+
+        let res: Response;
+        try {
+          res = await args.authFetch(url);
+        } catch (err) {
+          return {
+            status: "skipped",
+            reason: `Network error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
+        if (!res.ok) {
+          return {
+            status: "skipped",
+            reason: `Server responded with HTTP ${res.status}`,
+          };
+        }
+
+        let data: unknown;
+        try {
+          data = await res.json();
+        } catch (err) {
+          return {
+            status: "skipped",
+            reason: `Failed to parse response JSON: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
+        try {
+          page = parseHistoryPage(data);
+        } catch (err) {
+          return {
+            status: "skipped",
+            reason: `History validation error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
       }
 
       pagesFetched++;

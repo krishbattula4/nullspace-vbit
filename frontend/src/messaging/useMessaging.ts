@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { VerificationState } from "../crypto/verification";
 import type { MessagingSession } from "./session";
 import type {
   ConnectionStatus,
@@ -9,7 +10,7 @@ import type {
 
 export type MessagingStatus = "idle" | "starting" | "ready" | "error";
 
-export type KeysStatus = "idle" | "publishing" | "ok" | "skipped" | "failed";
+export type KeysStatus = "idle" | "publishing" | "ok" | "skipped" | "failed" | "missing_local_keys";
 
 export interface MessagingContextValue {
   status: MessagingStatus;
@@ -22,6 +23,7 @@ export interface MessagingContextValue {
   activeConversationId: string | null;
   timelines: Record<string, ConversationTimelineState>;
   drafts: Record<string, string>;
+  peerTrustStates?: Record<string, VerificationState>;
   setActiveConversation: (conversationId: string | null) => void;
   refreshConversations: () => Promise<void>;
   startConversation: (peerId: string) => Promise<ConversationItem>;

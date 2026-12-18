@@ -189,8 +189,8 @@ describe("keyPublisher: ensureKeysPublished", () => {
     expect(server.getUnconsumedCount()).toBe(115); // 15 + 100
   });
 
-  // Test h: Re-registration
-  it("h. Re-registration: a user who clears local data and gets a new identity under the same userId publishes with identity_changed true and a peer can then fetch the new bundle and establish a session", async () => {
+  // Test h: Existing account on a new browser with no local keys
+  it("h. New browser with no local keys when server already has published keys returns missing_local_keys without generating or overwriting identity", async () => {
     const aliceId = createUserId("alice-pub-h");
     const bobId = createUserId("bob-pub-h");
 
@@ -205,47 +205,36 @@ describe("keyPublisher: ensureKeysPublished", () => {
       authFetch: server.createAuthFetch(aliceId),
     });
     expect(res1.status).toBe("ok");
+    const originalIdentityKey = server.users.get(aliceId)?.identityKey;
+    expect(originalIdentityKey).toBeTruthy();
 
-    // Bob publishes
+    // Bob establishes a session with Alice 1
     const resBob = await ensureKeysPublished({
       userId: bobId,
       store: bobStore,
       authFetch: server.createAuthFetch(bobId),
     });
     expect(resBob.status).toBe("ok");
-
-    // Bob establishes session with Alice 1
-    const bobManager1 = new SessionManager(bobId, bobStore, server);
-    const env1 = await bobManager1.encrypt(aliceId, "message to alice 1");
+    const bobManager = new SessionManager(bobId, bobStore, server);
+    const env1 = await bobManager.encrypt(aliceId, "message to alice 1");
     expect(env1.type).toBe(3);
 
-    // Alice wipes local data and generates fresh identity
+    // Alice logs in on a new browser (wiped/empty local store)
     await aliceStore1.wipe();
     await wipePrekeyState(aliceId);
 
+    const putCallsBefore = server.putCalls;
     const aliceStore2 = new IndexedDBSignalStore(aliceId);
     const res2 = await ensureKeysPublished({
       userId: aliceId,
       store: aliceStore2,
       authFetch: server.createAuthFetch(aliceId),
     });
-    expect(res2.status).toBe("ok");
 
-    // Peer (e.g. fresh peer charlie) fetches Alice's new bundle and establishes session
-    const charlieId = createUserId("charlie-pub-h");
-    const charlieStore = new IndexedDBSignalStore(charlieId);
-    await ensureKeysPublished({
-      userId: charlieId,
-      store: charlieStore,
-      authFetch: server.createAuthFetch(charlieId),
-    });
-
-    const charlieManager = new SessionManager(charlieId, charlieStore, server);
-    const env2 = await charlieManager.encrypt(aliceId, "message to new alice");
-    expect(env2.type).toBe(3);
-
-    const aliceManager2 = new SessionManager(aliceId, aliceStore2, server);
-    const decrypted = await aliceManager2.decrypt(charlieId, env2);
-    expect(decrypted).toBe("message to new alice");
+    expect(res2.status).toBe("missing_local_keys");
+    expect(res2.published).toBe(false);
+    expect(server.putCalls).toBe(putCallsBefore);
+    expect(await aliceStore2.getIdentityKeyPair()).toBeUndefined();
+    expect(server.users.get(aliceId)?.identityKey).toBe(originalIdentityKey);
   });
 });

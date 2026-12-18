@@ -1,0 +1,1478 @@
+import { BundleFetchError } from "../crypto/bundleProvider";
+import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError } from "../crypto/messagePayload";
+import { IdentityChangedError } from "../crypto/session";
+import { ChatApiError, createChatApi, DEFAULT_HISTORY_PAGE_SIZE as CHAT_API_DEFAULT_PAGE_SIZE, type ConversationApiRecord } from "../lib/chatApi";
+import {
+  createDraftStore,
+  getUnreadSessionEpoch,
+  getUnreadStorageKey,
+  registerUnreadCleanup,
+  resolveStorage,
+  UNREAD_STORAGE_PREFIX,
+  type DraftStorageKind,
+  type DraftStore,
+  type StorageLike,
+} from "../lib/draftStore";
+import { normalizeTimestamp } from "../lib/history";
+import {
+  MAX_BODY_BYTES,
+  encodeClientFrame,
+  type ClientFrame,
+  type ServerFrame,
+  type ServerMessageFrame,
+} from "../lib/protocol";
+import { loadUnreadMapForUser, persistUnreadMapForUser, type StoredUnreadEntry } from "../lib/unreadStore";
+import { MAX_WIRE_FRAME_BYTES } from "../lib/wsClient";
+import type { MessageRecord } from "../store/messageStore";
+import type { MessagingSession } from "./session";
+import {
+  EMPTY_TIMELINE_STATE,
+  type ConnectionStatus,
+  type ConversationItem,
+  type ConversationTimelineState,
+  type MessagingApi,
+  type MessagingTransport,
+  type MessagingTransportSnapshot,
+  type SendMessageResult,
+  type TimelineMessage,
+} from "./transport";
+import type { KeysStatus } from "./useMessaging";
+
+export type { ConversationApiRecord };
+
+export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
+export const DEFAULT_ACK_TIMEOUT_MS = 10_000;
+export const DEFAULT_HISTORY_PAGE_SIZE = CHAT_API_DEFAULT_PAGE_SIZE;
+export const DEFAULT_MAX_SYNC_PAGES = 10;
+export { UNREAD_STORAGE_PREFIX };
+
+const textEncoder = new TextEncoder();
+
+export interface EncryptedTransportTimer {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(id: unknown): void;
+}
+
+const defaultTransportTimer: EncryptedTransportTimer = {
+  setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
+  clearTimeout: (id) => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>),
+};
+
+export interface BroadcastChannelLike {
+  postMessage(message: unknown): void;
+  close(): void;
+  onmessage: ((event: MessageEvent) => void) | null;
+}
+
+export interface EncryptedTransportOptions {
+  userId: string;
+  session: MessagingSession;
+  authFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  api?: MessagingApi;
+  draftStorage?: StorageLike | null;
+  storageKind?: DraftStorageKind;
+  timer?: EncryptedTransportTimer;
+  ackTimeoutMs?: number;
+  pageSize?: number;
+  maxSyncPages?: number;
+  now?: () => Date;
+  newId?: () => string;
+  initialSessionReady?: boolean;
+  initialKeysStatus?: KeysStatus;
+  broadcastChannelFactory?: (name: string) => BroadcastChannelLike | null;
+}
+
+export interface EncryptedTransport extends MessagingTransport {
+  markSessionReady(keysStatus: KeysStatus): void;
+  setKeysStatus(keysStatus: KeysStatus): void;
+  dispatchClientFrame(
+    frame: ClientFrame,
+    send: (frame: ClientFrame) => void | Promise<void>,
+  ): Promise<void>;
+}
+
+interface PendingAck {
+  conversationId: string;
+  timerId: unknown;
+}
+
+interface PendingConversationActivity {
+  lastMessageAt: string | null;
+  unreadDelta: number;
+}
+
+interface FailedSendReason {
+  errorCode: string;
+  errorMessage: string;
+}
+
+function defaultBroadcastChannelFactory(name: string): BroadcastChannelLike | null {
+  if (typeof globalThis.BroadcastChannel === "function") {
+    try {
+      return new globalThis.BroadcastChannel(name);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function sortableTimestamp(ts: string): string {
+  try {
+    return normalizeTimestamp(ts);
+  } catch {
+    return ts;
+  }
+}
+
+function compareTimelineMessages(a: TimelineMessage, b: TimelineMessage): number {
+  const tsA = sortableTimestamp(a.createdAt);
+  const tsB = sortableTimestamp(b.createdAt);
+  if (tsA < tsB) return -1;
+  if (tsA > tsB) return 1;
+  const keyA = a.id ?? a.localKey;
+  const keyB = b.id ?? b.localKey;
+  if (keyA < keyB) return -1;
+  if (keyA > keyB) return 1;
+  return 0;
+}
+
+function compareConversationsNewestFirst(a: ConversationItem, b: ConversationItem): number {
+  const timeA = a.lastMessageAt ?? a.createdAt;
+  const timeB = b.lastMessageAt ?? b.createdAt;
+  if (timeA > timeB) return -1;
+  if (timeA < timeB) return 1;
+  if (a.id > b.id) return -1;
+  if (a.id < b.id) return 1;
+  return 0;
+}
+
+function formatServerErrorMessage(code: string, detail?: string): string {
+  if (code === "rate_limited") {
+    return "You're sending messages too quickly. Please wait a few seconds and try again.";
+  }
+  if (detail && detail.trim().length > 0) {
+    return detail;
+  }
+  return "Message could not be sent.";
+}
+
+function mapEncryptOrSendFailure(err: unknown): FailedSendReason {
+  if (err instanceof IdentityChangedError || (err instanceof Error && err.name === "IdentityChangedError")) {
+    return {
+      errorCode: "identity_changed",
+      errorMessage: "Contact's encryption key changed. Message was not sent.",
+    };
+  }
+  if (err instanceof BundleFetchError) {
+    if (err.status === 404) {
+      return {
+        errorCode: "bundle_not_found",
+        errorMessage:
+          "This user hasn't set up encryption keys yet. Ask them to log in once before messaging.",
+      };
+    }
+    return {
+      errorCode: "bundle_fetch_failed",
+      errorMessage: "Unable to fetch recipient encryption keys. Please try again.",
+    };
+  }
+  if (err instanceof MessagePayloadError) {
+    return {
+      errorCode: "invalid_payload",
+      errorMessage: err.message,
+    };
+  }
+  return {
+    errorCode: "send_failed",
+    errorMessage: "Message could not be sent.",
+  };
+}
+
+function maxTimestamp(...timestamps: Array<string | null | undefined>): string | null {
+  let best: string | null = null;
+  for (const ts of timestamps) {
+    if (typeof ts === "string" && (best === null || ts > best)) {
+      best = ts;
+    }
+  }
+  return best;
+}
+
+/**
+ * End-to-end encrypted `MessagingTransport` built on `SecureMessenger`, `MessageStore`,
+ * `VerificationStore`, and `syncConversationHistory`.
+ */
+export function createEncryptedTransport(
+  options: EncryptedTransportOptions,
+): EncryptedTransport {
+  const {
+    userId,
+    session,
+    authFetch,
+    api = createChatApi(authFetch),
+    draftStorage,
+    storageKind = "local",
+    timer = defaultTransportTimer,
+    ackTimeoutMs = DEFAULT_ACK_TIMEOUT_MS,
+    pageSize = DEFAULT_HISTORY_PAGE_SIZE,
+    maxSyncPages = DEFAULT_MAX_SYNC_PAGES,
+    now = () => new Date(),
+    newId = () => crypto.randomUUID(),
+    initialSessionReady = false,
+    initialKeysStatus = "idle",
+    broadcastChannelFactory = defaultBroadcastChannelFactory,
+  } = options;
+
+  const resolvedStorage =
+    draftStorage === undefined ? resolveStorage(storageKind) : draftStorage;
+  const draftStore: DraftStore = createDraftStore(userId, resolvedStorage);
+  const createdUnreadEpoch = getUnreadSessionEpoch(userId);
+  let unreadMap: Record<string, StoredUnreadEntry> = loadUnreadMapForUser(
+    userId,
+    resolvedStorage,
+  );
+
+  const listeners = new Set<(snapshot: MessagingTransportSnapshot) => void>();
+  const pendingAcks = new Map<string, PendingAck>();
+  const pendingConversationActivity = new Map<string, PendingConversationActivity>();
+  const failedSendReasons = new Map<string, FailedSendReason>();
+  const pendingOptimistic = new Map<string, Map<string, TimelineMessage>>();
+  const displayLimits = new Map<string, number>();
+  const hydrateSeq = new Map<string, number>();
+  const initialRequestSeq = new Map<string, number>();
+  const olderRequestSeq = new Map<string, number>();
+  const syncedConversations = new Set<string>();
+  const historyRefreshNeeded = new Set<string>();
+  const processedLiveMessageIds = new Set<string>();
+  const pendingFrames: ServerFrame[] = [];
+
+  let disposed = false;
+  let loggedOut = false;
+  let lastMicros = 0;
+  let conversationsRefreshSeq = 0;
+  let inFlightConversationsRefresh: Promise<void> | null = null;
+  let sessionReady = initialSessionReady;
+  let keysStatus: KeysStatus = initialKeysStatus;
+  let frameChain: Promise<void> = Promise.resolve();
+
+  let resolveSessionReady!: () => void;
+  const sessionReadyPromise = initialSessionReady
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        resolveSessionReady = resolve;
+      });
+
+  let snapshot: MessagingTransportSnapshot = {
+    connectionStatus: "disconnected",
+    conversations: [],
+    conversationsLoading: false,
+    conversationsError: null,
+    activeConversationId: null,
+    timelines: {},
+    drafts: draftStore.getAll(),
+    peerTrustStates: {},
+  };
+
+  function emit(): void {
+    if (disposed) return;
+    for (const listener of Array.from(listeners)) {
+      listener(snapshot);
+    }
+  }
+
+  function updateSnapshot(patch: Partial<MessagingTransportSnapshot>): void {
+    snapshot = { ...snapshot, ...patch };
+    emit();
+  }
+
+  function nextCreatedAt(): string {
+    const micros = Math.max(now().getTime() * 1000, lastMicros + 1);
+    lastMicros = micros;
+    const iso = new Date(Math.floor(micros / 1000)).toISOString();
+    const extra = String(micros % 1000).padStart(3, "0");
+    return `${iso.slice(0, 23)}${extra}Z`;
+  }
+
+  function getTimeline(conversationId: string): ConversationTimelineState {
+    return snapshot.timelines[conversationId] ?? EMPTY_TIMELINE_STATE;
+  }
+
+  function setTimeline(conversationId: string, next: ConversationTimelineState): void {
+    updateSnapshot({
+      timelines: {
+        ...snapshot.timelines,
+        [conversationId]: next,
+      },
+    });
+  }
+
+  function getDisplayLimit(conversationId: string): number {
+    return displayLimits.get(conversationId) ?? pageSize;
+  }
+
+  function bumpDisplayLimit(conversationId: string, delta: number): void {
+    displayLimits.set(conversationId, getDisplayLimit(conversationId) + delta);
+  }
+
+  function getPeerIdForConversation(conversationId: string): string | null {
+    const conv = snapshot.conversations.find((c) => c.id === conversationId);
+    return conv?.peer.user_id ?? null;
+  }
+
+  function clearPendingAck(clientMsgId: string): void {
+    const pending = pendingAcks.get(clientMsgId);
+    if (!pending) return;
+    timer.clearTimeout(pending.timerId);
+    pendingAcks.delete(clientMsgId);
+  }
+
+  function updateOptimisticInSnapshot(
+    conversationId: string,
+    clientMsgId: string,
+    updater: (msg: TimelineMessage) => TimelineMessage,
+  ): void {
+    const optMap = pendingOptimistic.get(conversationId);
+    const opt = optMap?.get(clientMsgId);
+    if (opt) {
+      optMap!.set(clientMsgId, updater(opt));
+    }
+
+    const timeline = getTimeline(conversationId);
+    let changed = false;
+    const nextMessages = timeline.messages.map((m) => {
+      if (m.clientMsgId === clientMsgId) {
+        changed = true;
+        return updater(m);
+      }
+      return m;
+    });
+    if (changed) {
+      setTimeline(conversationId, { ...timeline, messages: nextMessages });
+    }
+  }
+
+  function markPendingBubbleFailed(
+    conversationId: string,
+    clientMsgId: string,
+    errorCode: string,
+    errorMessage: string,
+  ): void {
+    failedSendReasons.set(clientMsgId, { errorCode, errorMessage });
+    void session.messageStore.setStatus(clientMsgId, "FAILED").catch(() => {});
+    updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => {
+      if (msg.id !== null || msg.status !== "SENDING") {
+        return msg;
+      }
+      return {
+        ...msg,
+        status: "FAILED",
+        errorCode,
+        errorMessage,
+      };
+    });
+  }
+
+  function armAckTimeout(conversationId: string, clientMsgId: string): void {
+    clearPendingAck(clientMsgId);
+    const timerId = timer.setTimeout(() => {
+      if (disposed || !pendingAcks.has(clientMsgId)) {
+        return;
+      }
+      pendingAcks.delete(clientMsgId);
+      markPendingBubbleFailed(
+        conversationId,
+        clientMsgId,
+        "ack_timeout",
+        "Message timed out waiting for confirmation.",
+      );
+    }, ackTimeoutMs);
+    pendingAcks.set(clientMsgId, { conversationId, timerId });
+  }
+
+  function getStoredUnreadCount(conversationId: string): number {
+    return unreadMap[conversationId]?.unreadCount ?? 0;
+  }
+
+  function isUnreadPersistenceActive(): boolean {
+    return !disposed && !loggedOut && getUnreadSessionEpoch(userId) === createdUnreadEpoch;
+  }
+
+  function saveUnreadEntry(
+    conversationId: string,
+    unreadCount: number,
+    lastReadAt?: string | null,
+  ): void {
+    if (!isUnreadPersistenceActive()) {
+      return;
+    }
+    const prev = unreadMap[conversationId];
+    const nextLastReadAt =
+      lastReadAt !== undefined
+        ? maxTimestamp(prev?.lastReadAt, lastReadAt)
+        : (prev?.lastReadAt ?? null);
+    if (unreadCount === 0 && nextLastReadAt === null) {
+      if (conversationId in unreadMap) {
+        const next = { ...unreadMap };
+        delete next[conversationId];
+        unreadMap = next;
+        persistUnreadMapForUser(userId, unreadMap, resolvedStorage);
+      }
+      return;
+    }
+    unreadMap = {
+      ...unreadMap,
+      [conversationId]: { unreadCount, lastReadAt: nextLastReadAt },
+    };
+    persistUnreadMapForUser(userId, unreadMap, resolvedStorage);
+  }
+
+  function touchConversationActivity(
+    conversationId: string,
+    timestamp: string,
+    incrementUnread: boolean,
+  ): void {
+    const idx = snapshot.conversations.findIndex((c) => c.id === conversationId);
+    if (idx === -1) {
+      const existingPending = pendingConversationActivity.get(conversationId);
+      pendingConversationActivity.set(conversationId, {
+        lastMessageAt: maxTimestamp(existingPending?.lastMessageAt, timestamp),
+        unreadDelta: (existingPending?.unreadDelta ?? 0) + (incrementUnread ? 1 : 0),
+      });
+      return;
+    }
+
+    const current = snapshot.conversations[idx];
+    const nextLastMessageAt = maxTimestamp(current.lastMessageAt, timestamp);
+    const nextUnread = incrementUnread ? current.unreadCount + 1 : current.unreadCount;
+
+    if (incrementUnread) {
+      saveUnreadEntry(conversationId, nextUnread);
+    }
+
+    if (nextLastMessageAt === current.lastMessageAt && nextUnread === current.unreadCount) {
+      return;
+    }
+
+    const updated: ConversationItem = {
+      ...current,
+      lastMessageAt: nextLastMessageAt,
+      unreadCount: nextUnread,
+    };
+    const nextConversations = [...snapshot.conversations];
+    nextConversations[idx] = updated;
+    nextConversations.sort(compareConversationsNewestFirst);
+    updateSnapshot({ conversations: nextConversations });
+  }
+
+  async function refreshPeerTrustState(peerId: string): Promise<void> {
+    if (disposed) return;
+    try {
+      const rec = await session.verificationStore.get(peerId);
+      if (disposed) return;
+      if (rec) {
+        const prev = snapshot.peerTrustStates?.[peerId];
+        if (prev !== rec.state) {
+          updateSnapshot({
+            peerTrustStates: {
+              ...snapshot.peerTrustStates,
+              [peerId]: rec.state,
+            },
+          });
+        }
+      }
+    } catch {
+      // VerificationStore read errors must not disrupt messaging.
+    }
+  }
+
+  async function recordToTimelineMessage(record: MessageRecord): Promise<TimelineMessage> {
+    const clientMsgId = record.clientMsgId ?? null;
+    const isConfirmed = clientMsgId === null || record.id !== clientMsgId;
+    const serverId = isConfirmed ? record.id : null;
+    const localKey = clientMsgId ?? record.id;
+    const isOwn = record.senderId === userId;
+
+    let text = "";
+    let decodeFailed = false;
+
+    if (record.deletedAt || record.retractedAt || record.decryptFailed) {
+      text = UNDISPLAYABLE_MESSAGE_TEXT;
+      decodeFailed = true;
+    } else {
+      const versions = await session.messageStore.getVersions(record.id);
+      const latest = versions[versions.length - 1];
+      if (!latest || !latest.plaintext) {
+        text = UNDISPLAYABLE_MESSAGE_TEXT;
+        decodeFailed = true;
+      } else {
+        try {
+          const payload = decodeMessagePayload(latest.plaintext);
+          if (payload.type === "TEXT") {
+            text = payload.text;
+          } else {
+            text = UNDISPLAYABLE_MESSAGE_TEXT;
+            decodeFailed = true;
+          }
+        } catch {
+          text = UNDISPLAYABLE_MESSAGE_TEXT;
+          decodeFailed = true;
+        }
+      }
+    }
+
+    const reason =
+      record.status === "FAILED"
+        ? failedSendReasons.get(clientMsgId ?? record.id)
+        : undefined;
+
+    if (isConfirmed && clientMsgId) {
+      failedSendReasons.delete(clientMsgId);
+      clearPendingAck(clientMsgId);
+    }
+
+    return {
+      localKey,
+      id: serverId,
+      clientMsgId,
+      conversationId: record.conversationId,
+      senderId: record.senderId,
+      isOwn,
+      text,
+      decodeFailed,
+      createdAt: record.createdAt,
+      status: record.status,
+      errorCode: reason?.errorCode,
+      errorMessage: reason?.errorMessage,
+    };
+  }
+
+  async function hydrateTimeline(
+    conversationId: string,
+    overrides?: Partial<
+      Pick<ConversationTimelineState, "isLoadingInitial" | "isLoadingOlder" | "error">
+    >,
+  ): Promise<void> {
+    if (disposed) return;
+    const seq = (hydrateSeq.get(conversationId) ?? 0) + 1;
+    hydrateSeq.set(conversationId, seq);
+
+    const limit = getDisplayLimit(conversationId);
+    let storedRecords: MessageRecord[];
+    let historyState: Awaited<ReturnType<typeof session.messageStore.getHistoryState>>;
+    try {
+      [storedRecords, historyState] = await Promise.all([
+        session.messageStore.listMessages(conversationId, { limit: limit + 1 }),
+        session.messageStore.getHistoryState(conversationId),
+      ]);
+    } catch {
+      return;
+    }
+
+    if (disposed || hydrateSeq.get(conversationId) !== seq) {
+      return;
+    }
+
+    const hasMoreLocal = storedRecords.length > limit;
+    const visibleRecords = hasMoreLocal ? storedRecords.slice(0, limit) : storedRecords;
+    const mapped = await Promise.all(visibleRecords.map(recordToTimelineMessage));
+
+    if (disposed || hydrateSeq.get(conversationId) !== seq) {
+      return;
+    }
+
+    // Merge any synchronous optimistic bubbles not yet flushed into MessageStore.
+    const seenClientIds = new Set(
+      mapped.map((m) => m.clientMsgId).filter((v): v is string => v !== null),
+    );
+    const optMap = pendingOptimistic.get(conversationId);
+    if (optMap) {
+      for (const [cid, opt] of Array.from(optMap.entries())) {
+        if (seenClientIds.has(cid)) {
+          optMap.delete(cid);
+        } else {
+          mapped.push(opt);
+        }
+      }
+      if (optMap.size === 0) {
+        pendingOptimistic.delete(conversationId);
+      }
+    }
+
+    mapped.sort(compareTimelineMessages);
+
+    const current = getTimeline(conversationId);
+    const hasMoreRemote = historyState ? !historyState.historyComplete : false;
+
+    setTimeline(conversationId, {
+      messages: mapped,
+      isLoadingInitial: overrides?.isLoadingInitial ?? current.isLoadingInitial,
+      isLoadingOlder: overrides?.isLoadingOlder ?? current.isLoadingOlder,
+      hasMoreOlder: hasMoreLocal || hasMoreRemote,
+      error: overrides?.error !== undefined ? overrides.error : current.error,
+    });
+  }
+
+  // Cross-tab BroadcastChannel for updating inactive/sibling tab timelines from MessageStore.
+  const channel = broadcastChannelFactory(`nullspace-sync-${userId}`);
+  if (channel) {
+    channel.onmessage = (event: MessageEvent) => {
+      if (disposed) return;
+      const data = event?.data as { type?: unknown; conversationId?: unknown } | null;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "conv_updated" && typeof data.conversationId === "string") {
+        void hydrateTimeline(data.conversationId);
+      }
+    };
+  }
+
+  function notifyOtherTabs(conversationId: string): void {
+    if (disposed || !channel) return;
+    try {
+      channel.postMessage({ type: "conv_updated", conversationId });
+    } catch {
+      // Ignore closed or unsupported channel errors.
+    }
+  }
+
+  async function findConversationIdForMessage(
+    messageId?: string,
+    clientMsgId?: string,
+  ): Promise<string | null> {
+    if (messageId) {
+      try {
+        const rec = await session.messageStore.getMessage(messageId);
+        if (rec) return rec.conversationId;
+      } catch {
+        // Ignore IDB lookup errors.
+      }
+    }
+    if (clientMsgId) {
+      try {
+        const rec = await session.messageStore.getByClientMsgId(clientMsgId);
+        if (rec) return rec.conversationId;
+      } catch {
+        // Ignore IDB lookup errors.
+      }
+    }
+    for (const [cid, tl] of Object.entries(snapshot.timelines)) {
+      if (
+        tl.messages.some(
+          (m) =>
+            (messageId && m.id === messageId) ||
+            (clientMsgId && m.clientMsgId === clientMsgId),
+        )
+      ) {
+        return cid;
+      }
+    }
+    return null;
+  }
+
+  // Subscribe to SecureMessenger and Verification events.
+  const unsubMessage = session.messenger.on("message", (record) => {
+    if (disposed) return;
+    if (record.senderId === userId) {
+      // Own outgoing message persisted into MessageStore.
+      void hydrateTimeline(record.conversationId);
+    }
+  });
+
+  const unsubUpdate = session.messenger.on("update", (data) => {
+    if (disposed || !data) return;
+    if (data.status === "FAILED" && data.clientMsgId && !failedSendReasons.has(data.clientMsgId)) {
+      failedSendReasons.set(data.clientMsgId, {
+        errorCode: data.code ?? "send_failed",
+        errorMessage: data.code
+          ? formatServerErrorMessage(data.code, data.detail)
+          : "Message could not be sent.",
+      });
+    }
+    void (async () => {
+      const cid = await findConversationIdForMessage(data.messageId, data.clientMsgId);
+      if (cid && !disposed) {
+        await hydrateTimeline(cid);
+      }
+    })();
+  });
+
+  const unsubDecryptFailed = session.messenger.on("decryptFailed", (data) => {
+    if (disposed || !data) return;
+    void (async () => {
+      const cid = data.conversationId ?? (await findConversationIdForMessage(data.messageId));
+      if (cid && !disposed) {
+        await hydrateTimeline(cid);
+      }
+    })();
+  });
+
+  const unsubOrphan = session.messenger.on("orphanEvent", (data) => {
+    if (disposed || !data) return;
+    const activeId = snapshot.activeConversationId;
+    if (activeId) {
+      historyRefreshNeeded.add(activeId);
+      void loadInitialMessages(activeId);
+    }
+  });
+
+  const unsubKeyChanged = session.onKeyChanged((event, record) => {
+    if (disposed) return;
+    updateSnapshot({
+      peerTrustStates: {
+        ...snapshot.peerTrustStates,
+        [event.peerId]: record.state,
+      },
+    });
+  });
+
+  async function processServerFrame(frame: ServerFrame): Promise<void> {
+    if (disposed) return;
+
+    if (frame.type === "MESSAGE") {
+      await processIncomingMessageFrame(frame);
+      return;
+    }
+
+    if (frame.type === "ACK") {
+      clearPendingAck(frame.client_msg_id);
+      failedSendReasons.delete(frame.client_msg_id);
+      await session.handleServerFrame(frame);
+      if (disposed) return;
+      const cid = await findConversationIdForMessage(frame.message_id, frame.client_msg_id);
+      if (cid) {
+        await hydrateTimeline(cid);
+        touchConversationActivity(cid, frame.created_at, false);
+        notifyOtherTabs(cid);
+      }
+      return;
+    }
+
+    if (frame.type === "ERROR") {
+      if (frame.client_msg_id) {
+        clearPendingAck(frame.client_msg_id);
+        failedSendReasons.set(frame.client_msg_id, {
+          errorCode: frame.code,
+          errorMessage: formatServerErrorMessage(frame.code, frame.detail),
+        });
+      }
+      await session.handleServerFrame(frame);
+      if (disposed) return;
+      if (frame.client_msg_id) {
+        const cid = await findConversationIdForMessage(undefined, frame.client_msg_id);
+        if (cid) {
+          await hydrateTimeline(cid);
+        }
+      }
+      return;
+    }
+
+    if (
+      frame.type === "DELIVERED" ||
+      frame.type === "READ" ||
+      frame.type === "EDIT" ||
+      frame.type === "DELETE" ||
+      frame.type === "RETRACT"
+    ) {
+      await session.handleServerFrame(frame);
+      if (disposed) return;
+      const cid = await findConversationIdForMessage(frame.message_id);
+      if (cid) {
+        await hydrateTimeline(cid);
+        notifyOtherTabs(cid);
+      }
+      return;
+    }
+
+    await session.handleServerFrame(frame);
+  }
+
+  async function processIncomingMessageFrame(frame: ServerMessageFrame): Promise<void> {
+    const knownConversation = snapshot.conversations.some((c) => c.id === frame.conversation_id);
+    if (!knownConversation) {
+      void refreshConversations();
+    }
+
+    const alreadyInTimeline =
+      processedLiveMessageIds.has(frame.message_id) ||
+      getTimeline(frame.conversation_id).messages.some((m) => m.id === frame.message_id);
+    processedLiveMessageIds.add(frame.message_id);
+
+    let existedInStoreBefore = false;
+    try {
+      existedInStoreBefore = Boolean(await session.messageStore.getMessage(frame.message_id));
+    } catch {
+      existedInStoreBefore = false;
+    }
+
+    await session.handleServerFrame(frame);
+    if (disposed) return;
+
+    if (!existedInStoreBefore) {
+      bumpDisplayLimit(frame.conversation_id, 1);
+    }
+
+    await hydrateTimeline(frame.conversation_id);
+    if (disposed) return;
+
+    if (frame.sender_id !== userId) {
+      await refreshPeerTrustState(frame.sender_id);
+    }
+
+    const isNewForThisTab = !alreadyInTimeline;
+    const isUnread =
+      isNewForThisTab &&
+      frame.sender_id !== userId &&
+      frame.conversation_id !== snapshot.activeConversationId;
+
+    if (
+      isNewForThisTab &&
+      frame.sender_id !== userId &&
+      frame.conversation_id === snapshot.activeConversationId
+    ) {
+      saveUnreadEntry(frame.conversation_id, 0, frame.created_at);
+    }
+    if (isNewForThisTab) {
+      touchConversationActivity(frame.conversation_id, frame.created_at, isUnread);
+    }
+    notifyOtherTabs(frame.conversation_id);
+  }
+
+  function enqueueFrame(frame: ServerFrame): void {
+    frameChain = frameChain
+      .then(() => processServerFrame(frame))
+      .catch(() => {
+        // Never allow one frame error to break the incoming frame chain.
+      });
+  }
+
+  async function resolvePeerIdForSync(conversationId: string): Promise<string | null> {
+    const existing = getPeerIdForConversation(conversationId);
+    if (existing) return existing;
+
+    if (inFlightConversationsRefresh) {
+      await inFlightConversationsRefresh;
+      const afterWait = getPeerIdForConversation(conversationId);
+      if (afterWait) return afterWait;
+    }
+
+    await refreshConversations();
+    return getPeerIdForConversation(conversationId);
+  }
+
+  async function loadInitialMessages(conversationId: string): Promise<void> {
+    if (disposed) return;
+    const seq = (initialRequestSeq.get(conversationId) ?? 0) + 1;
+    initialRequestSeq.set(conversationId, seq);
+
+    await hydrateTimeline(conversationId, { isLoadingInitial: true, error: null });
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) return;
+
+    await sessionReadyPromise;
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) return;
+
+    const peerId = await resolvePeerIdForSync(conversationId);
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) return;
+
+    if (!peerId) {
+      const current = getTimeline(conversationId);
+      setTimeline(conversationId, {
+        ...current,
+        isLoadingInitial: false,
+      });
+      return;
+    }
+
+    void refreshPeerTrustState(peerId);
+
+    const syncRes = await session.syncConversation(conversationId, peerId, {
+      fetchPage: (cid, opts) => api.fetchMessages(cid, opts),
+      pageSize,
+      maxPages: maxSyncPages,
+    });
+
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) {
+      return;
+    }
+
+    if (syncRes.status === "skipped") {
+      await hydrateTimeline(conversationId, {
+        isLoadingInitial: false,
+        error: syncRes.reason || "Unable to load messages.",
+      });
+      return;
+    }
+
+    syncedConversations.add(conversationId);
+    historyRefreshNeeded.delete(conversationId);
+
+    await refreshPeerTrustState(peerId);
+    await hydrateTimeline(conversationId, {
+      isLoadingInitial: false,
+      isLoadingOlder: false,
+      error: null,
+    });
+
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) {
+      return;
+    }
+
+    const timeline = getTimeline(conversationId);
+    const newestServer = [...timeline.messages].reverse().find((m) => m.id !== null);
+    if (newestServer) {
+      if (conversationId === snapshot.activeConversationId) {
+        saveUnreadEntry(conversationId, 0, newestServer.createdAt);
+      }
+      touchConversationActivity(conversationId, newestServer.createdAt, false);
+    }
+  }
+
+  async function refreshConversations(): Promise<void> {
+    if (disposed) return;
+
+    const seq = ++conversationsRefreshSeq;
+    updateSnapshot({
+      conversationsLoading: snapshot.conversations.length === 0,
+      conversationsError: null,
+    });
+
+    const run = (async () => {
+      try {
+        const records = await api.listConversations();
+        if (disposed || seq !== conversationsRefreshSeq) return;
+
+        const existingById = new Map(snapshot.conversations.map((c) => [c.id, c]));
+        const items: ConversationItem[] = records.map((rec) => {
+          const prev = existingById.get(rec.id);
+          const pending = pendingConversationActivity.get(rec.id);
+          if (pending) {
+            pendingConversationActivity.delete(rec.id);
+          }
+          // Backend `unread_count` is intentionally ignored; unread counts are maintained locally per user.
+          const baseUnread = prev ? prev.unreadCount : getStoredUnreadCount(rec.id);
+          const unreadCount =
+            rec.id === snapshot.activeConversationId
+              ? 0
+              : baseUnread + (pending?.unreadDelta ?? 0);
+          if (pending && rec.id !== snapshot.activeConversationId) {
+            saveUnreadEntry(rec.id, unreadCount);
+          }
+          return {
+            id: rec.id,
+            peer: rec.peer,
+            createdAt: rec.createdAt,
+            lastMessageAt: maxTimestamp(rec.lastMessageAt, prev?.lastMessageAt, pending?.lastMessageAt),
+            unreadCount,
+          };
+        });
+        items.sort(compareConversationsNewestFirst);
+        updateSnapshot({
+          conversations: items,
+          conversationsLoading: false,
+          conversationsError: null,
+        });
+
+        for (const item of items) {
+          void refreshPeerTrustState(item.peer.user_id);
+        }
+      } catch (err) {
+        if (disposed || seq !== conversationsRefreshSeq) return;
+        updateSnapshot({
+          conversationsLoading: false,
+          conversationsError:
+            err instanceof ChatApiError
+              ? err.message
+              : "Unable to load conversations.",
+        });
+      }
+    })();
+
+    inFlightConversationsRefresh = run;
+    try {
+      await run;
+    } finally {
+      if (inFlightConversationsRefresh === run) {
+        inFlightConversationsRefresh = null;
+      }
+    }
+  }
+
+  function markConversationRead(conversationId: string): void {
+    if (disposed) return;
+    const pending = pendingConversationActivity.get(conversationId);
+    if (pending && pending.unreadDelta > 0) {
+      pendingConversationActivity.set(conversationId, { ...pending, unreadDelta: 0 });
+    }
+    const conv = snapshot.conversations.find((c) => c.id === conversationId);
+    const timeline = getTimeline(conversationId);
+    const newestServerMsg = [...timeline.messages].reverse().find((m) => m.id !== null);
+    const readCursor = maxTimestamp(conv?.lastMessageAt, newestServerMsg?.createdAt);
+    saveUnreadEntry(conversationId, 0, readCursor);
+
+    const idx = snapshot.conversations.findIndex((c) => c.id === conversationId);
+    if (idx === -1 || snapshot.conversations[idx].unreadCount === 0) {
+      return;
+    }
+    const nextConversations = [...snapshot.conversations];
+    nextConversations[idx] = { ...nextConversations[idx], unreadCount: 0 };
+    updateSnapshot({ conversations: nextConversations });
+  }
+
+  function markConversationForRefresh(conversationId: string): void {
+    const timeline = getTimeline(conversationId);
+    const hasSynced = syncedConversations.has(conversationId);
+    if (!hasSynced && timeline.messages.length === 0) {
+      return;
+    }
+    historyRefreshNeeded.add(conversationId);
+  }
+
+  function cleanupTimersAndListeners(): void {
+    disposed = true;
+    for (const pending of pendingAcks.values()) {
+      timer.clearTimeout(pending.timerId);
+    }
+    pendingAcks.clear();
+    pendingConversationActivity.clear();
+    pendingOptimistic.clear();
+    failedSendReasons.clear();
+    pendingFrames.length = 0;
+    listeners.clear();
+    unsubMessage();
+    unsubUpdate();
+    unsubDecryptFailed();
+    unsubOrphan();
+    unsubKeyChanged();
+    if (channel) {
+      channel.onmessage = null;
+      channel.close();
+    }
+  }
+
+  const unregisterUnreadCleanup = registerUnreadCleanup(userId, () => {
+    loggedOut = true;
+    unreadMap = {};
+    snapshot = { ...snapshot, drafts: {} };
+    if (userId && resolvedStorage) {
+      try {
+        resolvedStorage.removeItem(getUnreadStorageKey(userId));
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    cleanupTimersAndListeners();
+  });
+
+  function sendOptimisticViaMessenger(
+    conversationId: string,
+    peerId: string,
+    clientMsgId: string,
+    text: string,
+    isRetry: boolean,
+  ): void {
+    const promise = isRetry
+      ? session.messenger.retrySend(clientMsgId, peerId)
+      : session.messenger.sendText(conversationId, peerId, text, { clientMsgId });
+
+    void promise
+      .then(() => {
+        if (!disposed) {
+          notifyOtherTabs(conversationId);
+          void refreshPeerTrustState(peerId);
+        }
+      })
+      .catch((err) => {
+        clearPendingAck(clientMsgId);
+        if (disposed) return;
+        const mapped = mapEncryptOrSendFailure(err);
+        markPendingBubbleFailed(conversationId, clientMsgId, mapped.errorCode, mapped.errorMessage);
+        if (mapped.errorCode === "identity_changed") {
+          void refreshPeerTrustState(peerId);
+        }
+      });
+  }
+
+  return {
+    getSnapshot(): MessagingTransportSnapshot {
+      return snapshot;
+    },
+
+    subscribe(listener: (s: MessagingTransportSnapshot) => void): () => void {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    markSessionReady(nextKeysStatus: KeysStatus): void {
+      keysStatus = nextKeysStatus;
+      if (disposed || sessionReady) return;
+      sessionReady = true;
+      resolveSessionReady();
+      if (pendingFrames.length > 0) {
+        const queued = pendingFrames.splice(0, pendingFrames.length);
+        for (const frame of queued) {
+          enqueueFrame(frame);
+        }
+      }
+    },
+
+    setKeysStatus(nextKeysStatus: KeysStatus): void {
+      keysStatus = nextKeysStatus;
+    },
+
+    async dispatchClientFrame(
+      frame: ClientFrame,
+      send: (frame: ClientFrame) => void | Promise<void>,
+    ): Promise<void> {
+      if (disposed) {
+        throw new Error("Messaging transport is closed.");
+      }
+      const wireBytes = textEncoder.encode(encodeClientFrame(frame)).byteLength;
+      if (wireBytes > MAX_WIRE_FRAME_BYTES) {
+        throw new Error(`Message size exceeds maximum ${MAX_WIRE_FRAME_BYTES} bytes.`);
+      }
+      if (frame.type === "MESSAGE") {
+        armAckTimeout(frame.conversation_id, frame.client_msg_id);
+        try {
+          await send(frame);
+        } catch (err) {
+          clearPendingAck(frame.client_msg_id);
+          throw err;
+        }
+        return;
+      }
+      await send(frame);
+    },
+
+    handleServerFrame(frame: ServerFrame): void {
+      if (disposed) return;
+      if (!sessionReady) {
+        pendingFrames.push(frame);
+        return;
+      }
+      enqueueFrame(frame);
+    },
+
+    handleConnectionStatus(nextStatus: ConnectionStatus): void {
+      if (disposed) return;
+      const prevStatus = snapshot.connectionStatus;
+      if (prevStatus !== nextStatus) {
+        updateSnapshot({ connectionStatus: nextStatus });
+      }
+
+      if (nextStatus !== "authenticated") {
+        for (const [clientMsgId, pending] of Array.from(pendingAcks.entries())) {
+          clearPendingAck(clientMsgId);
+          markPendingBubbleFailed(
+            pending.conversationId,
+            clientMsgId,
+            "connection_lost",
+            "Connection lost before confirmation. Retry when connected.",
+          );
+        }
+        return;
+      }
+
+      if (prevStatus !== "authenticated") {
+        const knownConversationIds = new Set<string>([
+          ...syncedConversations,
+          ...Object.keys(snapshot.timelines),
+          ...snapshot.conversations.map((c) => c.id),
+        ]);
+        for (const convId of knownConversationIds) {
+          if (convId === snapshot.activeConversationId) continue;
+          markConversationForRefresh(convId);
+          const tl = snapshot.timelines[convId];
+          if (tl?.isLoadingInitial) {
+            initialRequestSeq.set(convId, (initialRequestSeq.get(convId) ?? 0) + 1);
+            setTimeline(convId, { ...tl, isLoadingInitial: false });
+          }
+        }
+
+        void refreshConversations();
+        if (snapshot.activeConversationId) {
+          markConversationForRefresh(snapshot.activeConversationId);
+          void loadInitialMessages(snapshot.activeConversationId);
+        }
+      }
+    },
+
+    setActiveConversation(conversationId: string | null): void {
+      if (disposed) return;
+      if (snapshot.activeConversationId !== conversationId) {
+        updateSnapshot({ activeConversationId: conversationId });
+      }
+      if (!conversationId) return;
+
+      const peerId = getPeerIdForConversation(conversationId);
+      if (peerId) {
+        void refreshPeerTrustState(peerId);
+      }
+
+      markConversationRead(conversationId);
+      const timeline = getTimeline(conversationId);
+      const needsHistory =
+        !syncedConversations.has(conversationId) || historyRefreshNeeded.has(conversationId);
+      if (needsHistory && !timeline.isLoadingInitial) {
+        void loadInitialMessages(conversationId);
+      } else {
+        void hydrateTimeline(conversationId);
+      }
+    },
+
+    refreshConversations,
+
+    async startConversation(peerId: string): Promise<ConversationItem> {
+      const record = await api.createConversation(peerId);
+      if (disposed) {
+        return {
+          id: record.id,
+          peer: record.peer,
+          createdAt: record.createdAt,
+          lastMessageAt: record.lastMessageAt,
+          unreadCount: 0,
+        };
+      }
+      const prev = snapshot.conversations.find((c) => c.id === record.id);
+      const pending = pendingConversationActivity.get(record.id);
+      if (pending) {
+        pendingConversationActivity.delete(record.id);
+      }
+      const baseUnread = prev ? prev.unreadCount : getStoredUnreadCount(record.id);
+      const unreadCount =
+        record.id === snapshot.activeConversationId
+          ? 0
+          : baseUnread + (pending?.unreadDelta ?? 0);
+      if (pending && record.id !== snapshot.activeConversationId) {
+        saveUnreadEntry(record.id, unreadCount);
+      }
+      const item: ConversationItem = {
+        id: record.id,
+        peer: record.peer,
+        createdAt: record.createdAt,
+        lastMessageAt: maxTimestamp(record.lastMessageAt, prev?.lastMessageAt, pending?.lastMessageAt),
+        unreadCount,
+      };
+      const filtered = snapshot.conversations.filter((c) => c.id !== item.id);
+      const nextConversations = [item, ...filtered].sort(compareConversationsNewestFirst);
+      updateSnapshot({ conversations: nextConversations });
+      void refreshPeerTrustState(record.peer.user_id);
+      return item;
+    },
+
+    async loadOlderMessages(conversationId: string): Promise<void> {
+      if (disposed) return;
+      const current = getTimeline(conversationId);
+      if (current.isLoadingOlder || current.isLoadingInitial || !current.hasMoreOlder) {
+        return;
+      }
+
+      const seq = (olderRequestSeq.get(conversationId) ?? 0) + 1;
+      olderRequestSeq.set(conversationId, seq);
+      setTimeline(conversationId, { ...current, isLoadingOlder: true, error: null });
+
+      try {
+        const currentLimit = getDisplayLimit(conversationId);
+        const probe = await session.messageStore.listMessages(conversationId, {
+          limit: currentLimit + 1,
+        });
+        if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
+
+        if (probe.length > currentLimit) {
+          displayLimits.set(conversationId, currentLimit + pageSize);
+          await hydrateTimeline(conversationId, { isLoadingOlder: false, error: null });
+          return;
+        }
+
+        const historyState = await session.messageStore.getHistoryState(conversationId);
+        const peerId = getPeerIdForConversation(conversationId);
+        const oldestServerId =
+          historyState?.oldest?.id ?? current.messages.find((m) => m.id !== null)?.id;
+
+        if (!peerId || !oldestServerId || historyState?.historyComplete) {
+          await hydrateTimeline(conversationId, { isLoadingOlder: false, error: null });
+          return;
+        }
+
+        const page = await api.fetchMessages(conversationId, {
+          before: oldestServerId,
+          limit: pageSize,
+        });
+        if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
+
+        if (page.length > 0) {
+          await session.messenger.reconcileHistory(peerId, page);
+          if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
+          let oldest = page[0];
+          for (const m of page) {
+            if (
+              m.createdAt < oldest.createdAt ||
+              (m.createdAt === oldest.createdAt && m.id < oldest.id)
+            ) {
+              oldest = m;
+            }
+          }
+          await session.messageStore.setHistoryState(conversationId, {
+            oldest: { createdAt: oldest.createdAt, id: oldest.id },
+            historyComplete: page.length < pageSize,
+          });
+          displayLimits.set(conversationId, currentLimit + page.length);
+        } else {
+          await session.messageStore.setHistoryState(conversationId, {
+            oldest: historyState?.oldest ?? null,
+            historyComplete: true,
+          });
+        }
+
+        await hydrateTimeline(conversationId, { isLoadingOlder: false, error: null });
+      } catch (err) {
+        if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
+        const latest = getTimeline(conversationId);
+        setTimeline(conversationId, {
+          ...latest,
+          isLoadingOlder: false,
+          error: err instanceof ChatApiError ? err.message : "Unable to load older messages.",
+        });
+      }
+    },
+
+    async retryLoadMessages(conversationId: string): Promise<void> {
+      await loadInitialMessages(conversationId);
+    },
+
+    sendMessage(conversationId: string, text: string): SendMessageResult {
+      if (disposed) {
+        return { ok: false, error: "Messaging transport is closed." };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          error: "Encryption keys are missing on this browser. Sending is disabled.",
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, error: "Not connected. Wait for connection to send." };
+      }
+
+      const peerId = getPeerIdForConversation(conversationId);
+      if (!peerId) {
+        return { ok: false, error: "Conversation peer is not available yet." };
+      }
+
+      try {
+        const json = encodeMessagePayload({ type: "TEXT", text });
+        if (textEncoder.encode(json).byteLength > MAX_BODY_BYTES) {
+          return {
+            ok: false,
+            error: `Message size exceeds maximum ${MAX_BODY_BYTES} bytes.`,
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof MessagePayloadError
+              ? err.message
+              : "Message cannot be encoded.",
+        };
+      }
+
+      const clientMsgId = newId();
+      const optimistic: TimelineMessage = {
+        localKey: clientMsgId,
+        id: null,
+        clientMsgId,
+        conversationId,
+        senderId: userId,
+        isOwn: true,
+        text,
+        decodeFailed: false,
+        createdAt: nextCreatedAt(),
+        status: "SENDING",
+      };
+
+      let optMap = pendingOptimistic.get(conversationId);
+      if (!optMap) {
+        optMap = new Map();
+        pendingOptimistic.set(conversationId, optMap);
+      }
+      optMap.set(clientMsgId, optimistic);
+      bumpDisplayLimit(conversationId, 1);
+
+      const timeline = getTimeline(conversationId);
+      const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
+      const nextDrafts = draftStore.clear(conversationId);
+      updateSnapshot({
+        drafts: nextDrafts,
+        timelines: {
+          ...snapshot.timelines,
+          [conversationId]: { ...timeline, messages: nextMessages },
+        },
+      });
+
+      sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, text, false);
+      return { ok: true, clientMsgId };
+    },
+
+    retryMessage(conversationId: string, clientMsgId: string): SendMessageResult {
+      if (disposed) {
+        return { ok: false, error: "Messaging transport is closed." };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          error: "Encryption keys are missing on this browser. Sending is disabled.",
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, error: "Not connected. Wait for connection to retry." };
+      }
+
+      const peerId = getPeerIdForConversation(conversationId);
+      if (!peerId) {
+        return { ok: false, error: "Conversation peer is not available yet." };
+      }
+
+      const timeline = getTimeline(conversationId);
+      const target = timeline.messages.find(
+        (m) => m.clientMsgId === clientMsgId && m.status === "FAILED" && m.id === null,
+      );
+      if (!target) {
+        return { ok: false, error: "Failed message not found for retry." };
+      }
+
+      failedSendReasons.delete(clientMsgId);
+      updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => ({
+        ...msg,
+        status: "SENDING",
+        errorCode: undefined,
+        errorMessage: undefined,
+      }));
+
+      sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, target.text, true);
+      return { ok: true, clientMsgId };
+    },
+
+    setDraft(conversationId: string, text: string): void {
+      if (disposed) return;
+      const nextDrafts = draftStore.set(conversationId, text);
+      updateSnapshot({ drafts: nextDrafts });
+    },
+
+    markConversationRead,
+
+    dispose(): void {
+      if (disposed) return;
+      unregisterUnreadCleanup();
+      draftStore.dispose?.();
+      cleanupTimersAndListeners();
+    },
+  };
+}

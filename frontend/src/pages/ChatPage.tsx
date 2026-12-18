@@ -36,6 +36,8 @@ export function ChatPage() {
     conversationsLoading,
     conversationsError,
     connectionStatus,
+    keysStatus,
+    peerTrustStates,
     timelines,
     setActiveConversation,
     refreshConversations,
@@ -58,6 +60,10 @@ export function ChatPage() {
 
   const activeTimeline = conversationId ? timelines[conversationId] : undefined;
   const connectionBadge = getConnectionBadge(connectionStatus);
+  const missingLocalKeys = keysStatus === "missing_local_keys";
+  const activePeerKeyChanged = Boolean(
+    activeConversation && peerTrustStates?.[activeConversation.peer.user_id] === "KEY_CHANGED",
+  );
 
   const isLoadingMissingConversation =
     Boolean(conversationId) &&
@@ -82,6 +88,14 @@ export function ChatPage() {
       </div>
 
       <div className="chat-main-pane">
+        {missingLocalKeys && (
+          <div className="chat-security-banner chat-security-banner-error" role="alert">
+            This account already has encryption keys on another browser or device, and this browser
+            has none. Existing messages can&apos;t be displayed and sending is disabled to protect
+            your identity.
+          </div>
+        )}
+
         {!conversationId && (
           <div className="chat-welcome">
             <h2>Select a conversation</h2>
@@ -118,6 +132,13 @@ export function ChatPage() {
                 {connectionBadge.label}
               </span>
             </header>
+
+            {activePeerKeyChanged && (
+              <div className="chat-security-banner chat-security-banner-error" role="alert">
+                Security alert: {activeConversation.peer.display_name}&apos;s encryption key
+                changed. Verify their safety number before trusting new messages.
+              </div>
+            )}
 
             <ChatTimeline
               conversationId={activeConversation.id}

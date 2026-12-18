@@ -9,11 +9,12 @@ import {
 import type { ClientFrame, ServerFrame } from "../lib/protocol";
 import { createWsClient, type WsClient, type WsClientOptions } from "../lib/wsClient";
 import {
-  createPlaintextTransport,
-  type PlaintextTransportApi,
-} from "./plaintextTransport";
+  createEncryptedTransport,
+  type EncryptedTransport,
+} from "./encryptedTransport";
 import { createMessagingSession, type MessagingSession } from "./session";
 import type {
+  MessagingApi,
   MessagingTransport,
   MessagingTransportSnapshot,
 } from "./transport";
@@ -61,13 +62,13 @@ export interface MessagingProviderProps {
   publishIntervalMs?: number;
   /** Optional WebSocket client factory override (defaults to `createWsClient`). */
   wsClientFactory?: (options?: WsClientOptions) => WsClient;
-  /** Optional replacement transport factory (used in tests and P3.6b swap). */
+  /** Optional replacement transport factory (used in tests). */
   createTransport?: (options: {
     userId: string;
     sendFrame: (frame: ClientFrame) => void | Promise<void>;
   }) => MessagingTransport;
-  /** Optional REST API override for the default plaintext transport. */
-  transportApi?: PlaintextTransportApi;
+  /** Optional REST API override for the encrypted transport. */
+  transportApi?: MessagingApi;
   /** Optional draft storage override for deterministic unit tests. */
   draftStorage?: StorageLike | null;
   /** Optional ACK timeout override (defaults to 10,000 ms). */
@@ -102,6 +103,7 @@ const IDLE_TRANSPORT_SNAPSHOT: MessagingTransportSnapshot = {
   activeConversationId: null,
   timelines: {},
   drafts: {},
+  peerTrustStates: {},
 };
 
 const IDLE_TRANSPORT_STATE: InternalTransportState = {
@@ -153,85 +155,7 @@ export function MessagingProvider({
   const ackTimeoutMsRef = useRef(ackTimeoutMs);
   ackTimeoutMsRef.current = ackTimeoutMs;
 
-  useEffect(() => {
-    if (!userId) {
-      setState(IDLE_STATE);
-      return;
-    }
-
-    let cancelled = false;
-    let session: MessagingSession;
-
-    try {
-      session = createMessagingSession({
-        userId,
-        authFetch,
-        getToken: getAccessToken,
-        sendFrame: (frame) => {
-          if (sendFrameRef.current) {
-            return sendFrameRef.current(frame);
-          }
-          return Promise.reject(new Error("Messaging transport is not connected"));
-        },
-      });
-    } catch {
-      setState({
-        userId,
-        status: "error",
-        session: null,
-        keysStatus: "idle",
-      });
-      return;
-    }
-
-    setState({
-      userId,
-      status: "ready",
-      session,
-      keysStatus: "publishing",
-    });
-
-    let publishing = false;
-    const runPublish = async () => {
-      if (cancelled || publishing) return;
-      publishing = true;
-      try {
-        const result = await session.publishKeys();
-        if (cancelled) return;
-        setState((prev) =>
-          prev.session === session ? { ...prev, keysStatus: result.status } : prev,
-        );
-      } catch {
-        if (cancelled) return;
-        setState((prev) =>
-          prev.session === session ? { ...prev, keysStatus: "failed" } : prev,
-        );
-      } finally {
-        publishing = false;
-        if (cancelled) {
-          session.close();
-        }
-      }
-    };
-
-    // Defer initial IndexedDB work past StrictMode's synchronous mount/unmount cycle.
-    void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void runPublish();
-      }
-    });
-
-    const activeTimer = timerRef.current;
-    const intervalId = activeTimer.setInterval(() => {
-      void runPublish();
-    }, publishIntervalMs);
-
-    return () => {
-      cancelled = true;
-      activeTimer.clearInterval(intervalId);
-      session.close();
-    };
-  }, [userId, publishIntervalMs]);
+  const runPublishRef = useRef<(() => Promise<KeysStatus>) | null>(null);
 
   useEffect(() => {
     const prevUserId = prevUserIdRef.current;
@@ -246,6 +170,8 @@ export function MessagingProvider({
 
   useEffect(() => {
     if (!userId) {
+      runPublishRef.current = null;
+      setState(IDLE_STATE);
       setTransportState(IDLE_TRANSPORT_STATE);
       return;
     }
@@ -255,7 +181,7 @@ export function MessagingProvider({
       ? null
       : (wsClientFactoryRef.current ?? createWsClient)({ getToken: getAccessToken });
 
-    const forwardSendFrame = (frame: ClientFrame) => {
+    const rawSendFrame = (frame: ClientFrame): void | Promise<void> => {
       if (sendFrameRef.current) {
         return sendFrameRef.current(frame);
       }
@@ -263,20 +189,59 @@ export function MessagingProvider({
         wsClient.send(frame);
         return;
       }
-      throw new Error("Messaging transport is not connected");
+      return Promise.reject(new Error("Messaging transport is not connected"));
     };
 
-    const transport = createTransportRef.current
-      ? createTransportRef.current({ userId, sendFrame: forwardSendFrame })
-      : createPlaintextTransport({
-          userId,
-          authFetch,
-          sendFrame: forwardSendFrame,
-          api: transportApiRef.current,
-          draftStorage: draftStorageRef.current,
-          storageKind: effectiveStorageKind,
-          ackTimeoutMs: ackTimeoutMsRef.current,
-        });
+    let encryptedTransport: EncryptedTransport | null = null;
+    let session: MessagingSession;
+
+    try {
+      session = createMessagingSession({
+        userId,
+        authFetch,
+        getToken: getAccessToken,
+        sendFrame: (frame) => {
+          if (encryptedTransport) {
+            return encryptedTransport.dispatchClientFrame(frame, rawSendFrame);
+          }
+          return rawSendFrame(frame);
+        },
+      });
+    } catch {
+      runPublishRef.current = null;
+      wsClient?.dispose();
+      setState({
+        userId,
+        status: "error",
+        session: null,
+        keysStatus: "idle",
+      });
+      setTransportState(IDLE_TRANSPORT_STATE);
+      return;
+    }
+
+    let transport: MessagingTransport;
+    if (createTransportRef.current) {
+      transport = createTransportRef.current({ userId, sendFrame: rawSendFrame });
+    } else {
+      encryptedTransport = createEncryptedTransport({
+        userId,
+        session,
+        authFetch,
+        api: transportApiRef.current,
+        draftStorage: draftStorageRef.current,
+        storageKind: effectiveStorageKind,
+        ackTimeoutMs: ackTimeoutMsRef.current,
+      });
+      transport = encryptedTransport;
+    }
+
+    setState({
+      userId,
+      status: "ready",
+      session,
+      keysStatus: "publishing",
+    });
 
     setTransportState({
       userId,
@@ -291,53 +256,130 @@ export function MessagingProvider({
       );
     });
 
-    // Live WsClient frames route strictly to the active transport (never SecureMessenger/historySync).
+    // Single incoming frame pipeline: socket/WsClient -> transport -> SecureMessenger (once).
+    const handleIncomingFrame = (frame: ServerFrame) => {
+      if (cancelled) return;
+      if (wsClient) {
+        const wsUserId = wsClient.getUserId();
+        if (wsUserId && wsUserId !== userId) {
+          return;
+        }
+      }
+      transport.handleServerFrame(frame);
+    };
+
     const unsubWsFrame = wsClient
-      ? wsClient.on("frame", (frame) => {
-          transport.handleServerFrame(frame);
-        })
-      : null;
+      ? wsClient.on("frame", handleIncomingFrame)
+      : socket
+        ? socket.on("frame", handleIncomingFrame)
+        : null;
 
     const unsubWsStatus = wsClient
       ? wsClient.on("status", (nextStatus) => {
+          if (cancelled) return;
           transport.handleConnectionStatus(nextStatus);
         })
       : null;
 
     if (wsClient) {
       transport.handleConnectionStatus(wsClient.getStatus());
-      // Defer WebSocket connection past React StrictMode's synchronous mount/unmount cycle.
-      void Promise.resolve().then(() => {
-        if (!cancelled) {
-          wsClient.connect();
-        }
-      });
     }
+
+    let publishing = false;
+    let initialPublishDone = false;
+    const runPublish = async (): Promise<KeysStatus> => {
+      if (cancelled || publishing) {
+        return "skipped";
+      }
+      publishing = true;
+      let resolvedStatus: KeysStatus = "failed";
+      try {
+        const result = await session.publishKeys();
+        resolvedStatus = result.status;
+        if (!cancelled) {
+          encryptedTransport?.setKeysStatus(result.status);
+          setState((prev) =>
+            prev.session === session ? { ...prev, keysStatus: result.status } : prev,
+          );
+        }
+      } catch {
+        resolvedStatus = "failed";
+        if (!cancelled) {
+          encryptedTransport?.setKeysStatus("failed");
+          setState((prev) =>
+            prev.session === session ? { ...prev, keysStatus: "failed" } : prev,
+          );
+        }
+      } finally {
+        publishing = false;
+        if (cancelled) {
+          session.close();
+        }
+      }
+      return resolvedStatus;
+    };
+
+    runPublishRef.current = runPublish;
+
+    // Defer key publication and WebSocket connection past React StrictMode's synchronous mount/unmount cycle.
+    void Promise.resolve().then(async () => {
+      if (cancelled) return;
+      const initialKeysStatus = await runPublish();
+      initialPublishDone = true;
+      if (cancelled) return;
+      encryptedTransport?.markSessionReady(initialKeysStatus);
+      if (wsClient) {
+        wsClient.connect();
+      }
+    });
+
+    // If initial publish was skipped/failed while offline, retry when WS authenticates.
+    const unsubWsRetryKeys = wsClient
+      ? wsClient.on("status", (nextStatus) => {
+          if (cancelled || !initialPublishDone || nextStatus !== "authenticated") return;
+          setState((prev) => {
+            if (
+              prev.session === session &&
+              (prev.keysStatus === "skipped" || prev.keysStatus === "failed")
+            ) {
+              void runPublish();
+            }
+            return prev;
+          });
+        })
+      : null;
 
     return () => {
       cancelled = true;
+      if (runPublishRef.current === runPublish) {
+        runPublishRef.current = null;
+      }
       unsubWsFrame?.();
       unsubWsStatus?.();
+      unsubWsRetryKeys?.();
       unsubTransport();
       transport.dispose();
       wsClient?.dispose();
+      if (!publishing) {
+        session.close();
+      }
     };
   }, [userId, socket, effectiveStorageKind]);
 
-  const activeSession = state.userId === userId ? state.session : null;
-
   useEffect(() => {
-    if (!activeSession || !socket) {
+    if (!userId || state.userId !== userId || !state.session) {
       return;
     }
-    const unsubscribe = socket.on("frame", (frame) => {
-      void activeSession.handleServerFrame(frame);
-    });
+    const activeTimer = timerRef.current;
+    const intervalId = activeTimer.setInterval(() => {
+      void runPublishRef.current?.();
+    }, publishIntervalMs);
     return () => {
-      unsubscribe();
+      activeTimer.clearInterval(intervalId);
     };
-  }, [activeSession, socket]);
+  }, [userId, state.userId, state.session, publishIntervalMs]);
 
+  const activeSession = state.userId === userId ? state.session : null;
   const activeTransport =
     userId && transportState.userId === userId ? transportState.transport : null;
 
@@ -411,6 +453,7 @@ export function MessagingProvider({
       activeConversationId: snap.activeConversationId,
       timelines: snap.timelines,
       drafts: snap.drafts,
+      peerTrustStates: snap.peerTrustStates ?? {},
       ...transportActions,
     };
   }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);
