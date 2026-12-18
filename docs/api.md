@@ -19,7 +19,7 @@ Creates a new user account with secure bcrypt password hashing and username uniq
 | Field | Type | Required | Constraints | Description |
 |---|---|---|---|---|
 | `username` | string | Yes | 3 to 32 characters; regex `^[A-Za-z0-9_]+$` | Account username. Automatically converted to lowercase. |
-| `password` | string | Yes | 10 to 72 UTF-8 bytes; must not equal `username` (case-insensitive) | User password. Enforces bcrypt 72-byte limit. |
+| `password` | string | Yes | 10+ characters; max 72 UTF-8 bytes; >=1 uppercase `A-Z`; >=1 lowercase `a-z`; >=1 special character from the 32-character set `!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~`; must not equal `username` (case-insensitive) | User password. Enforces complexity rules and bcrypt 72-byte limit. |
 | `display_name` | string | No | 1 to 64 characters (after whitespace stripping) | Public display name. Defaults to `username` if omitted or `null`. |
 
 #### Request Examples
@@ -92,25 +92,41 @@ Returned when the per-IP registration rate limit is exceeded (default 20 per 360
 ```
 
 ##### 422 Unprocessable Entity
-Returned when request parameters fail schema validation rules.
+Returned when request parameters fail schema validation or password policy rules.
+
+Password policy requirements:
+- At least 10 characters.
+- At most 72 UTF-8 bytes.
+- At least one uppercase ASCII letter (`A-Z`).
+- At least one lowercase ASCII letter (`a-z`).
+- At least one special character from the 32-character set: ``!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~`` (spaces, digits, letters, emojis, and accented letters do not count).
+- Must not equal `username` (case-insensitive).
 
 Common reasons:
 - `username` is shorter than 3 characters, longer than 32 characters, or contains non-alphanumeric/underscore characters (such as spaces or punctuation).
-- `password` is shorter than 10 characters or exceeds 72 UTF-8 bytes.
-- `password` matches `username` (case-insensitive).
+- `password` is shorter than 10 characters (`"String should have at least 10 characters"`) or exceeds 72 UTF-8 bytes (`"Value error, Password must not exceed 72 UTF-8 bytes"`).
+- `password` lacks an uppercase letter (`"Value error, Password must contain an uppercase letter"`), lacks a lowercase letter (`"Value error, Password must contain a lowercase letter"`), or lacks a special character (`"Value error, Password must contain a special character"`).
+- `password` matches `username` case-insensitively (`"Value error, Password cannot be equal to username"`).
 - `display_name` (if provided) is empty after whitespace stripping or exceeds 64 characters.
+
+> [!NOTE]
+> Validation errors for `password` never echo the submitted password back in the `input` field of the `422` response body.
 
 **Example Response Body**:
 ```json
 {
   "detail": [
     {
-      "type": "string_too_short",
-      "loc": ["body", "password"],
-      "msg": "String should have at least 10 characters",
-      "input": "short"
+      "type": "value_error",
+      "loc": ["body"],
+      "msg": "Value error, Password must contain an uppercase letter; Password must contain a special character",
+      "input": {
+        "username": "alice"
+      },
+      "ctx": {"error": {}}
     }
   ]
+}
 ```
 
 ---

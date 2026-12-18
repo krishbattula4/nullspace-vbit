@@ -45,9 +45,9 @@ describe("theme state and persistence", () => {
     document.documentElement.removeAttribute("data-theme");
   });
 
-  it("defaults to light theme when no saved preference exists and ignores OS dark preference", () => {
+  it("defaults to dark theme when no saved preference exists and ignores OS light preference", () => {
     const matchMediaMock = vi.fn().mockImplementation((query: string) => ({
-      matches: query.includes("dark"),
+      matches: query.includes("light"),
       media: query,
       onchange: null,
       addListener: vi.fn(),
@@ -58,43 +58,44 @@ describe("theme state and persistence", () => {
     }));
     vi.stubGlobal("matchMedia", matchMediaMock);
 
-    expect(getSavedTheme()).toBe(DEFAULT_THEME);
+    expect(DEFAULT_THEME).toBe("dark");
+    expect(getSavedTheme()).toBe("dark");
     render(
       <ThemeProvider>
         <ThemeHarness />
       </ThemeProvider>,
     );
 
-    expect(screen.getByTestId("active-theme")).toHaveTextContent("light");
-    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
     expect(matchMediaMock).not.toHaveBeenCalled();
   });
 
   it("restores saved dark and light preferences across reloads and rejects invalid values", () => {
-    localStorage.setItem(THEME_STORAGE_KEY, "dark");
-    expect(getSavedTheme()).toBe("dark");
+    localStorage.setItem(THEME_STORAGE_KEY, "light");
+    expect(getSavedTheme()).toBe("light");
 
     const { unmount } = render(
       <ThemeProvider>
         <ThemeHarness />
       </ThemeProvider>,
     );
-    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
-    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(screen.getByTestId("active-theme")).toHaveTextContent("light");
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
     unmount();
 
-    localStorage.setItem(THEME_STORAGE_KEY, "light");
+    localStorage.setItem(THEME_STORAGE_KEY, "dark");
     render(
       <ThemeProvider>
         <ThemeHarness />
       </ThemeProvider>,
     );
-    expect(screen.getByTestId("active-theme")).toHaveTextContent("light");
-    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
 
     cleanup();
     localStorage.setItem(THEME_STORAGE_KEY, "sepia");
-    expect(getSavedTheme()).toBe("light");
+    expect(getSavedTheme()).toBe("dark");
   });
 
   it("updates data-theme on html and localStorage when toggled without reloading", async () => {
@@ -108,17 +109,17 @@ describe("theme state and persistence", () => {
       </ThemeProvider>,
     );
 
-    expect(document.documentElement).toHaveAttribute("data-theme", "light");
-
-    await user.click(screen.getByRole("button", { name: "Toggle theme" }));
-    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
     expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
 
     await user.click(screen.getByRole("button", { name: "Toggle theme" }));
     expect(screen.getByTestId("active-theme")).toHaveTextContent("light");
     expect(document.documentElement).toHaveAttribute("data-theme", "light");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+
+    await user.click(screen.getByRole("button", { name: "Toggle theme" }));
+    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
     expect(reloadSpy).not.toHaveBeenCalled();
 
     // Syncs cross-tab localStorage updates.
@@ -126,24 +127,24 @@ describe("theme state and persistence", () => {
       window.dispatchEvent(
         new StorageEvent("storage", {
           key: THEME_STORAGE_KEY,
-          oldValue: "light",
-          newValue: "dark",
+          oldValue: "dark",
+          newValue: "light",
           storageArea: localStorage,
         }),
       );
     });
-    expect(screen.getByTestId("active-theme")).toHaveTextContent("dark");
-    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(screen.getByTestId("active-theme")).toHaveTextContent("light");
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
   });
 
   it("applies saved theme pre-paint in index.html without automatic OS dark-mode rules", () => {
-    applyTheme("dark");
-    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    applyTheme("light");
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
 
     const indexHtml = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
     const stylesCss = readFileSync(resolve(__dirname, "../styles.css"), "utf8");
 
-    expect(indexHtml).toContain('data-theme="light"');
+    expect(indexHtml).toContain('data-theme="dark"');
     expect(indexHtml).toContain(THEME_STORAGE_KEY);
     expect(indexHtml).not.toMatch(/prefers-color-scheme/i);
 

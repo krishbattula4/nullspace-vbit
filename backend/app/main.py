@@ -2,8 +2,11 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api import audit, auth, conversations, health, keys, users, ws
 from app.core.body_limit import BodyLimitMiddleware
@@ -48,6 +51,35 @@ def create_app() -> FastAPI:
         max_age=600,
     )
     app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        sanitized_errors = []
+        for err in jsonable_encoder(exc.errors()):
+            if isinstance(err, dict):
+                loc = err.get("loc")
+                if (
+                    (isinstance(loc, list) and "password" in loc)
+                    or (
+                        err.get("type") == "json_invalid"
+                        and request.url.path.endswith("/register")
+                    )
+                ):
+                    err.pop("input", None)
+                elif isinstance(err.get("input"), dict) and "password" in err["input"]:
+                    err["input"] = {
+                        key: value
+                        for key, value in err["input"].items()
+                        if key != "password"
+                    }
+            sanitized_errors.append(err)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": sanitized_errors},
+        )
+
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(ws.router)

@@ -12,7 +12,7 @@ import { MessageStore } from "../store/messageStore";
 
 export const API = String(import.meta.env.VITE_ITEST_API ?? "");
 export const WS = API.replace(/^http/, "ws") + "/ws";
-export const PASSWORD = "integration-password-1";
+export const PASSWORD = "Integration-Pass-1!";
 // Every secret contains this marker; the runner scans the whole database for it afterwards.
 export const MARKER = "NSPLAINTEXT";
 

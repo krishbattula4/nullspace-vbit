@@ -1,9 +1,9 @@
 .audit-page {
   --audit-surface: var(--panel);
   --audit-card-bg: var(--surface);
-  --audit-border: var(--border);
+  --audit-border: var(--border-subtle);
   --audit-hex-bg: var(--hex-bg);
-  --audit-hex-text: #e2e8f0;
+  --audit-hex-text: var(--hex-text);
   --audit-compare-local-bg: var(--green-surface);
   --audit-compare-local-border: var(--green-border);
   --audit-badge-bg: var(--error-bg);
@@ -13,26 +13,28 @@
 
   display: flex;
   flex-direction: column;
-  gap: 1.5rem;
-  font-size: 1.125rem;
+  gap: 1.75rem;
+  font-size: 1.06rem;
   line-height: 1.55;
   color: var(--text);
 }
 
 .audit-page :is(button, a, [tabindex]):focus-visible {
-  outline: 3px solid var(--audit-focus);
+  outline: 2px solid var(--audit-focus);
   outline-offset: 2px;
 }
 
 .audit-header {
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0.75rem;
 }
 
 .audit-header h1 {
   margin: 0;
-  font-size: clamp(1.6rem, 3vw, 2.15rem);
+  font-family: var(--font-serif);
+  font-size: clamp(1.75rem, 3vw, 2.25rem);
+  font-weight: 500;
   line-height: 1.2;
 }
 
@@ -52,7 +54,7 @@
 .audit-btn {
   min-height: 44px;
   min-width: 44px;
-  padding: 0.55rem 1.05rem;
+  padding: 0.55rem 1.15rem;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -60,42 +62,44 @@
 
 .audit-section {
   background: var(--audit-surface);
-  border-radius: 10px;
-  padding: 1.35rem 1.5rem;
+  border-radius: 16px;
+  padding: 1.6rem 1.75rem;
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 1rem;
 }
 
 .audit-section h2 {
   margin: 0;
+  font-family: var(--font-serif);
   font-size: 1.35rem;
+  font-weight: 500;
 }
 
 .audit-explain {
   margin: 0;
-  font-size: 1rem;
+  font-size: 0.98rem;
 }
 
 .audit-kv-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 0.85rem;
+  gap: 0.9rem;
   margin: 0;
 }
 
 .audit-kv-item {
   background: var(--audit-card-bg);
   border: 1px solid var(--audit-border);
-  border-radius: 8px;
-  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  padding: 0.85rem 1rem;
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
 }
 
 .audit-kv-item dt {
-  font-size: 0.85rem;
+  font-size: 0.84rem;
   font-weight: 600;
   color: var(--muted);
 }
@@ -110,7 +114,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.65rem;
+  gap: 0.75rem;
 }
 
 .audit-mono {
@@ -127,28 +131,29 @@
   border-collapse: collapse;
   background: var(--audit-card-bg);
   border: 1px solid var(--audit-border);
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
-  font-size: 0.98rem;
+  font-size: 0.96rem;
 }
 
 .audit-table caption {
   text-align: left;
-  font-size: 0.9rem;
-  padding-bottom: 0.45rem;
+  font-size: 0.88rem;
+  padding-bottom: 0.5rem;
   color: var(--muted);
 }
 
 .audit-table th,
 .audit-table td {
   text-align: left;
-  padding: 0.65rem 0.8rem;
+  padding: 0.75rem 0.9rem;
   border-bottom: 1px solid var(--audit-border);
   vertical-align: top;
 }
 
 .audit-table th {
-  font-weight: 700;
+  font-weight: 600;
+  color: var(--muted);
 }
 
 .audit-table tbody tr:last-child td {
@@ -157,7 +162,7 @@
 
 @media (max-width: 680px) {
   .audit-section {
-    padding: 1.05rem 1rem;
+    padding: 1.25rem 1.05rem;
   }
 
   .audit-table {
@@ -185,14 +190,14 @@
   .audit-table tr {
     background: var(--audit-card-bg);
     border: 1px solid var(--audit-border);
-    border-radius: 8px;
-    padding: 0.5rem 0.75rem;
+    border-radius: 12px;
+    padding: 0.6rem 0.85rem;
     margin-bottom: 0.75rem;
   }
 
   .audit-table td {
     border-bottom: 1px solid var(--audit-border);
-    padding: 0.4rem 0;
+    padding: 0.45rem 0;
     display: flex;
     justify-content: space-between;
     gap: 0.75rem;
@@ -223,8 +228,8 @@
 }
 
 .audit-compare-card {
-  border-radius: 8px;
-  padding: 1rem;
+  border-radius: 12px;
+  padding: 1.1rem;
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
@@ -239,14 +244,14 @@
 
 .audit-compare-label {
   margin: 0;
-  font-weight: 700;
-  font-size: 1rem;
+  font-weight: 600;
+  font-size: 0.98rem;
 }
 
 .audit-local-plaintext {
   margin: 0;
-  font-size: 1.15rem;
-  font-weight: 600;
+  font-size: 1.1rem;
+  font-weight: 500;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -254,11 +259,11 @@
 .audit-hex-box {
   background: var(--audit-hex-bg);
   color: var(--audit-hex-text);
-  border: 1px solid var(--audit-border);
-  border-radius: 8px;
-  padding: 0.9rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.95rem 1.05rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 1rem;
+  font-size: 0.95rem;
   line-height: 1.6;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -284,8 +289,8 @@
 .audit-absent-item {
   background: var(--audit-card-bg);
   border: 1px solid var(--audit-border);
-  border-radius: 8px;
-  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  padding: 0.8rem 0.95rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -296,13 +301,13 @@
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.25rem 0.6rem;
+  padding: 0.25rem 0.65rem;
   border-radius: 999px;
   background: var(--audit-badge-bg);
   border: 1px solid var(--audit-badge-border);
   color: var(--audit-badge-text);
-  font-size: 0.85rem;
-  font-weight: 700;
+  font-size: 0.82rem;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -314,7 +319,7 @@
 
 .audit-skeleton-card {
   height: 112px;
-  border-radius: 10px;
+  border-radius: 14px;
   background: linear-gradient(
     90deg,
     var(--skeleton-base) 25%,
@@ -342,6 +347,6 @@
 
 .audit-footer {
   border-top: 1px solid var(--audit-border);
-  padding-top: 1rem;
-  font-size: 1rem;
+  padding-top: 1.15rem;
+  font-size: 0.98rem;
 }

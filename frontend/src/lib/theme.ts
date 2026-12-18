@@ -1,10 +1,10 @@
 export type Theme = "light" | "dark";
 
 export const THEME_STORAGE_KEY = "nullspace.theme";
-export const DEFAULT_THEME: Theme = "light";
+export const DEFAULT_THEME: Theme = "dark";
 
 export function parseTheme(raw: unknown): Theme {
-  return raw === "dark" ? "dark" : DEFAULT_THEME;
+  return raw === "light" ? "light" : DEFAULT_THEME;
 }
 
 export function getSavedTheme(): Theme {
