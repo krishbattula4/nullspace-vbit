@@ -1,6 +1,7 @@
 import { BundleFetchError } from "../crypto/bundleProvider";
 import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError } from "../crypto/messagePayload";
 import { IdentityChangedError } from "../crypto/session";
+import type { VerificationState } from "../crypto/verification";
 import { ChatApiError, createChatApi, DEFAULT_HISTORY_PAGE_SIZE as CHAT_API_DEFAULT_PAGE_SIZE, type ConversationApiRecord } from "../lib/chatApi";
 import {
   createDraftStore,
@@ -246,10 +247,13 @@ export function createEncryptedTransport(
   const historyRefreshNeeded = new Set<string>();
   const processedLiveMessageIds = new Set<string>();
   const pendingFrames: ServerFrame[] = [];
+  const continuingIdentityMsgIds = new Set<string>();
+  const retriedIdentityMsgIds = new Set<string>();
 
   let disposed = false;
   let loggedOut = false;
   let lastMicros = 0;
+  let keyChangeSeq = 0;
   let conversationsRefreshSeq = 0;
   let inFlightConversationsRefresh: Promise<void> | null = null;
   let sessionReady = initialSessionReady;
@@ -272,6 +276,7 @@ export function createEncryptedTransport(
     timelines: {},
     drafts: draftStore.getAll(),
     peerTrustStates: {},
+    peerKeyChangeTokens: {},
   };
 
   function emit(): void {
@@ -470,16 +475,77 @@ export function createEncryptedTransport(
     try {
       const rec = await session.verificationStore.get(peerId);
       if (disposed) return;
-      if (rec) {
-        const prev = snapshot.peerTrustStates?.[peerId];
-        if (prev !== rec.state) {
-          updateSnapshot({
-            peerTrustStates: {
-              ...snapshot.peerTrustStates,
-              [peerId]: rec.state,
-            },
-          });
+      const nextState: VerificationState = rec ? rec.state : "UNVERIFIED";
+      const prevState = snapshot.peerTrustStates?.[peerId];
+      const prevToken = snapshot.peerKeyChangeTokens?.[peerId];
+      const nextToken =
+        nextState === "KEY_CHANGED"
+          ? (rec?.changedAt ?? prevToken ?? `changed#${++keyChangeSeq}`)
+          : undefined;
+
+      if (prevState !== nextState || prevToken !== nextToken) {
+        const nextTokens = { ...(snapshot.peerKeyChangeTokens ?? {}) };
+        if (nextToken !== undefined) {
+          nextTokens[peerId] = nextToken;
+        } else {
+          delete nextTokens[peerId];
         }
+        updateSnapshot({
+          peerTrustStates: {
+            ...(snapshot.peerTrustStates ?? {}),
+            [peerId]: nextState,
+          },
+          peerKeyChangeTokens: nextTokens,
+        });
+      }
+    } catch {
+      // VerificationStore read errors must not disrupt messaging.
+    }
+  }
+
+  async function refreshAllPeerTrustStates(peerIds: string[]): Promise<void> {
+    if (disposed) return;
+    try {
+      const records = await session.verificationStore.list();
+      if (disposed) return;
+
+      const nextStates: Record<string, VerificationState> = {
+        ...(snapshot.peerTrustStates ?? {}),
+      };
+      const nextTokens: Record<string, string> = {
+        ...(snapshot.peerKeyChangeTokens ?? {}),
+      };
+
+      for (const peerId of peerIds) {
+        if (!(peerId in nextStates)) {
+          nextStates[peerId] = "UNVERIFIED";
+        }
+      }
+
+      for (const rec of records) {
+        nextStates[rec.peerId] = rec.state;
+        if (rec.state === "KEY_CHANGED") {
+          nextTokens[rec.peerId] =
+            rec.changedAt ?? nextTokens[rec.peerId] ?? `changed#${++keyChangeSeq}`;
+        } else {
+          delete nextTokens[rec.peerId];
+        }
+      }
+
+      const prevStates = snapshot.peerTrustStates ?? {};
+      const prevTokens = snapshot.peerKeyChangeTokens ?? {};
+      const statesChanged =
+        Object.keys(nextStates).length !== Object.keys(prevStates).length ||
+        Object.entries(nextStates).some(([k, v]) => prevStates[k] !== v);
+      const tokensChanged =
+        Object.keys(nextTokens).length !== Object.keys(prevTokens).length ||
+        Object.entries(nextTokens).some(([k, v]) => prevTokens[k] !== v);
+
+      if (statesChanged || tokensChanged) {
+        updateSnapshot({
+          peerTrustStates: nextStates,
+          peerKeyChangeTokens: nextTokens,
+        });
       }
     } catch {
       // VerificationStore read errors must not disrupt messaging.
@@ -717,10 +783,16 @@ export function createEncryptedTransport(
 
   const unsubKeyChanged = session.onKeyChanged((event, record) => {
     if (disposed) return;
+    keyChangeSeq += 1;
+    const token = `${record.changedAt ?? "changed"}#${keyChangeSeq}`;
     updateSnapshot({
       peerTrustStates: {
-        ...snapshot.peerTrustStates,
+        ...(snapshot.peerTrustStates ?? {}),
         [event.peerId]: record.state,
+      },
+      peerKeyChangeTokens: {
+        ...(snapshot.peerKeyChangeTokens ?? {}),
+        [event.peerId]: token,
       },
     });
   });
@@ -971,9 +1043,7 @@ export function createEncryptedTransport(
           conversationsError: null,
         });
 
-        for (const item of items) {
-          void refreshPeerTrustState(item.peer.user_id);
-        }
+        await refreshAllPeerTrustStates(items.map((item) => item.peer.user_id));
       } catch (err) {
         if (disposed || seq !== conversationsRefreshSeq) return;
         updateSnapshot({
@@ -1458,6 +1528,122 @@ export function createEncryptedTransport(
 
       sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, target.text, true);
       return { ok: true, clientMsgId };
+    },
+
+    async markPeerVerified(peerId: string, conversationId?: string): Promise<void> {
+      if (disposed) {
+        throw new Error("Messaging transport is closed.");
+      }
+      const record = await session.verificationStore.markVerified(peerId);
+      if (disposed) return;
+
+      const nextTokens = { ...(snapshot.peerKeyChangeTokens ?? {}) };
+      delete nextTokens[peerId];
+      updateSnapshot({
+        peerTrustStates: {
+          ...(snapshot.peerTrustStates ?? {}),
+          [peerId]: record.state,
+        },
+        peerKeyChangeTokens: nextTokens,
+      });
+
+      const targetConversationId =
+        conversationId ?? snapshot.conversations.find((c) => c.peer.user_id === peerId)?.id;
+      if (targetConversationId && api.verifyConversation) {
+        try {
+          await api.verifyConversation(targetConversationId);
+        } catch {
+          // Server verification flag is informational metadata only; local VERIFIED state remains.
+        }
+      }
+    },
+
+    async continueWithNewKey(
+      conversationId: string,
+      clientMsgId: string,
+    ): Promise<SendMessageResult> {
+      if (disposed) {
+        return { ok: false, error: "Messaging transport is closed." };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          error: "Encryption keys are missing on this browser. Sending is disabled.",
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, error: "Not connected. Wait for connection to send." };
+      }
+      if (continuingIdentityMsgIds.has(clientMsgId)) {
+        return { ok: false, error: "Key confirmation is already in progress." };
+      }
+      if (retriedIdentityMsgIds.has(clientMsgId)) {
+        return { ok: false, error: "Retry after key change was already attempted." };
+      }
+
+      const peerId = getPeerIdForConversation(conversationId);
+      if (!peerId) {
+        return { ok: false, error: "Conversation peer is not available yet." };
+      }
+
+      const timeline = getTimeline(conversationId);
+      const target = timeline.messages.find(
+        (m) =>
+          m.clientMsgId === clientMsgId &&
+          m.status === "FAILED" &&
+          m.id === null &&
+          m.errorCode === "identity_changed",
+      );
+      if (!target) {
+        return { ok: false, error: "Message is not waiting for key confirmation." };
+      }
+
+      continuingIdentityMsgIds.add(clientMsgId);
+      retriedIdentityMsgIds.add(clientMsgId);
+      failedSendReasons.delete(clientMsgId);
+      updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => ({
+        ...msg,
+        status: "SENDING",
+        errorCode: undefined,
+        errorMessage: undefined,
+      }));
+
+      try {
+        await session.sessions.acceptNewIdentity(peerId);
+        if (disposed) {
+          return { ok: false, error: "Messaging transport is closed." };
+        }
+        await refreshPeerTrustState(peerId);
+        await session.messenger.retrySend(clientMsgId, peerId);
+        if (!disposed) {
+          notifyOtherTabs(conversationId);
+          void refreshPeerTrustState(peerId);
+        }
+        return { ok: true, clientMsgId };
+      } catch (err) {
+        clearPendingAck(clientMsgId);
+        const mapped = mapEncryptOrSendFailure(err);
+        if (!disposed) {
+          // Never re-enter the identity_changed continue button after a one-shot retry fails.
+          const finalErrorCode =
+            mapped.errorCode === "identity_changed"
+              ? "identity_changed_retry_failed"
+              : mapped.errorCode;
+          markPendingBubbleFailed(
+            conversationId,
+            clientMsgId,
+            finalErrorCode,
+            mapped.errorMessage,
+          );
+          void refreshPeerTrustState(peerId);
+        }
+        return { ok: false, error: mapped.errorMessage };
+      } finally {
+        continuingIdentityMsgIds.delete(clientMsgId);
+      }
     },
 
     setDraft(conversationId: string, text: string): void {

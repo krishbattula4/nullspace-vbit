@@ -104,6 +104,7 @@ const IDLE_TRANSPORT_SNAPSHOT: MessagingTransportSnapshot = {
   timelines: {},
   drafts: {},
   peerTrustStates: {},
+  peerKeyChangeTokens: {},
 };
 
 const IDLE_TRANSPORT_STATE: InternalTransportState = {
@@ -421,6 +422,18 @@ export function MessagingProvider({
         }
         return activeTransport.retryMessage(conversationId, clientMsgId);
       },
+      markPeerVerified: async (peerId: string, conversationId?: string) => {
+        if (!activeTransport) {
+          throw new Error("Messaging transport is not ready");
+        }
+        await activeTransport.markPeerVerified(peerId, conversationId);
+      },
+      continueWithNewKey: async (conversationId: string, clientMsgId: string) => {
+        if (!activeTransport) {
+          return { ok: false as const, error: "Messaging transport is not ready" };
+        }
+        return activeTransport.continueWithNewKey(conversationId, clientMsgId);
+      },
       setDraft: (conversationId: string, text: string) => {
         activeTransport?.setDraft(conversationId, text);
       },
@@ -454,6 +467,7 @@ export function MessagingProvider({
       timelines: snap.timelines,
       drafts: snap.drafts,
       peerTrustStates: snap.peerTrustStates ?? {},
+      peerKeyChangeTokens: snap.peerKeyChangeTokens ?? {},
       ...transportActions,
     };
   }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);

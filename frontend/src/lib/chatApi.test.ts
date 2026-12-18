@@ -197,4 +197,44 @@ describe("chatApi", () => {
 
     await expect(api.listConversations()).rejects.toBeInstanceOf(ChatApiError);
   });
+
+  it("verifyConversation posts to /conversations/{id}/verify with no body and parses ConversationApiRecord", async () => {
+    const authFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: CONV_ID,
+          user_a_id: "11111111-1111-4111-8111-111111111111",
+          user_b_id: USER_ID,
+          peer: {
+            user_id: USER_ID,
+            username: "bob",
+            display_name: "Bob",
+            created_at: "2026-12-01T00:00:00Z",
+          },
+          verified_by_me: true,
+          verified_by_peer: false,
+          created_at: "2026-12-01T00:00:00Z",
+          last_message_at: null,
+          unread_count: 0,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ detail: "conversation_not_found" }, 404));
+
+    const api = createChatApi(authFetch);
+    const controller = new AbortController();
+    const record = await api.verifyConversation(CONV_ID, { signal: controller.signal });
+
+    expect(authFetch).toHaveBeenCalledWith(`/conversations/${CONV_ID}/verify`, {
+      method: "POST",
+      signal: controller.signal,
+    });
+    expect(record.id).toBe(CONV_ID);
+    expect(record.peer.user_id).toBe(USER_ID);
+
+    await expect(api.verifyConversation(CONV_ID)).rejects.toMatchObject({
+      status: 404,
+      detail: "conversation_not_found",
+    });
+  });
 });

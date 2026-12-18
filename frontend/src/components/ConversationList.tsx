@@ -8,6 +8,7 @@ import {
 } from "../lib/chatApi";
 import type { ChatPeer, ConversationItem } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import { StatusDot } from "../verify/StatusDot";
 import { Avatar } from "./Avatar";
 import "../pages/chat.css";
 
@@ -73,6 +74,7 @@ export function ConversationList({
     conversationsLoading,
     conversationsError,
     activeConversationId,
+    peerTrustStates,
     refreshConversations,
     startConversation,
   } = useMessaging();
@@ -321,14 +323,17 @@ export function ConversationList({
                         </span>
                         <span className="conv-item-bottom">
                           <span className="conv-item-username">@{conv.peer.username}</span>
-                          {conv.unreadCount > 0 && (
-                            <span
-                              className="conv-unread-badge"
-                              aria-label={`${conv.unreadCount} unread messages`}
-                            >
-                              {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
-                            </span>
-                          )}
+                          <span className="conv-item-indicators">
+                            <StatusDot state={peerTrustStates?.[conv.peer.user_id] ?? "UNVERIFIED"} />
+                            {conv.unreadCount > 0 && (
+                              <span
+                                className="conv-unread-badge"
+                                aria-label={`${conv.unreadCount} unread messages`}
+                              >
+                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                              </span>
+                            )}
+                          </span>
                         </span>
                       </span>
                     </button>

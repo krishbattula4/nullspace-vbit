@@ -24,6 +24,7 @@ export interface MessagingContextValue {
   timelines: Record<string, ConversationTimelineState>;
   drafts: Record<string, string>;
   peerTrustStates?: Record<string, VerificationState>;
+  peerKeyChangeTokens?: Record<string, string>;
   setActiveConversation: (conversationId: string | null) => void;
   refreshConversations: () => Promise<void>;
   startConversation: (peerId: string) => Promise<ConversationItem>;
@@ -31,6 +32,8 @@ export interface MessagingContextValue {
   retryLoadMessages: (conversationId: string) => Promise<void>;
   sendMessage: (conversationId: string, text: string) => SendMessageResult;
   retryMessage: (conversationId: string, clientMsgId: string) => SendMessageResult;
+  markPeerVerified: (peerId: string, conversationId?: string) => Promise<void>;
+  continueWithNewKey: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;
   setDraft: (conversationId: string, text: string) => void;
   markConversationRead: (conversationId: string) => void;
 }

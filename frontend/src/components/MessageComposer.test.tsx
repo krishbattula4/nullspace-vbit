@@ -42,6 +42,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "cm-1" }),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,

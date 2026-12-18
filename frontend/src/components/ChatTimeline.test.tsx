@@ -69,6 +69,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn(),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -642,5 +644,53 @@ describe("ChatTimeline", () => {
 
     expect(rowFor("live-own")).toBe(liveRow);
     expect(rowFor("live-own")).toHaveClass("timeline-row-enter");
+  });
+
+  it("renders 'Continue with new key' for identity_changed failed messages and invokes continueWithNewKey on click", async () => {
+    const user = userEvent.setup();
+    const continueWithNewKey = vi
+      .fn()
+      .mockResolvedValue({ ok: true, clientMsgId: "cm-id-change" });
+    const retryMessage = vi.fn();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        continueWithNewKey,
+        retryMessage,
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "cm-id-change",
+                id: null,
+                clientMsgId: "cm-id-change",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Blocked send",
+                createdAt: "2026-12-16T10:00:00.000000Z",
+                status: "FAILED",
+                errorCode: "identity_changed",
+                errorMessage: "Contact's encryption key changed. Message was not sent.",
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    const continueBtn = screen.getByRole("button", { name: "Continue with new key" });
+    expect(continueBtn).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry sending message" })).not.toBeInTheDocument();
+    expect(continueWithNewKey).not.toHaveBeenCalled();
+
+    await user.click(continueBtn);
+    expect(continueWithNewKey).toHaveBeenCalledTimes(1);
+    expect(continueWithNewKey).toHaveBeenCalledWith(CONV_ID, "cm-id-change");
+    expect(retryMessage).not.toHaveBeenCalled();
   });
 });

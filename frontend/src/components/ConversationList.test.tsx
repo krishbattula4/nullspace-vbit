@@ -61,6 +61,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn(),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -130,9 +132,11 @@ describe("ConversationList", () => {
     expect(buttons[0]).toHaveClass("conv-item-active");
     expect(buttons[0]).toHaveAttribute("aria-current", "page");
     expect(within(buttons[0]).getByLabelText("4 unread messages")).toHaveTextContent("4");
+    expect(within(buttons[0]).getByText("Unverified")).toBeInTheDocument();
 
     expect(buttons[1]).toHaveTextContent("Bob Builder");
     expect(buttons[1]).toHaveTextContent("@bob_dev");
+    expect(within(buttons[1]).getByText("Unverified")).toBeInTheDocument();
     expect(buttons[1]).not.toHaveClass("conv-item-active");
 
     await user.click(buttons[1]);
@@ -340,5 +344,49 @@ describe("ConversationList", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "Clear search" })).not.toBeInTheDocument();
     });
+  });
+
+  it("renders StatusDot labels and classes for Unverified, Verified, and Key changed peers", () => {
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: CONV_BOB,
+            peer: BOB,
+            createdAt: "2026-12-01T10:00:00.000000Z",
+            lastMessageAt: "2026-12-12T10:00:00.000000Z",
+            unreadCount: 0,
+          },
+          {
+            id: CONV_CAROL,
+            peer: CAROL,
+            createdAt: "2026-12-01T10:00:00.000000Z",
+            lastMessageAt: "2026-12-11T10:00:00.000000Z",
+            unreadCount: 0,
+          },
+          {
+            id: CONV_DAVE,
+            peer: DAVE,
+            createdAt: "2026-12-01T10:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:00:00.000000Z",
+            unreadCount: 0,
+          },
+        ],
+        peerTrustStates: {
+          [BOB.user_id]: "VERIFIED",
+          [CAROL.user_id]: "KEY_CHANGED",
+        },
+      }),
+    );
+
+    renderList();
+
+    const verified = screen.getByText("Verified").closest("[data-verification-state]");
+    const keyChanged = screen.getByText("Key changed").closest("[data-verification-state]");
+    const unverified = screen.getByText("Unverified").closest("[data-verification-state]");
+
+    expect(verified).toHaveClass("verify-status-green");
+    expect(keyChanged).toHaveClass("verify-status-red");
+    expect(unverified).toHaveClass("verify-status-amber");
   });
 });
