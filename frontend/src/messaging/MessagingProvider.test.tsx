@@ -1,20 +1,23 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { webcrypto } from "node:crypto";
+import { setWebCrypto } from "@privacyresearch/libsignal-protocol-typescript";
 import React from "react";
+import { createJsdomWebCrypto } from "../test/jsdomWebCrypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
 import { wipePrekeyState } from "../crypto/prekeyMaintenance";
 import { VerificationStore } from "../crypto/verification";
+import { encodeMessagePayload } from "../crypto/messagePayload";
+import { ensureKeysPublished } from "../crypto/keyPublisher";
+import { SessionManager } from "../crypto/session";
 import { API_URL } from "../lib/api";
 import type { AuthUser } from "../lib/auth";
 import type { ServerFrame } from "../lib/protocol";
 import { MessageStore } from "../store/messageStore";
 import { FakeKeyServer } from "../test/fakeKeyServer";
-import { encodePlaintextBody, type PlaintextTransportApi } from "./plaintextTransport";
 import type { MessagingSession } from "./session";
-import type { MessagingTransport, MessagingTransportSnapshot } from "./transport";
+import type { MessagingApi, MessagingTransport, MessagingTransportSnapshot } from "./transport";
 import {
   KEY_PUBLISH_INTERVAL_MS,
   MessagingProvider,
@@ -125,7 +128,9 @@ describe("MessagingProvider & useMessaging", () => {
 
   beforeEach(() => {
     localStorage.clear();
-    vi.stubGlobal("crypto", webcrypto);
+    const compatCrypto = createJsdomWebCrypto();
+    vi.stubGlobal("crypto", compatCrypto);
+    setWebCrypto(compatCrypto);
     // Prevent existing key-publishing tests from opening real network WebSockets in jsdom.
     vi.stubGlobal(
       "WebSocket",
@@ -454,9 +459,13 @@ describe("MessagingProvider & useMessaging", () => {
       </MessagingProvider>,
     );
 
-    await waitFor(() => {
-      expect(screen.getByTestId("status")).toHaveTextContent("ready");
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("status")).toHaveTextContent("ready");
+        expect(screen.getByTestId("keys-status")).toHaveTextContent("ok");
+      },
+      { timeout: 10_000 },
+    );
 
     const activeSession = Array.from(sessionTracker.openSet)[0];
     const handleSpy = vi.spyOn(activeSession, "handleServerFrame");
@@ -469,19 +478,31 @@ describe("MessagingProvider & useMessaging", () => {
       user_id: crypto.randomUUID(),
     };
     frameHandler!(typingFrame);
-    expect(handleSpy).toHaveBeenCalledWith(typingFrame);
+    await waitFor(() => {
+      expect(handleSpy).toHaveBeenCalledTimes(1);
+      expect(handleSpy).toHaveBeenCalledWith(typingFrame);
+    });
 
     unmount();
     expect(unsubSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("routes live WsClient frames strictly to PlaintextTransport without calling SecureMessenger or historySync, and isolates drafts per user", async () => {
+  it("wires one WsClient for outgoing SecureMessenger frames and single-delivery incoming frames, and isolates drafts per user", async () => {
     const aliceId = crypto.randomUUID();
     const bobId = crypto.randomUUID();
     const convId = crypto.randomUUID();
     const msgId = crypto.randomUUID();
     userIdsToClean.add(aliceId);
     userIdsToClean.add(bobId);
+
+    // Provision Bob's keys on FakeKeyServer so Alice and Bob can exchange real E2EE messages
+    const bobSignal = new IndexedDBSignalStore(bobId);
+    await ensureKeysPublished({
+      userId: bobId,
+      store: bobSignal,
+      authFetch: keyServer.createAuthFetch(bobId),
+    });
+    const bobSessions = new SessionManager(bobId, bobSignal, keyServer);
 
     class MockWsClient implements WsClient {
       status: WsConnectionStatus = "disconnected";
@@ -538,7 +559,7 @@ describe("MessagingProvider & useMessaging", () => {
     }
 
     const clients: MockWsClient[] = [];
-    const api: PlaintextTransportApi = {
+    const api: MessagingApi = {
       listConversations: vi.fn().mockResolvedValue([
         {
           id: convId,
@@ -601,7 +622,7 @@ describe("MessagingProvider & useMessaging", () => {
 
     const activeSession = Array.from(sessionTracker.openSet)[0];
     const secureHandleSpy = vi.spyOn(activeSession, "handleServerFrame");
-    const syncSpy = vi.spyOn(activeSession, "syncConversation");
+    const decryptSpy = vi.spyOn(activeSession.sessions, "decrypt");
 
     await act(async () => {
       clients[0].setStatus("authenticated");
@@ -618,7 +639,25 @@ describe("MessagingProvider & useMessaging", () => {
     });
     expect(screen.getByTestId("draft-val")).toHaveTextContent("Alice draft");
 
-    // Incoming plaintext MESSAGE frame goes strictly to PlaintextTransport
+    // Outgoing sendMessage encrypts via SecureMessenger and sends ciphertext over the single WsClient
+    await act(async () => {
+      latestCtx.sendMessage(convId, "Secret outgoing text");
+    });
+    await waitFor(() => {
+      expect(clients[0].sentFrames).toHaveLength(1);
+    });
+    const sentFrame = clients[0].sentFrames[0];
+    expect(sentFrame.type).toBe("MESSAGE");
+    if (sentFrame.type === "MESSAGE") {
+      expect(sentFrame.body).not.toContain("Secret outgoing text");
+      expect(sentFrame.body).not.toContain(btoa("Secret outgoing text").slice(0, 10));
+    }
+
+    // Incoming encrypted MESSAGE frame reaches SecureMessenger once and decrypts
+    const encryptedFromBob = await bobSessions.encrypt(
+      aliceId,
+      encodeMessagePayload({ type: "TEXT", text: "Encrypted hello" }),
+    );
     await act(async () => {
       clients[0].emitFrame({
         v: 1,
@@ -627,18 +666,22 @@ describe("MessagingProvider & useMessaging", () => {
         conversation_id: convId,
         sender_id: bobId,
         version_no: 1,
-        ctype: 1,
-        body: encodePlaintextBody("Plaintext hello"),
+        ctype: encryptedFromBob.type,
+        body: encryptedFromBob.body,
         created_at: "2026-12-10T12:00:00Z",
       });
     });
 
-    expect(screen.getByTestId("msg-count")).toHaveTextContent("1");
-    expect(latestCtx.timelines[convId].messages[0].text).toBe("Plaintext hello");
-    expect(secureHandleSpy).not.toHaveBeenCalled();
-    expect(syncSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByTestId("msg-count")).toHaveTextContent("2");
+    });
+    expect(
+      latestCtx.timelines[convId].messages.some((m) => m.text === "Encrypted hello"),
+    ).toBe(true);
+    expect(secureHandleSpy).toHaveBeenCalledTimes(1);
+    expect(decryptSpy).toHaveBeenCalledTimes(1);
 
-    // Switch to Bob: Alice's WsClient is disposed, Bob has no Alice draft
+    // Switch to Bob: Alice's WsClient is disposed, Bob has no Alice draft or messages
     authMock.user = makeAuthUser(bobId, "bob");
     rerender(
       <MessagingProvider
@@ -659,6 +702,7 @@ describe("MessagingProvider & useMessaging", () => {
     });
     expect(screen.getByTestId("draft-val")).toHaveTextContent("");
     expect(screen.getByTestId("msg-count")).toHaveTextContent("0");
+    bobSignal.close();
   });
 
   it("supports swapping transport via createTransport boundary", async () => {

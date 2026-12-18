@@ -408,6 +408,8 @@ Two accounts in the same browser never share keys, sessions, or trusted identiti
 
 **Private keys never leave IndexedDB.** Key material is generated via browser WebCrypto APIs and persisted directly into IndexedDB as raw `ArrayBuffer` values without base64 encoding or JSON stringification. Private keys are never logged, exported unencrypted, or transmitted over REST or WebSocket connections to the server or any third party.
 
+**No silent identity overwrite on a new browser.** During startup, `ensureKeysPublished()` inspects both local IndexedDB (`store.getIdentityKeyPair()`) and `GET /keys/count` (`signed_prekey_id`). If the browser lacks a local identity key while the account already has published keys on the server (`signed_prekey_id != null`), startup returns `"missing_local_keys"` without generating or uploading a replacement key pair, disables sending in the chat UI, and renders a security banner while leaving previously synced history read-only (`"Message can't be displayed"` for encrypted records without local keys).
+
 ## Prekey bundle format
 
 Public prekey bundles are JSON payloads published to the backend via `POST /keys` or `PUT /keys` and retrieved by peers initiating Double Ratchet sessions. The schema is formally defined in `docs/schemas/prekey-bundle.schema.json`.
@@ -478,8 +480,8 @@ Nullspace tracks each peer contact's verification status locally on the device u
 
 ### Key change policy
 
-- **Incoming prekey message with a new identity key**: record `KEY_CHANGED` in the `VerificationStore`, accept the new key in the Signal store, decrypt and deliver the message. The user sees a red "Key changed" state and an in-chat warning (P4.6); messages are never silently dropped.
-- **Outgoing session setup with a new identity key**: record `KEY_CHANGED`, do NOT send. The caller gets `IdentityChangedError`. The UI offers "Continue with new key", which calls `acceptNewIdentity`; the state stays `KEY_CHANGED` until the user re-verifies.
+- **Incoming prekey message with a new identity key**: record `KEY_CHANGED` in the `VerificationStore`, accept the new key in the Signal store, decrypt and deliver the message. The UI displays a persistent in-chat `"KEY_CHANGED"` warning banner (via `encryptedTransport` + `ChatPage`); messages are never silently dropped and the new identity is never auto-verified.
+- **Outgoing session setup with a new identity key**: record `KEY_CHANGED`, do NOT send. The caller gets `IdentityChangedError`, `encryptedTransport` marks the optimistic bubble `FAILED`, and the UI surfaces a persistent `"KEY_CHANGED"` warning banner. The state stays `KEY_CHANGED` until explicit user verification / key acceptance (P4.6).
 
 ## Media encryption
 
@@ -568,8 +570,10 @@ export type MessagePayload = TextPayload | MediaPayload;
 
 ### Cryptographic Ordering & Ratchet Concurrency
 
-Signal Double Ratchet sessions require sequential execution per peer. Nullspace clients serialize outgoing encryption/send operations and incoming decryption operations using an in-memory per-peer promise mutex:
-- Encrypt+send for one peer and decrypt for one sender are strictly serialized.
+Signal Double Ratchet sessions require sequential execution per peer. Nullspace clients serialize outgoing encryption/send operations, retry sends, history reconciliation, and incoming decryption operations using `withPeerLock(peerId)` (an in-memory queue plus Web Locks `navigator.locks` mutex `nullspace-peer-${userId}-${peerId}` across open browser tabs):
+- Encrypt+send for one peer and decrypt for one sender are strictly serialized across tabs sharing the same IndexedDB Signal store.
+- Pre-ready incoming frames arriving on the single WebSocket while startup key publication is still running are buffered in `encryptedTransport` until `markSessionReady()`, preventing uninitialized decrypt races.
+- After ratchet commits, `encryptedTransport` broadcasts `{ conversationId }` over `BroadcastChannel("nullspace-messages-${userId}")` so sibling tabs re-hydrate timelines from `MessageStore` without re-decrypting ciphertexts, and keeps an in-session deduplication set alongside `MessageStore` checks.
 - Frames are transmitted over the wire in the exact sequence their ciphertexts were produced.
 - A failure in one operation (e.g. `IdentityChangedError`) does not stall or block subsequent operations in the queue.
 

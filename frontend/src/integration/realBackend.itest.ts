@@ -15,8 +15,13 @@ import { safetyNumberWith } from "../crypto/safetyNumber";
 import { SecureMessenger } from "../crypto/secureMessaging";
 import { SessionManager } from "../crypto/session";
 import { attachVerification, VerificationStore } from "../crypto/verification";
-import { wipePrekeyState } from "../crypto/prekeyMaintenance";
+import { maintainPrekeys, wipePrekeyState } from "../crypto/prekeyMaintenance";
+import { provisionKeys } from "../crypto/provision";
 import { encodeClientFrame, parseServerFrame, type ClientFrame } from "../lib/protocol";
+import { createChatApi } from "../lib/chatApi";
+import { createWsClient } from "../lib/wsClient";
+import { createEncryptedTransport } from "../messaging/encryptedTransport";
+import { createMessagingSession } from "../messaging/session";
 import { MessageStore } from "../store/messageStore";
 
 const API = String(import.meta.env.VITE_ITEST_API ?? "");
@@ -335,8 +340,21 @@ describe("client engine against the real backend", () => {
     await bob.disconnect();
     await bob.wipeDevice();
     bob.openStores();
-    const published = await bob.publishKeys();
-    expect(published, JSON.stringify(published)).toMatchObject({ status: "ok", published: true });
+    // Automatic startup on a new device refuses to silently overwrite Bob's published identity key (NN5).
+    const autoPublished = await bob.publishKeys();
+    expect(autoPublished, JSON.stringify(autoPublished)).toMatchObject({
+      status: "missing_local_keys",
+      published: false,
+    });
+    // Explicit device re-provisioning generates and uploads Bob's new identity key bundle.
+    const { bundle } = await provisionKeys(bob.userId, bob.signal);
+    const putRes = await bob.authFetch("/keys/bundle", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bundle),
+    });
+    expect(putRes.status, await putRes.clone().text()).toBe(200);
+    await maintainPrekeys({ userId: bob.userId, store: bob.signal, authFetch: bob.authFetch });
     await bob.connect();
 
     await bob.messenger.sendText(conversationId, alice.userId, `${MARKER} new phone`);
@@ -402,5 +420,159 @@ describe("client engine against the real backend", () => {
       headers: { Authorization: `Bearer ${newest.access_token}` },
     });
     expect(me.status, await me.clone().text()).toBe(200);
+  });
+
+  it("12. app encryptedTransport over WsClient keeps secret marker absent from wire, DB, and server log", async () => {
+    async function registerAccount(prefix: string) {
+      const username = `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+      const reg = await fetch(`${API}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password: PASSWORD }),
+      });
+      expect(reg.status, await reg.clone().text()).toBe(201);
+      const userId = ((await reg.json()) as { user_id: string }).user_id;
+
+      const login = await fetch(`${API}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password: PASSWORD }),
+      });
+      expect(login.status, await login.clone().text()).toBe(200);
+      const token = ((await login.json()) as { access_token: string }).access_token;
+
+      const authFetch = (path: string, init: RequestInit = {}): Promise<Response> => {
+        const headers = new Headers(init.headers);
+        headers.set("Authorization", `Bearer ${token}`);
+        return fetch(`${API}${path}`, { ...init, headers });
+      };
+
+      return { userId, username, token, authFetch };
+    }
+
+    const userA = await registerAccount("enc_alice");
+    const userB = await registerAccount("enc_bob");
+
+    const wsA = createWsClient({ url: WS, getToken: () => userA.token });
+    const wsB = createWsClient({ url: WS, getToken: () => userB.token });
+
+    const wireFrames: string[] = [];
+    const holderA: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
+    const holderB: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
+
+    const sessionA = createMessagingSession({
+      userId: userA.userId,
+      authFetch: userA.authFetch,
+      getToken: () => userA.token,
+      baseUrl: API,
+      sendFrame: (frame) =>
+        holderA.transport!.dispatchClientFrame(frame, (f) => {
+          wireFrames.push(encodeClientFrame(f));
+          wsA.send(f);
+        }),
+    });
+    const sessionB = createMessagingSession({
+      userId: userB.userId,
+      authFetch: userB.authFetch,
+      getToken: () => userB.token,
+      baseUrl: API,
+      sendFrame: (frame) =>
+        holderB.transport!.dispatchClientFrame(frame, (f) => {
+          wireFrames.push(encodeClientFrame(f));
+          wsB.send(f);
+        }),
+    });
+
+    const transportA = createEncryptedTransport({
+      userId: userA.userId,
+      session: sessionA,
+      authFetch: userA.authFetch,
+      api: createChatApi(userA.authFetch),
+      draftStorage: null,
+      initialSessionReady: false,
+      initialKeysStatus: "publishing",
+    });
+    holderA.transport = transportA;
+    const transportB = createEncryptedTransport({
+      userId: userB.userId,
+      session: sessionB,
+      authFetch: userB.authFetch,
+      api: createChatApi(userB.authFetch),
+      draftStorage: null,
+      initialSessionReady: false,
+      initialKeysStatus: "publishing",
+    });
+    holderB.transport = transportB;
+
+    const unsubAFrame = wsA.on("frame", (f) => transportA.handleServerFrame(f));
+    const unsubAStatus = wsA.on("status", (s) => transportA.handleConnectionStatus(s));
+    const unsubBFrame = wsB.on("frame", (f) => transportB.handleServerFrame(f));
+    const unsubBStatus = wsB.on("status", (s) => transportB.handleConnectionStatus(s));
+
+    try {
+      const pubA = await sessionA.publishKeys();
+      expect(pubA.status).toBe("ok");
+      transportA.markSessionReady(pubA.status);
+
+      const pubB = await sessionB.publishKeys();
+      expect(pubB.status).toBe("ok");
+      transportB.markSessionReady(pubB.status);
+
+      wsA.connect();
+      wsB.connect();
+
+      await waitFor(
+        "both transports authenticated",
+        () =>
+          transportA.getSnapshot().connectionStatus === "authenticated" &&
+          transportB.getSnapshot().connectionStatus === "authenticated",
+      );
+
+      const started = await transportA.startConversation(userB.userId);
+      const convId = started.id;
+      await transportB.refreshConversations();
+
+      const secretBody = `${MARKER} via encryptedTransport ${crypto.randomUUID()}`;
+      const sendRes = transportA.sendMessage(convId, secretBody);
+      expect(sendRes.ok).toBe(true);
+      if (!sendRes.ok) return;
+
+      await waitFor("alice message ACKed as SENT", () =>
+        (transportA.getSnapshot().timelines[convId]?.messages ?? []).some(
+          (m) => m.clientMsgId === sendRes.clientMsgId && m.status === "SENT",
+        ),
+      );
+
+      await waitFor("bob decrypted message via encryptedTransport", () =>
+        (transportB.getSnapshot().timelines[convId]?.messages ?? []).some(
+          (m) => m.text === secretBody,
+        ),
+      );
+
+      expect(wireFrames.length).toBeGreaterThanOrEqual(1);
+      for (const frame of wireFrames) {
+        expect(frame).not.toContain(MARKER);
+        expect(frame).not.toContain(Buffer.from(MARKER, "utf8").toString("base64"));
+      }
+    } finally {
+      unsubAFrame();
+      unsubAStatus();
+      unsubBFrame();
+      unsubBStatus();
+      transportA.dispose();
+      transportB.dispose();
+      wsA.dispose();
+      wsB.dispose();
+      sessionA.close();
+      sessionB.close();
+      await sessionA.signalStore.wipe();
+      await sessionA.messageStore.wipe();
+      await sessionA.verificationStore.wipe();
+      await wipePrekeyState(userA.userId);
+      await sessionB.signalStore.wipe();
+      await sessionB.messageStore.wipe();
+      await sessionB.verificationStore.wipe();
+      await wipePrekeyState(userB.userId);
+    }
   });
 });

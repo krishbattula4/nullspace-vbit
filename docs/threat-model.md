@@ -31,7 +31,7 @@ Status column: **Done** means merged to main, **Planned** means a task on the pl
 
 | Threat | Result | Why | Status |
 |---|---|---|---|
-| T1 reads message content | **Holds** | Server receives only Signal ciphertext. The envelope schema forbids unknown fields, so a plaintext field is invalid (P2.2). Once the message router uses it (P2.3), the server rejects such envelopes, proved by a test (P3.9). A plaintext audit over every BYTEA column checks the database (P8.4) | Partly done: envelope schema Done; router, rejection test and audit Planned |
+| T1 reads message content | **Holds** | Server receives only Signal ciphertext via `encryptedTransport.ts`. The envelope schema forbids unknown fields, so a plaintext field is invalid (P2.2), the WebSocket router enforces encrypted envelopes (P2.3/P3.9), and `integration_check.py` verifies no plaintext marker appears in DB or server logs. A PostgreSQL BYTEA audit remains planned (P8.4) | Done in client/relay (`P3.6b`, `P3.9`); DB BYTEA audit Planned (P8.4) |
 | T1 sees metadata | **Does not hold** | Sender, recipient, timestamps, sizes, delivery and read times and presence are visible to the server by design. Sealed sender is out of scope | Accepted limitation |
 | T1 withholds or drops messages | **Does not hold** | The server can delay or drop any message. Clients cannot prove a message was dropped | Accepted limitation |
 | T1 or T3 substitutes a public key at first contact | **Detected, not prevented** | Trust on first use. A later key change always shows a KEY_CHANGED warning and never silently overwrites (P4.5). A user who compares the 60-digit safety number or scans the QR code (P4.1, P4.2) detects a substitution made at first contact | Crypto done; UI Planned (P4.6) |

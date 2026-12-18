@@ -4,7 +4,7 @@
 
 In Nullspace, all messages transmitted over WebSocket frames or stored on the server are strictly ciphertext. Decrypted message plaintext lives **only on the user's local device** in browser IndexedDB.
 
-The storage engine is implemented in `frontend/src/store/messageStore.ts` via the `idb` library. It maintains conversation history, edit versions, message status tracking, and synchronization metadata.
+The storage engine is implemented in `frontend/src/store/messageStore.ts` via the `idb` library and consumed by `frontend/src/messaging/encryptedTransport.ts`. It maintains conversation history, edit versions, message status tracking, and synchronization metadata. Outgoing messages are written to `MessageStore` at send time (`SENDING`) so they remain readable across reloads despite Signal forward secrecy preventing decryption of one's own ciphertexts; any undecryptable or unencrypted server body is rendered as `"Message can't be displayed"`.
 
 ---
 
@@ -163,8 +163,8 @@ In accordance with Section 4 of `docs/threat-model.md` and the Nullspace protoco
 As formally accepted in `docs/threat-model.md` under **Asset A1** and **Threat T5 ("Stolen or shared device")**:
 - Decrypted message text is stored unencrypted in the browser profile's IndexedDB storage.
 - An attacker who obtains physical access to an unlocked device or exports the browser profile directory can read the complete local chat history directly from IndexedDB without needing cryptographic keys.
-- **Wipe Mechanism**:
-  - The `MessageStore.wipe()` method closes all active database connections and permanently deletes the IndexedDB database (`deleteDB`).
-  - Users logging out or selecting "Clear local data" invoke `wipe()` to purge the local store from disk.
+- **Logout vs. Explicit Wipe**:
+  - Normal logout invokes `clearUserSessionStorage(userId)`, removing session-scoped `localStorage`/`sessionStorage` drafts and unread cursors while keeping `MessageStore`, `IndexedDBSignalStore`, and `VerificationStore` IndexedDB databases intact so subsequent logins on the same browser keep local history and identity keys.
+  - The `MessageStore.wipe()` method closes all active database connections and permanently deletes the IndexedDB database (`deleteDB`), used for explicit "Clear local data" / device-wipe flows or test cleanup.
 - **External Safeguards**:
   - Device security relies on operating system full-disk encryption (e.g., BitLocker, FileVault, LUKS), screen lock passwords, and OS-level user account isolation.

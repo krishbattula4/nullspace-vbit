@@ -10,7 +10,7 @@ export interface KeyPublisherArgs {
 }
 
 export interface KeyPublisherResult {
-  status: "ok" | "skipped" | "failed";
+  status: "ok" | "skipped" | "failed" | "missing_local_keys";
   published: boolean;
   reason?: string;
 }
@@ -20,10 +20,11 @@ export async function ensureKeysPublished(
 ): Promise<KeyPublisherResult> {
   const { userId, store, authFetch, now } = args;
 
-  // 1. Provision keys locally (or load existing)
-  const { created, bundle } = await provisionKeys(userId, store);
+  // Check whether this browser already has a local identity BEFORE generating any keys.
+  const existingIdentity = await store.getIdentityKeyPair();
 
-  // 2. GET /keys/count. If it fails, return { status: "skipped", published: false } without throwing
+  // Query server key inventory before generating keys when local identity is missing,
+  // so we never silently generate or upload a new identity over an existing one.
   let countRes: Response;
   try {
     countRes = await authFetch("/keys/count", { method: "GET" });
@@ -57,9 +58,23 @@ export async function ensureKeysPublished(
     };
   }
 
-  // 3. If created is true OR the count response has signed_prekey_id === null: PUT /keys/bundle with full bundle
+  const serverHasKeys =
+    countData.signed_prekey_id !== null && countData.signed_prekey_id !== undefined;
+
+  if (!existingIdentity && serverHasKeys) {
+    return {
+      status: "missing_local_keys",
+      published: false,
+      reason: "Account already has published keys on another device",
+    };
+  }
+
+  // Provision keys locally (only creates a fresh identity if neither local nor server has keys).
+  const { created, bundle } = await provisionKeys(userId, store);
+
+  // Upload full bundle if newly created or server has no signed prekey yet.
   let published = false;
-  if (created || countData.signed_prekey_id === null || countData.signed_prekey_id === undefined) {
+  if (created || !serverHasKeys) {
     let putRes: Response;
     try {
       putRes = await authFetch("/keys/bundle", {

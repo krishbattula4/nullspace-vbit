@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { webcrypto } from "node:crypto";
+import { setWebCrypto } from "@privacyresearch/libsignal-protocol-typescript";
+import { createJsdomWebCrypto } from "../test/jsdomWebCrypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -10,17 +11,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { THEME_STORAGE_KEY } from "../lib/theme";
 import { ThemeProvider } from "../lib/ThemeContext";
 import { IndexedDBSignalStore } from "../crypto/IndexedDBSignalStore";
+import { toBase64, type PublicPreKeyBundle } from "../crypto/bundle";
+import * as keyPublisherModule from "../crypto/keyPublisher";
+import { ensureIdentity, generateOneTimePreKeys, generateSignedPreKey } from "../crypto/keys";
+import { encodeMessagePayload } from "../crypto/messagePayload";
 import { wipePrekeyState } from "../crypto/prekeyMaintenance";
+import { SessionManager } from "../crypto/session";
 import { VerificationStore } from "../crypto/verification";
+import { API_URL } from "../lib/api";
+import * as authModule from "../lib/auth";
 import * as AuthContextModule from "../lib/AuthContext";
 import type { ClientFrame, ClientMessageFrame, ServerFrame } from "../lib/protocol";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
-import { encodePlaintextBody, type PlaintextTransportApi } from "../messaging/plaintextTransport";
-import type { ChatPeer, ConversationItem } from "../messaging/transport";
+import type { ChatPeer, ConversationItem, MessagingApi } from "../messaging/transport";
 import * as useMessagingModule from "../messaging/useMessaging";
 import type { MessagingContextValue } from "../messaging/useMessaging";
 import { MessageStore } from "../store/messageStore";
+import { FakeKeyServer } from "../test/fakeKeyServer";
 import { ChatPage } from "./ChatPage";
 
 const ALICE_ID = "11111111-1111-4111-8111-111111111111";
@@ -102,12 +110,52 @@ function renderChatRoute(initialEntry: string) {
   );
 }
 
+async function seedTestUserKeys(
+  userId: string,
+  keyServer: FakeKeyServer,
+): Promise<IndexedDBSignalStore> {
+  const store = new IndexedDBSignalStore(userId);
+  const { identityKeyPair, registrationId } = await ensureIdentity(store);
+  const signedPreKey = await generateSignedPreKey(store, identityKeyPair, 1);
+  const oneTimePreKeys = await generateOneTimePreKeys(store, 1, 2);
+  const bundle: PublicPreKeyBundle = {
+    userId,
+    registrationId,
+    identityKey: toBase64(identityKeyPair.pubKey),
+    signedPreKey: {
+      keyId: signedPreKey.keyId,
+      publicKey: toBase64(signedPreKey.publicKey),
+      signature: toBase64(signedPreKey.signature),
+    },
+    oneTimePreKeys: oneTimePreKeys.map((k) => ({
+      keyId: k.keyId,
+      publicKey: toBase64(k.publicKey),
+    })),
+    createdAt: new Date().toISOString(),
+  };
+  const putRes = await keyServer.authFetch(
+    "/keys/bundle",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bundle),
+    },
+    userId,
+  );
+  if (!putRes.ok) {
+    throw new Error(`Failed to seed keys for ${userId}: HTTP ${putRes.status}`);
+  }
+  return store;
+}
+
 describe("ChatPage", () => {
   const createdUsers = new Set<string>();
 
   beforeEach(() => {
     localStorage.clear();
-    vi.stubGlobal("crypto", webcrypto);
+    const compatCrypto = createJsdomWebCrypto();
+    vi.stubGlobal("crypto", compatCrypto);
+    setWebCrypto(compatCrypto);
   });
 
   afterEach(async () => {
@@ -334,177 +382,256 @@ describe("ChatPage", () => {
     const user = userEvent.setup();
     const userId = ALICE_ID;
     createdUsers.add(userId);
+    createdUsers.add(BOB_ID);
 
-    vi.spyOn(AuthContextModule, "useAuth").mockReturnValue({
-      user: {
-        user_id: userId,
-        username: "alice",
-        display_name: "Alice",
-        created_at: "2026-12-01T00:00:00Z",
-      },
-      isLoading: false,
-      isAuthenticated: true,
-      isOffline: false,
-      login: vi.fn(),
-      register: vi.fn(),
-      logout: vi.fn(),
-      retryConnection: vi.fn(),
+    const origHasInstance = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.hasInstance);
+    Object.defineProperty(ArrayBuffer, Symbol.hasInstance, {
+      value: (instance: unknown) =>
+        Object.prototype.toString.call(instance) === "[object ArrayBuffer]",
+      configurable: true,
     });
 
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 500 })));
+    try {
+      const compatCrypto = createJsdomWebCrypto();
+      vi.stubGlobal("crypto", compatCrypto);
+      setWebCrypto(compatCrypto);
+      vi.spyOn(AuthContextModule, "useAuth").mockReturnValue({
+        user: {
+          user_id: userId,
+          username: "alice",
+          display_name: "Alice",
+          created_at: "2026-12-01T00:00:00Z",
+        },
+        isLoading: false,
+        isAuthenticated: true,
+        isOffline: false,
+        login: vi.fn(),
+        register: vi.fn(),
+        logout: vi.fn(),
+        retryConnection: vi.fn(),
+      });
 
-    class FakeWsClient implements WsClient {
-      status: WsConnectionStatus = "disconnected";
-      sentFrames: ClientFrame[] = [];
-      listeners = new Map<WsEventName, Set<WsEventHandler<WsEventName>>>();
-      connect() {}
-      disconnect() {}
-      dispose() {
-        this.listeners.clear();
-      }
-      send(frame: ClientFrame) {
-        this.sentFrames.push(frame);
-      }
-      isAuthenticated() {
-        return this.status === "authenticated";
-      }
-      isDisposed() {
-        return false;
-      }
-      getStatus() {
-        return this.status;
-      }
-      getUserId() {
-        return userId;
-      }
-      on<K extends WsEventName>(event: K, handler: WsEventHandler<K>) {
-        let set = this.listeners.get(event);
-        if (!set) {
-          set = new Set();
-          this.listeners.set(event, set);
+      const keyServer = new FakeKeyServer(userId);
+      vi.spyOn(authModule, "getAccessToken").mockReturnValue("test-access-token");
+      vi.spyOn(authModule, "authFetch").mockImplementation((path, init) =>
+        keyServer.authFetch(path, init, userId),
+      );
+      vi.spyOn(keyPublisherModule, "ensureKeysPublished").mockResolvedValue({
+        status: "ok",
+        published: false,
+      });
+      const aliceSignal = await seedTestUserKeys(userId, keyServer);
+      aliceSignal.close();
+      const bobSignal = await seedTestUserKeys(BOB_ID, keyServer);
+      const bobSessions = new SessionManager(BOB_ID, bobSignal, keyServer);
+      const historyCipher = await bobSessions.encrypt(
+        userId,
+        encodeMessagePayload({ type: "TEXT", text: "Earlier history" }),
+      );
+
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), API_URL);
+        if (url.pathname.startsWith("/keys/")) {
+          return keyServer.authFetch(url.pathname, init, userId);
         }
-        set.add(handler as WsEventHandler<WsEventName>);
-        return () => set?.delete(handler as WsEventHandler<WsEventName>);
-      }
-      setStatus(next: WsConnectionStatus) {
-        this.status = next;
-        for (const h of this.listeners.get("status") ?? []) {
-          (h as WsEventHandler<"status">)(next);
+        return new Response("{}", { status: 500 });
+      });
+
+      class FakeWsClient implements WsClient {
+        status: WsConnectionStatus = "disconnected";
+        connected = false;
+        sentFrames: ClientFrame[] = [];
+        listeners = new Map<WsEventName, Set<WsEventHandler<WsEventName>>>();
+        connect() {
+          this.connected = true;
+        }
+        disconnect() {}
+        dispose() {
+          this.listeners.clear();
+        }
+        send(frame: ClientFrame) {
+          this.sentFrames.push(frame);
+        }
+        isAuthenticated() {
+          return this.status === "authenticated";
+        }
+        isDisposed() {
+          return false;
+        }
+        getStatus() {
+          return this.status;
+        }
+        getUserId() {
+          return userId;
+        }
+        on<K extends WsEventName>(event: K, handler: WsEventHandler<K>) {
+          let set = this.listeners.get(event);
+          if (!set) {
+            set = new Set();
+            this.listeners.set(event, set);
+          }
+          set.add(handler as WsEventHandler<WsEventName>);
+          return () => set?.delete(handler as WsEventHandler<WsEventName>);
+        }
+        setStatus(next: WsConnectionStatus) {
+          this.status = next;
+          for (const h of this.listeners.get("status") ?? []) {
+            (h as WsEventHandler<"status">)(next);
+          }
+        }
+        emitFrame(frame: ServerFrame) {
+          for (const h of this.listeners.get("frame") ?? []) {
+            (h as WsEventHandler<"frame">)(frame);
+          }
         }
       }
-      emitFrame(frame: ServerFrame) {
-        for (const h of this.listeners.get("frame") ?? []) {
-          (h as WsEventHandler<"frame">)(frame);
-        }
+
+      let wsClient!: FakeWsClient;
+      const api: MessagingApi = {
+        listConversations: vi.fn().mockResolvedValue([
+          {
+            id: CONV_BOB,
+            peer: BOB,
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-16T09:00:00.000000Z",
+            unreadCount: 0,
+          },
+        ]),
+        createConversation: vi.fn(),
+        fetchMessages: vi.fn().mockResolvedValue([
+          {
+            id: "44444444-4444-4444-8444-444444444444",
+            conversationId: CONV_BOB,
+            senderId: BOB_ID,
+            clientMsgId: null,
+            status: "SENT",
+            currentVersion: 1,
+            createdAt: "2026-12-16T09:00:00.000000Z",
+            deliveredAt: null,
+            readAt: null,
+            versions: [
+              {
+                id: "55555555-5555-4555-8555-555555555555",
+                messageId: "44444444-4444-4444-8444-444444444444",
+                versionNo: 1,
+                ctype: historyCipher.type,
+                ciphertext: historyCipher.body,
+                action: "CREATE",
+                actorId: BOB_ID,
+                createdAt: "2026-12-16T09:00:00.000000Z",
+                erasedAt: null,
+              },
+            ],
+          },
+        ]),
+      };
+
+      render(
+        <MessagingProvider
+          wsClientFactory={() => {
+            wsClient = new FakeWsClient();
+            return wsClient;
+          }}
+          transportApi={api}
+        >
+          <MemoryRouter initialEntries={[`/chat/${CONV_BOB}`]}>
+            <Routes>
+              <Route path="/chat" element={<ChatPage />} />
+              <Route path="/chat/:conversationId" element={<ChatPage />} />
+            </Routes>
+          </MemoryRouter>
+        </MessagingProvider>,
+      );
+
+      await waitFor(
+        () => {
+          expect(wsClient?.connected).toBe(true);
+        },
+        { timeout: 10_000 },
+      );
+
+      await act(async () => {
+        wsClient.setStatus("authenticated");
+      });
+
+      expect(await screen.findByText("Earlier history")).toBeInTheDocument();
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+
+      const textarea = screen.getByLabelText("Message Bob Builder");
+      await user.type(textarea, "Hello live chat!{Enter}");
+
+      await waitFor(
+        () => {
+          expect(wsClient.sentFrames).toHaveLength(1);
+        },
+        { timeout: 10_000 },
+      );
+      const sentFrame = wsClient.sentFrames[0] as ClientMessageFrame;
+      expect(sentFrame.body).not.toContain("Hello live chat!");
+      expect(screen.getByText("Hello live chat!")).toBeInTheDocument();
+      expect(screen.getByText("Sending...")).toBeInTheDocument();
+
+      // Server ACK transitions bubble to Sent
+      await act(async () => {
+        wsClient.emitFrame({
+          v: 1,
+          type: "ACK",
+          client_msg_id: sentFrame.client_msg_id,
+          message_id: "66666666-6666-4666-8666-666666666666",
+          status: "SENT",
+          created_at: "2026-12-16T10:05:00Z",
+        });
+      });
+
+      const logRegion = screen.getByRole("log");
+      await waitFor(() => {
+        expect(within(logRegion).getByText("Sent")).toBeInTheDocument();
+      });
+
+      // Incoming encrypted reply from Bob decrypts and renders in timeline
+      const bobReply = await bobSessions.encrypt(
+        userId,
+        encodeMessagePayload({ type: "TEXT", text: "Got it!" }),
+      );
+      await act(async () => {
+        wsClient.emitFrame({
+          v: 1,
+          type: "MESSAGE",
+          message_id: "77777777-7777-4777-8777-777777777777",
+          conversation_id: CONV_BOB,
+          sender_id: BOB_ID,
+          version_no: 1,
+          ctype: bobReply.type,
+          body: bobReply.body,
+          created_at: "2026-12-16T10:06:00Z",
+        });
+      });
+      expect(await screen.findByText("Got it!")).toBeInTheDocument();
+      bobSignal.close();
+    } finally {
+      if (origHasInstance) {
+        Object.defineProperty(ArrayBuffer, Symbol.hasInstance, origHasInstance);
       }
     }
+  });
 
-    let wsClient!: FakeWsClient;
-    const api: PlaintextTransportApi = {
-      listConversations: vi.fn().mockResolvedValue([
-        {
-          id: CONV_BOB,
-          peer: BOB,
-          createdAt: "2026-12-01T00:00:00.000000Z",
-          lastMessageAt: "2026-12-16T09:00:00.000000Z",
-          unreadCount: 0,
+  it("displays missing_local_keys and KEY_CHANGED security alert banners in ChatPage", () => {
+    vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
+      makeMessagingValue({
+        keysStatus: "missing_local_keys",
+        peerTrustStates: {
+          [BOB_ID]: "KEY_CHANGED",
         },
-      ]),
-      createConversation: vi.fn(),
-      fetchMessages: vi.fn().mockResolvedValue([
-        {
-          id: "44444444-4444-4444-8444-444444444444",
-          conversationId: CONV_BOB,
-          senderId: BOB_ID,
-          clientMsgId: null,
-          status: "SENT",
-          currentVersion: 1,
-          createdAt: "2026-12-16T09:00:00.000000Z",
-          deliveredAt: null,
-          readAt: null,
-          versions: [
-            {
-              id: "55555555-5555-4555-8555-555555555555",
-              messageId: "44444444-4444-4444-8444-444444444444",
-              versionNo: 1,
-              ctype: 1,
-              ciphertext: encodePlaintextBody("Earlier history"),
-              action: "CREATE",
-              actorId: BOB_ID,
-              createdAt: "2026-12-16T09:00:00.000000Z",
-              erasedAt: null,
-            },
-          ],
-        },
-      ]),
-    };
-
-    render(
-      <MessagingProvider
-        wsClientFactory={() => {
-          wsClient = new FakeWsClient();
-          return wsClient;
-        }}
-        transportApi={api}
-      >
-        <MemoryRouter initialEntries={[`/chat/${CONV_BOB}`]}>
-          <Routes>
-            <Route path="/chat" element={<ChatPage />} />
-            <Route path="/chat/:conversationId" element={<ChatPage />} />
-          </Routes>
-        </MemoryRouter>
-      </MessagingProvider>,
+      }),
     );
 
-    await waitFor(() => {
-      expect(wsClient).toBeDefined();
-    });
+    renderChatRoute(`/chat/${CONV_BOB}`);
 
-    await act(async () => {
-      wsClient.setStatus("authenticated");
-    });
-
-    expect(await screen.findByText("Earlier history")).toBeInTheDocument();
-    expect(screen.getByText("Connected")).toBeInTheDocument();
-
-    const textarea = screen.getByLabelText("Message Bob Builder");
-    await user.type(textarea, "Hello live chat!{Enter}");
-
-    expect(wsClient.sentFrames).toHaveLength(1);
-    const sentFrame = wsClient.sentFrames[0] as ClientMessageFrame;
-    expect(screen.getByText("Hello live chat!")).toBeInTheDocument();
-    expect(screen.getByText("Sending...")).toBeInTheDocument();
-
-    // Server ACK transitions bubble to Sent
-    await act(async () => {
-      wsClient.emitFrame({
-        v: 1,
-        type: "ACK",
-        client_msg_id: sentFrame.client_msg_id,
-        message_id: "66666666-6666-4666-8666-666666666666",
-        status: "SENT",
-        created_at: "2026-12-16T10:05:00Z",
-      });
-    });
-
-    const logRegion = screen.getByRole("log");
-    expect(within(logRegion).getByText("Sent")).toBeInTheDocument();
-
-    // Incoming reply from Bob renders in timeline
-    await act(async () => {
-      wsClient.emitFrame({
-        v: 1,
-        type: "MESSAGE",
-        message_id: "77777777-7777-4777-8777-777777777777",
-        conversation_id: CONV_BOB,
-        sender_id: BOB_ID,
-        version_no: 1,
-        ctype: 1,
-        body: encodePlaintextBody("Got it!"),
-        created_at: "2026-12-16T10:06:00Z",
-      });
-    });
-    expect(screen.getByText("Got it!")).toBeInTheDocument();
+    const alerts = screen.getAllByRole("alert");
+    const combined = alerts.map((el) => el.textContent ?? "").join("\n");
+    expect(combined).toMatch(/already has encryption keys on another browser/i);
+    expect(combined).toMatch(/Bob Builder's encryption key changed/i);
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
   it("enforces scoped 1200px chat container width and 640px responsive mobile layout in CSS", () => {
