@@ -7,7 +7,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.core.config import get_settings
 
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
-_NO_STORE_PREFIXES = ("/auth", "/keys", "/conversations", "/users")
+_NO_STORE_PREFIXES = ("/auth", "/keys", "/conversations", "/users", "/media")
 
 
 def _matches_prefix(path: str, prefix: str) -> bool:

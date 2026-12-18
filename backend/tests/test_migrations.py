@@ -100,10 +100,40 @@ def test_migrations_lifecycle(tmp_path: Path) -> None:
         assert expected_rt_columns.issubset(
             rt_columns
         ), f"Missing columns in refresh_tokens: {expected_rt_columns - rt_columns}"
+
+        # Verify P6.2 media columns and indexes exist at head
+        cur.execute("PRAGMA table_info(media);")
+        media_columns = {col[1] for col in cur.fetchall()}
+        assert "conversation_id" in media_columns
+
+        cur.execute("PRAGMA index_list(media);")
+        media_indexes = {row[1] for row in cur.fetchall()}
+        assert {"ix_media_conversation_id", "ix_media_expires_at"}.issubset(media_indexes)
     finally:
         conn.close()
 
-    # Step 5: Downgrade one revision (-1) to remove P1.5 schema additions
+    # Step 5a: Downgrade one revision (-1) to remove P6.2 media additions
+    res_down_p62 = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "-1"],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert (
+        res_down_p62.returncode == 0
+    ), f"alembic downgrade -1 (P6.2) failed:\n{res_down_p62.stderr}\n{res_down_p62.stdout}"
+
+    conn = sqlite3.connect(db_file)
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(media);")
+        media_cols_after_p62_down = {col[1] for col in cur.fetchall()}
+        assert "conversation_id" not in media_cols_after_p62_down
+    finally:
+        conn.close()
+
+    # Step 5b: Downgrade one more revision (-1) to remove P1.5 schema additions
     res_down_one = subprocess.run(
         [sys.executable, "-m", "alembic", "downgrade", "-1"],
         cwd=backend_dir,
@@ -113,7 +143,7 @@ def test_migrations_lifecycle(tmp_path: Path) -> None:
     )
     assert (
         res_down_one.returncode == 0
-    ), f"alembic downgrade -1 failed:\n{res_down_one.stderr}\n{res_down_one.stdout}"
+    ), f"alembic downgrade -1 (P1.5) failed:\n{res_down_one.stderr}\n{res_down_one.stdout}"
 
     # Step 6: Verify P1.5 tables and users columns disappear while users and refresh_tokens remain
     conn = sqlite3.connect(db_file)
