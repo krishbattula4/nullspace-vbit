@@ -35,7 +35,7 @@ from app.models.message_version import MessageVersion, VersionAction
 
 ALLOWED_MEDIA_TEXT_COLUMNS = {
     "storage_path",  # server-generated file path (UUID), never client-supplied
-    "mime_type",     # metadata only; the server always stores application/octet-stream (P6.2)
+    "mime_type",     # metadata only; the server will store application/octet-stream when P6.2 lands
 }
 
 
