@@ -633,7 +633,7 @@ Returned when the caller's verification flag is set (or was already set). Return
 **Response Body**:
 ```json
 {
-  "id": "e3b0c442-98fc-1c14-9afbf4c8996fb924",
+  "id": "e3b0c442-98fc-4c14-9afb-f4c8996fb924",
   "user_a_id": "11111111-1111-1111-1111-111111111111",
   "user_b_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
   "peer": {
