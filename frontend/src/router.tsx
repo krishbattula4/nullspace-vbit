@@ -7,6 +7,7 @@ import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AuditPage } from "./pages/AuditPage";
 import { SpikePage } from "./pages/SpikePage";
+import { VerificationScreen } from "./verify/VerificationScreen";
 
 const LazyVerifyDemoPage = import.meta.env.DEV
   ? lazy(() => import("./verify/VerifyDemoPage").then((m) => ({ default: m.VerifyDemoPage })))
@@ -38,6 +39,7 @@ export const routes: RouteObject[] = [
         children: [
           { path: "/chat", element: <ChatPage /> },
           { path: "/chat/:conversationId", element: <ChatPage /> },
+          { path: "/chat/:conversationId/verify", element: <VerificationScreen /> },
           { path: "/audit", element: <AuditPage /> },
         ],
       },

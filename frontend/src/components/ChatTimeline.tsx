@@ -120,7 +120,9 @@ export function ChatTimeline({
     loadOlderMessages,
     retryLoadMessages,
     retryMessage,
+    continueWithNewKey,
   } = useMessaging();
+  const [continuingIds, setContinuingIds] = useState<Set<string>>(() => new Set());
 
   const timeline = timelines[conversationId] ?? EMPTY_TIMELINE_STATE;
   const sortedMessages = useMemo(
@@ -273,6 +275,23 @@ export function ChatTimeline({
     setHasNewMessages(false);
     if (el) {
       scrollContainerToBottom(el, "smooth");
+    }
+  };
+
+  const handleContinueWithNewKey = async (clientMsgId: string) => {
+    setContinuingIds((prev) => {
+      const next = new Set(prev);
+      next.add(clientMsgId);
+      return next;
+    });
+    try {
+      await continueWithNewKey(conversationId, clientMsgId);
+    } finally {
+      setContinuingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(clientMsgId);
+        return next;
+      });
     }
   };
 
@@ -470,7 +489,19 @@ export function ChatTimeline({
                       {isFailed && (
                         <div className="timeline-error-row" role="alert">
                           <p className="timeline-error-msg">{resolveFailureText(msg)}</p>
-                          {msg.clientMsgId && (
+                          {msg.clientMsgId && msg.errorCode === "identity_changed" && (
+                            <button
+                              type="button"
+                              className="timeline-continue-key-btn"
+                              disabled={!isConnected || continuingIds.has(msg.clientMsgId)}
+                              onClick={() => void handleContinueWithNewKey(msg.clientMsgId!)}
+                            >
+                              {continuingIds.has(msg.clientMsgId)
+                                ? "Retrying..."
+                                : "Continue with new key"}
+                            </button>
+                          )}
+                          {msg.clientMsgId && msg.errorCode !== "identity_changed" && (
                             <button
                               type="button"
                               className="timeline-retry-btn"

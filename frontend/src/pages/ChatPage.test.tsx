@@ -87,6 +87,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "cm-1" }),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -630,7 +632,11 @@ describe("ChatPage", () => {
     const alerts = screen.getAllByRole("alert");
     const combined = alerts.map((el) => el.textContent ?? "").join("\n");
     expect(combined).toMatch(/already has encryption keys on another browser/i);
-    expect(combined).toMatch(/Bob Builder's encryption key changed/i);
+    expect(combined).toMatch(/Bob Builder.*their encryption key changed/i);
+    expect(screen.getByRole("link", { name: /Key changed/i })).toHaveAttribute(
+      "href",
+      `/chat/${CONV_BOB}/verify`,
+    );
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 

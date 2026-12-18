@@ -1,5 +1,6 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import type { VerificationState } from "../crypto/verification";
 import { Avatar } from "../components/Avatar";
 import { ChatTimeline } from "../components/ChatTimeline";
 import { ConversationList } from "../components/ConversationList";
@@ -7,6 +8,8 @@ import { Logo } from "../components/Logo";
 import { MessageComposer } from "../components/MessageComposer";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import { HeaderBadge } from "../verify/HeaderBadge";
+import { KeyChangedBanner } from "../verify/KeyChangedBanner";
 import "./chat.css";
 
 function getConnectionBadge(status: ConnectionStatus): {
@@ -39,10 +42,12 @@ export function ChatPage() {
     connectionStatus,
     keysStatus,
     peerTrustStates,
+    peerKeyChangeTokens,
     timelines,
     setActiveConversation,
     refreshConversations,
   } = useMessaging();
+  const [dismissedKeyChanges, setDismissedKeyChanges] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setActiveConversation(conversationId ?? null);
@@ -62,8 +67,18 @@ export function ChatPage() {
   const activeTimeline = conversationId ? timelines[conversationId] : undefined;
   const connectionBadge = getConnectionBadge(connectionStatus);
   const missingLocalKeys = keysStatus === "missing_local_keys";
+  const activePeerId = activeConversation?.peer.user_id ?? null;
+  const activeTrustState: VerificationState = activePeerId
+    ? (peerTrustStates?.[activePeerId] ?? "UNVERIFIED")
+    : "UNVERIFIED";
+  const activeKeyChangeToken = activePeerId
+    ? (peerKeyChangeTokens?.[activePeerId] ?? "key_changed")
+    : "key_changed";
   const activePeerKeyChanged = Boolean(
-    activeConversation && peerTrustStates?.[activeConversation.peer.user_id] === "KEY_CHANGED",
+    activeConversation &&
+      activePeerId &&
+      activeTrustState === "KEY_CHANGED" &&
+      dismissedKeyChanges[activePeerId] !== activeKeyChangeToken,
   );
 
   const isLoadingMissingConversation =
@@ -130,16 +145,29 @@ export function ChatPage() {
                   @{activeConversation.peer.username}
                 </span>
               </div>
-              <span className={connectionBadge.className} role="status" aria-live="polite">
-                {connectionBadge.label}
-              </span>
+              <div className="chat-header-badges">
+                <HeaderBadge
+                  state={activeTrustState}
+                  to={`/chat/${encodeURIComponent(activeConversation.id)}/verify`}
+                  peerName={activeConversation.peer.display_name}
+                />
+                <span className={connectionBadge.className} role="status" aria-live="polite">
+                  {connectionBadge.label}
+                </span>
+              </div>
             </header>
 
-            {activePeerKeyChanged && (
-              <div className="chat-security-banner chat-security-banner-error" role="alert">
-                Security alert: {activeConversation.peer.display_name}&apos;s encryption key
-                changed. Verify their safety number before trusting new messages.
-              </div>
+            {activePeerKeyChanged && activePeerId && (
+              <KeyChangedBanner
+                peerName={activeConversation.peer.display_name}
+                conversationId={activeConversation.id}
+                onDismiss={() =>
+                  setDismissedKeyChanges((prev) => ({
+                    ...prev,
+                    [activePeerId]: activeKeyChangeToken,
+                  }))
+                }
+              />
             )}
 
             <ChatTimeline

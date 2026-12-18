@@ -731,6 +731,8 @@ describe("MessagingProvider & useMessaging", () => {
       retryLoadMessages: vi.fn().mockResolvedValue(undefined),
       sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "custom-id" }),
       retryMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "custom-id" }),
+      markPeerVerified: vi.fn().mockResolvedValue(undefined),
+      continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "custom-id" }),
       setDraft: vi.fn(),
       markConversationRead: vi.fn(),
       dispose: vi.fn(),
