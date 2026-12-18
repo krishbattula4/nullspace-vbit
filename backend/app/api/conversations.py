@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,13 @@ from app.models.user import User
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 log = logging.getLogger("nullspace.conversations")
+
+
+def _peer_id_expr(current_user_id: uuid.UUID):
+    return case(
+        (Conversation.user_a_id == current_user_id, Conversation.user_b_id),
+        else_=Conversation.user_a_id,
+    )
 
 
 def _build_conversation_response(
@@ -176,10 +183,7 @@ async def list_conversations(
         .subquery()
     )
 
-    peer_id_expr = case(
-        (Conversation.user_a_id == current_user_id, Conversation.user_b_id),
-        else_=Conversation.user_a_id,
-    )
+    peer_id_expr = _peer_id_expr(current_user_id)
 
     stmt = (
         select(
@@ -330,3 +334,78 @@ async def get_message_history(
         )
         for m in messages
     ]
+
+
+@router.post(
+    "/{id}/verify",
+    status_code=status.HTTP_200_OK,
+    response_model=ConversationResponse,
+)
+async def verify_conversation(
+    id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> ConversationResponse:
+    """Mark the authenticated caller's verification flag on a conversation."""
+    current_user_id = current_user.user_id
+
+    try:
+        updated = False
+        for participant_col, flag_col in (
+            (Conversation.user_a_id, Conversation.verified_a),
+            (Conversation.user_b_id, Conversation.verified_b),
+        ):
+            stmt = (
+                update(Conversation)
+                .where(Conversation.id == id, participant_col == current_user_id)
+                .values({flag_col.key: True})
+                .execution_options(synchronize_session=False)
+            )
+            res = await session.execute(stmt)
+            if res.rowcount == 1:
+                updated = True
+                break
+
+        if not updated:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="conversation_not_found",
+            )
+
+        await session.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        await session.rollback()
+        raise
+
+    row_res = await session.execute(
+        select(Conversation, User)
+        .join(User, User.user_id == _peer_id_expr(current_user_id))
+        .where(
+            Conversation.id == id,
+            or_(
+                Conversation.user_a_id == current_user_id,
+                Conversation.user_b_id == current_user_id,
+            ),
+        )
+        .execution_options(populate_existing=True)
+    )
+    row = row_res.one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="conversation_not_found",
+        )
+
+    conv, peer = row
+    stats = await _get_conversation_stats(conv.id, current_user_id, session)
+    log.info("conversation verified: conversation_id=%s user_id=%s", conv.id, current_user_id)
+    return _build_conversation_response(
+        conv=conv,
+        current_user_id=current_user_id,
+        peer=peer,
+        last_message_at=stats["last_message_at"],
+        unread_count=stats["unread_count"],
+    )

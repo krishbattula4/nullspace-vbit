@@ -19,9 +19,10 @@ from app.ws.envelope import (
     EnvelopeError,
     error_frame,
     parse_client_frame,
+    validate_uuid_str,
 )
 from app.ws.registry import registry
-from app.ws.router import handle_message_frame
+from app.ws.router import handle_edit_frame, handle_message_frame
 
 AUTH_TIMEOUT_SECONDS: float = 5.0
 HEARTBEAT_INTERVAL_SECONDS: float = 30.0
@@ -234,11 +235,25 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     try:
                         frame = parse_client_frame(raw_text)
                     except EnvelopeError as err:
-                        await websocket.send_json(error_frame(err))
+                        correlated_message_id: str | None = None
+                        if msg_type == "EDIT":
+                            raw_message_id = payload.get("message_id")
+                            if raw_message_id is not None:
+                                try:
+                                    correlated_message_id = validate_uuid_str(
+                                        raw_message_id, "message_id"
+                                    )
+                                except EnvelopeError:
+                                    correlated_message_id = None
+                        await websocket.send_json(
+                            error_frame(err, message_id=correlated_message_id)
+                        )
                         continue
 
                     if frame.type == "MESSAGE":
                         await handle_message_frame(user.user_id, websocket, frame)
+                    elif frame.type == "EDIT":
+                        await handle_edit_frame(user.user_id, websocket, frame)
                     else:
                         # Ignore unsupported frame types for now, as specified by the task
                         pass
@@ -249,7 +264,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        log.error("Unexpected error in WebSocket connection: %s", exc)
+        log.error("Unexpected error in WebSocket connection: %s", type(exc).__name__)
         try:
             await websocket.close(code=1011, reason="internal_error")
         except Exception:

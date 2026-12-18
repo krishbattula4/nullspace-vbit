@@ -136,6 +136,7 @@ erDiagram
 The Nullspace backend operates under a strict zero-knowledge confidentiality model:
 - Every column holding message payloads or cryptographic keys (`message_versions.ciphertext`, `prekeys.public_key`, `prekeys.signature`, `users.identity_key`, `media.sha256`) uses `LargeBinary` (`BYTEA` on PostgreSQL, `BLOB` on SQLite).
 - Plaintext columns (such as `body`, `content`, or `text`) are forbidden in `messages` and `message_versions`. The only textual / enum columns permitted in messaging tables are metadata columns (`status` and `action`).
+- Within the `messages`, `message_versions`, and `media` tables, the only permitted non-enum text columns are `media.storage_path` (a server-generated UUID-based file path, never client-supplied) and `media.mime_type` (metadata that will be fixed to `application/octet-stream` when P6.2 lands).
 - This invariant is enforced by an automated reflection test in `backend/tests/test_schema.py:test_no_plaintext_columns`.
 
 ### 2. Ordered Pair Invariant (`ordered_pair`)
