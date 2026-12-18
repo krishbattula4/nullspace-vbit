@@ -602,6 +602,75 @@ Returned when request parameters fail validation:
 
 ---
 
+### Mark Conversation Verified
+
+Records that the authenticated caller has marked a conversation as verified (`verified_a` when the caller is `user_a_id`, or `verified_b` when the caller is `user_b_id`).
+
+- **Method**: `POST`
+- **Path**: `/conversations/{id}/verify`
+- **Headers**:
+  - `Authorization: Bearer <access_token>` (Required)
+- **Request Body**: None. Any request body payload is ignored; the server derives caller identity strictly from the verified JWT and only updates the caller's own verification flag.
+
+#### Path Parameters
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `id` | UUID | Yes | Unique conversation ID. |
+
+#### Behavior & Invariants
+- **Caller-Only Flag Update**: Atomically updates only the authenticated caller's column (`verified_a = true` if `caller == user_a_id`, or `verified_b = true` if `caller == user_b_id`). The peer's verification flag is never modified by this endpoint.
+- **Idempotency**: Calling the endpoint repeatedly for an already-verified conversation succeeds with HTTP `200 OK`, keeps the caller's flag `true`, and creates no duplicate records.
+
+> [!WARNING]
+> **Informational Metadata Only — Not a Security Guarantee**: This server-stored verification flag is **informational metadata only**. A dishonest or compromised server can fake or alter it; actual identity trust remains on each device through out-of-band cryptographic safety-number verification. The UI must **never** rely on the server flag for security decisions. Clearing verification flags on identity key changes is out of scope for this endpoint.
+
+#### Responses
+
+##### 200 OK
+Returned when the caller's verification flag is set (or was already set). Returns the updated `ConversationResponse` object reflecting persisted state from the caller's perspective (`verified_by_me` and `verified_by_peer`).
+
+**Response Body**:
+```json
+{
+  "id": "e3b0c442-98fc-1c14-9afbf4c8996fb924",
+  "user_a_id": "11111111-1111-1111-1111-111111111111",
+  "user_b_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "peer": {
+    "user_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+    "username": "bob",
+    "display_name": "Bob Builder",
+    "created_at": "2026-11-09T12:00:00Z"
+  },
+  "verified_by_me": true,
+  "verified_by_peer": false,
+  "created_at": "2026-11-19T10:00:00Z",
+  "last_message_at": "2026-11-19T10:30:00Z",
+  "unread_count": 2
+}
+```
+
+##### 401 Unauthorized
+Returned when authentication fails. Detail: `not_authenticated`, `token_expired`, or `invalid_token` (with `WWW-Authenticate: Bearer`).
+
+##### 404 Not Found
+Returned when the conversation does not exist or the authenticated user is not a participant in the conversation.
+
+> [!IMPORTANT]
+> To prevent conversation enumeration, an authenticated non-participant receives the exact same HTTP `404` `conversation_not_found` response as an unknown conversation UUID, never `403`.
+
+**Response Body**:
+```json
+{
+  "detail": "conversation_not_found"
+}
+```
+
+##### 422 Unprocessable Entity
+Returned when the `{id}` path parameter is not a valid UUID.
+
+---
+
 ## Key Directory
 
 ### Upload Prekey Bundle
