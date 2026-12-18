@@ -530,4 +530,117 @@ describe("ChatTimeline", () => {
 
     vi.unstubAllGlobals();
   });
+
+  it("animates only newly sent or received messages and never animates initial history or prepended older messages", async () => {
+    const user = userEvent.setup();
+    const loadOlderMessages = vi.fn().mockResolvedValue(undefined);
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+
+    const t = (min: number) => new Date(2026, 11, 16, 10, min, 0).toISOString();
+    const hist1 = makeMsg({ localKey: "hist-1", text: "History 1", createdAt: t(10) });
+    const hist2 = makeMsg({ localKey: "hist-2", text: "History 2", createdAt: t(11) });
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: [hist1, hist2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: true,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { container, rerender } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const rowFor = (key: string) =>
+      container.querySelector(`[data-message-key="${key}"] .timeline-row`);
+
+    // Initial history does not animate
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-2")).not.toHaveClass("timeline-row-enter");
+
+    // Prepending older messages on Load older messages does not animate
+    await user.click(screen.getByRole("button", { name: "Load older messages" }));
+    const older0 = makeMsg({ localKey: "hist-0", text: "Older 0", createdAt: t(5) });
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: [older0, hist1, hist2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(rowFor("hist-0")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-2")).not.toHaveClass("timeline-row-enter");
+
+    // Newly sent live message gets the animation class and keeps the same DOM node across SENDING -> SENT
+    const liveOwn = makeMsg({
+      localKey: "live-own",
+      id: null,
+      clientMsgId: "live-own",
+      senderId: ALICE_ID,
+      isOwn: true,
+      text: "Fresh send",
+      status: "SENDING",
+      createdAt: t(12),
+    });
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [older0, hist1, hist2, liveOwn],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    const liveRow = rowFor("live-own");
+    expect(liveRow).toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+
+    // Status update SENDING -> SENT reuses the exact same row element without restarting animation
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              older0,
+              hist1,
+              hist2,
+              { ...liveOwn, id: "server-live-own", status: "SENT" },
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(rowFor("live-own")).toBe(liveRow);
+    expect(rowFor("live-own")).toHaveClass("timeline-row-enter");
+  });
 });

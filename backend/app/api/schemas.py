@@ -5,6 +5,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.password_policy import check_password_policy
 from app.models.message import MessageStatus
 from app.models.message_version import VersionAction
 
@@ -28,8 +29,9 @@ class RegisterRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_and_default(self) -> Self:
-        if self.password.lower() == self.username.lower():
-            raise ValueError("Password cannot be equal to username")
+        policy_errors = check_password_policy(self.password, self.username)
+        if policy_errors:
+            raise ValueError("; ".join(policy_errors))
 
         if self.display_name is None:
             self.display_name = self.username

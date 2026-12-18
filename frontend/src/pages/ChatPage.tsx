@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { Avatar } from "../components/Avatar";
 import { ChatTimeline } from "../components/ChatTimeline";
 import { ConversationList } from "../components/ConversationList";
+import { Logo } from "../components/Logo";
 import { MessageComposer } from "../components/MessageComposer";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
@@ -98,6 +99,7 @@ export function ChatPage() {
 
         {!conversationId && (
           <div className="chat-welcome">
+            <Logo size={96} className="chat-welcome-logo" />
             <h2>Select a conversation</h2>
             <p>
               Choose a conversation from the list or search for a username to start chatting.

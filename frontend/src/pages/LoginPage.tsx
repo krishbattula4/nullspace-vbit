@@ -1,5 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
+import { AuthSwitch } from "../components/AuthSwitch";
+import { Logo } from "../components/Logo";
+import { PasswordInput } from "../components/PasswordInput";
 import { AuthError } from "../lib/auth";
 import {
   clearSessionRedirectState,
@@ -16,18 +19,12 @@ interface LoginErrors {
   form?: string;
 }
 
-const LAST_USERNAME_KEY = "nullspace.username";
-
-function getLastUsername(): string {
-  try { return window.localStorage.getItem(LAST_USERNAME_KEY) ?? ""; } catch { return ""; }
-}
-
 export function LoginPage() {
   const { login, authEndReason } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [username, setUsername] = useState(getLastUsername);
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [keepSignedIn, setKeepSignedIn] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
@@ -41,6 +38,14 @@ export function LoginPage() {
   const formError = retrySeconds > 0
     ? `Too many attempts. Try again in ${retrySeconds} seconds`
     : errors.form;
+
+  useEffect(() => {
+    try {
+      window.localStorage.removeItem("nullspace.username");
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   useEffect(() => {
     if (retrySeconds <= 0) return;
@@ -75,7 +80,6 @@ export function LoginPage() {
     try {
       await login(trimmedUsername, password, keepSignedIn);
       clearSessionRedirectState();
-      try { window.localStorage.setItem(LAST_USERNAME_KEY, trimmedUsername); } catch { /* ignore */ }
       navigate(postLoginDestination, { replace: true });
     } catch (err) {
       if (err instanceof AuthError && err.status === 429) {
@@ -95,8 +99,10 @@ export function LoginPage() {
   };
 
   return (
-    <section className="card auth-card">
-      <h1>Log in</h1>
+    <div className="auth-page">
+      <Logo size={64} className="auth-logo" />
+      <section className="card auth-card">
+        <h1>Log in</h1>
       <p className="muted">Sign in to continue to your encrypted conversations.</p>
 
       {sessionExpired && (
@@ -118,11 +124,13 @@ export function LoginPage() {
             id="login-username"
             name="username"
             type="text"
-            autoComplete="username"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={username}
             onChange={(e) => {
               setUsername(e.target.value);
-              try { window.localStorage.setItem(LAST_USERNAME_KEY, e.target.value); } catch { /* ignore */ }
               if (errors.username) setErrors((prev) => ({ ...prev, username: undefined }));
             }}
             aria-invalid={Boolean(errors.username)}
@@ -138,10 +146,9 @@ export function LoginPage() {
 
         <div className="form-group">
           <label htmlFor="login-password">Password</label>
-          <input
+          <PasswordInput
             id="login-password"
             name="password"
-            type={showPassword ? "text" : "password"}
             autoComplete="current-password"
             value={password}
             onChange={(e) => {
@@ -151,10 +158,9 @@ export function LoginPage() {
             aria-invalid={Boolean(errors.password)}
             aria-describedby={errors.password ? "login-password-error" : undefined}
             disabled={isSubmitting}
+            visible={showPassword}
+            onToggle={() => setShowPassword((visible) => !visible)}
           />
-          <button type="button" className="btn-password-toggle" aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword((visible) => !visible)}>
-            {showPassword ? "Hide" : "Show"}
-          </button>
           {errors.password && (
             <p id="login-password-error" className="field-error" role="alert">
               {errors.password}
@@ -179,9 +185,8 @@ export function LoginPage() {
         </button>
       </form>
 
-      <p className="muted auth-footer">
-        Need an account? <Link to="/register">Create one</Link>
-      </p>
-    </section>
+      <AuthSwitch lead="New to Nullspace?" label="Create your account" to="/register" />
+      </section>
+    </div>
   );
 }

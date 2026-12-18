@@ -149,8 +149,8 @@ export function SpikePage() {
               <pre
                 data-testid="alice-safety-number"
                 style={{
-                  background: "#1e1e1e",
-                  color: "#e0e0e0",
+                  background: "var(--hex-bg)",
+                  color: "var(--hex-text)",
                   padding: "0.75rem",
                   borderRadius: "6px",
                   fontFamily: "monospace",
@@ -165,8 +165,8 @@ export function SpikePage() {
               <pre
                 data-testid="bob-safety-number"
                 style={{
-                  background: "#1e1e1e",
-                  color: "#e0e0e0",
+                  background: "var(--hex-bg)",
+                  color: "var(--hex-text)",
                   padding: "0.75rem",
                   borderRadius: "6px",
                   fontFamily: "monospace",
@@ -181,7 +181,7 @@ export function SpikePage() {
                   data-testid="safety-number-status"
                   style={{
                     fontWeight: 700,
-                    color: persistentResult.safetyNumbersMatch ? "#4caf50" : "#f44336",
+                    color: persistentResult.safetyNumbersMatch ? "var(--green)" : "var(--red)",
                   }}
                 >
                   {persistentResult.safetyNumbersMatch ? "match" : "MISMATCH"}
@@ -209,7 +209,7 @@ export function SpikePage() {
               data-testid="key-change-decrypted-status"
               style={{
                 fontWeight: 700,
-                color: keyChangeResult.decryptedSuccess ? "#4caf50" : "#f44336",
+                color: keyChangeResult.decryptedSuccess ? "var(--green)" : "var(--red)",
               }}
             >
               {keyChangeResult.decryptedSuccess ? `Yes ("${keyChangeResult.aliceDecrypted}")` : "No"}
@@ -223,10 +223,10 @@ export function SpikePage() {
                 fontWeight: 700,
                 color:
                   keyChangeResult.stateLabelColour === "red"
-                    ? "#f44336"
+                    ? "var(--red)"
                     : keyChangeResult.stateLabelColour === "green"
-                    ? "#4caf50"
-                    : "#ff9800",
+                    ? "var(--green)"
+                    : "var(--amber)",
               }}
             >
               {keyChangeResult.stateLabelText}
@@ -245,8 +245,8 @@ export function SpikePage() {
               <pre
                 data-testid="safety-number-before"
                 style={{
-                  background: "#1e1e1e",
-                  color: "#e0e0e0",
+                  background: "var(--hex-bg)",
+                  color: "var(--hex-text)",
                   padding: "0.75rem",
                   borderRadius: "6px",
                   fontFamily: "monospace",
@@ -261,8 +261,8 @@ export function SpikePage() {
               <pre
                 data-testid="safety-number-after"
                 style={{
-                  background: "#1e1e1e",
-                  color: "#e0e0e0",
+                  background: "var(--hex-bg)",
+                  color: "var(--hex-text)",
                   padding: "0.75rem",
                   borderRadius: "6px",
                   fontFamily: "monospace",
@@ -277,7 +277,7 @@ export function SpikePage() {
                   data-testid="safety-numbers-differ-status"
                   style={{
                     fontWeight: 700,
-                    color: keyChangeResult.safetyNumbersDiffer ? "#4caf50" : "#f44336",
+                    color: keyChangeResult.safetyNumbersDiffer ? "var(--green)" : "var(--red)",
                   }}
                 >
                   {keyChangeResult.safetyNumbersDiffer ? "Yes (differ)" : "No (identical)"}

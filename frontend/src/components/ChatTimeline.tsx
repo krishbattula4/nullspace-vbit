@@ -132,6 +132,17 @@ export function ChatTimeline({
   const isNearBottomRef = useRef(true);
   const prevLastKeyRef = useRef<string | null>(null);
   const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null);
+  const committedRef = useRef<{
+    convId: string;
+    seeded: boolean;
+    keys: Set<string>;
+    animated: Set<string>;
+  }>({
+    convId: conversationId,
+    seeded: false,
+    keys: new Set(),
+    animated: new Set(),
+  });
   const [hasNewMessages, setHasNewMessages] = useState(false);
 
   // Reset scroll tracking cleanly when switching conversations.
@@ -156,6 +167,44 @@ export function ChatTimeline({
     }
     void loadOlderMessages(conversationId);
   };
+
+  useLayoutEffect(() => {
+    const committed = committedRef.current;
+    if (committed.convId !== conversationId) {
+      committed.convId = conversationId;
+      committed.seeded = false;
+      committed.keys = new Set();
+      committed.animated = new Set();
+    }
+
+    if (!committed.seeded) {
+      for (const m of sortedMessages) {
+        committed.keys.add(m.localKey);
+      }
+      if (!timeline.isLoadingInitial) {
+        committed.seeded = true;
+      }
+    } else {
+      const isPrependedBatch =
+        sortedMessages.length > 0 &&
+        committed.keys.size > 0 &&
+        !committed.keys.has(sortedMessages[0].localKey);
+      const allowNewAnimation =
+        !timeline.isLoadingInitial &&
+        !timeline.isLoadingOlder &&
+        !isPrependedBatch &&
+        pendingScrollRestoreRef.current === null;
+
+      for (const m of sortedMessages) {
+        if (!committed.keys.has(m.localKey)) {
+          committed.keys.add(m.localKey);
+          if (allowNewAnimation) {
+            committed.animated.add(m.localKey);
+          }
+        }
+      }
+    }
+  }, [conversationId, sortedMessages, timeline.isLoadingInitial, timeline.isLoadingOlder]);
 
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
@@ -232,6 +281,22 @@ export function ChatTimeline({
   const isInitialError = Boolean(timeline.error) && sortedMessages.length === 0;
   const isEmpty = !isInitialLoading && !isInitialError && sortedMessages.length === 0;
   const isConnected = connectionStatus === "authenticated";
+
+  const committed = committedRef.current;
+  const sameConv = committed.convId === conversationId;
+  const isPrependedRender =
+    sameConv &&
+    committed.seeded &&
+    sortedMessages.length > 0 &&
+    committed.keys.size > 0 &&
+    !committed.keys.has(sortedMessages[0].localKey);
+  const canAnimateNewRender =
+    sameConv &&
+    committed.seeded &&
+    !timeline.isLoadingInitial &&
+    !timeline.isLoadingOlder &&
+    !isPrependedRender &&
+    pendingScrollRestoreRef.current === null;
 
   return (
     <div className="timeline-root">
@@ -336,6 +401,10 @@ export function ChatTimeline({
               const isSending = msg.status === "SENDING";
               const showMeta = isGroupEnd || isSending || isFailed;
               const timeLabel = formatMessageTime(msg.createdAt);
+              const isEntering =
+                sameConv &&
+                (committed.animated.has(msg.localKey) ||
+                  (canAnimateNewRender && !committed.keys.has(msg.localKey)));
 
               return (
                 <div key={msg.localKey} data-message-key={msg.localKey}>
@@ -350,7 +419,7 @@ export function ChatTimeline({
                   )}
 
                   <div
-                    className={`timeline-row ${msg.isOwn ? "timeline-row-own" : "timeline-row-peer"}${isGroupStart ? " timeline-row-group-start" : ""}`}
+                    className={`timeline-row ${msg.isOwn ? "timeline-row-own" : "timeline-row-peer"}${isGroupStart ? " timeline-row-group-start" : ""}${isEntering ? " timeline-row-enter" : ""}`}
                     data-group-start={isGroupStart ? "true" : "false"}
                     data-group-end={isGroupEnd ? "true" : "false"}
                   >

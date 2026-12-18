@@ -10,6 +10,12 @@ import "./styles.css";
 
 applyTheme(getSavedTheme());
 
+try {
+  window.localStorage.removeItem("nullspace.username");
+} catch {
+  /* ignore */
+}
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ThemeProvider>
