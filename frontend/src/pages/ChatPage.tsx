@@ -10,6 +10,7 @@ import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
 import { HeaderBadge } from "../verify/HeaderBadge";
 import { KeyChangedBanner } from "../verify/KeyChangedBanner";
+import { VerifyNudge } from "../verify/VerifyNudge";
 import "./chat.css";
 
 function getConnectionBadge(status: ConnectionStatus): {
@@ -38,6 +39,7 @@ export function ChatPage() {
     conversationsError,
     connectionStatus,
     keysStatus,
+    session,
     peerTrustStates,
     peerKeyChangeTokens,
     timelines,
@@ -45,6 +47,7 @@ export function ChatPage() {
     refreshConversations,
   } = useMessaging();
   const [dismissedKeyChanges, setDismissedKeyChanges] = useState<Record<string, string>>({});
+  const [messageCount, setMessageCount] = useState<number | null>(null);
 
   useEffect(() => {
     setActiveConversation(conversationId ?? null);
@@ -62,12 +65,40 @@ export function ChatPage() {
   );
 
   const activeTimeline = conversationId ? timelines[conversationId] : undefined;
+  const activeTimelineCount = activeTimeline?.messages.length ?? 0;
+  const lastTimelineMsg =
+    activeTimelineCount > 0 ? activeTimeline!.messages[activeTimelineCount - 1] : undefined;
+  const timelineCountKey = `${activeTimelineCount}:${lastTimelineMsg?.id ?? ""}:${lastTimelineMsg?.status ?? ""}`;
   const connectionBadge = getConnectionBadge(connectionStatus);
   const missingLocalKeys = keysStatus === "missing_local_keys";
   const activePeerId = activeConversation?.peer.user_id ?? null;
-  const activeTrustState: VerificationState = activePeerId
-    ? (peerTrustStates?.[activePeerId] ?? "UNVERIFIED")
-    : "UNVERIFIED";
+  const rawActiveTrustState: VerificationState | undefined = activePeerId
+    ? peerTrustStates?.[activePeerId]
+    : undefined;
+  const activeTrustState: VerificationState = rawActiveTrustState ?? "UNVERIFIED";
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!conversationId || !session?.messageStore?.countMessages) {
+      setMessageCount(null);
+      return;
+    }
+    void session.messageStore
+      .countMessages(conversationId)
+      .then((count) => {
+        if (!cancelled) {
+          setMessageCount(count);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMessageCount(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, conversationId, timelineCountKey]);
   const activeKeyChangeToken = activePeerId
     ? (peerKeyChangeTokens?.[activePeerId] ?? "key_changed")
     : "key_changed";
@@ -180,6 +211,13 @@ export function ChatPage() {
             <ChatTimeline
               conversationId={activeConversation.id}
               peer={activeConversation.peer}
+            />
+            <VerifyNudge
+              userId={session?.userId ?? null}
+              conversationId={activeConversation.id}
+              trustState={rawActiveTrustState}
+              messageCount={messageCount}
+              disabled={missingLocalKeys}
             />
             <MessageComposer
               conversationId={activeConversation.id}
