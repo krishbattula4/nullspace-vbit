@@ -7,26 +7,44 @@ import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AuditPage } from "./pages/AuditPage";
-import { SpikePage } from "./pages/SpikePage";
 import { VerificationScreen } from "./verify/VerificationScreen";
+
+const LazySpikePage = import.meta.env.DEV
+  ? lazy(() => import("./pages/SpikePage").then((m) => ({ default: m.SpikePage })))
+  : null;
 
 const LazyVerifyDemoPage = import.meta.env.DEV
   ? lazy(() => import("./verify/VerifyDemoPage").then((m) => ({ default: m.VerifyDemoPage })))
   : null;
 
-const devRoutes: RouteObject[] =
-  import.meta.env.DEV && LazyVerifyDemoPage
-    ? [
-        {
-          path: "/verify-demo",
-          element: (
-            <Suspense fallback={<p className="muted">Loading verification demo...</p>}>
-              <LazyVerifyDemoPage />
-            </Suspense>
-          ),
-        },
-      ]
-    : [];
+const devRoutes: RouteObject[] = import.meta.env.DEV
+  ? [
+      ...(LazySpikePage
+        ? [
+            {
+              path: "/spike",
+              element: (
+                <Suspense fallback={<p className="muted">Loading spike...</p>}>
+                  <LazySpikePage />
+                </Suspense>
+              ),
+            },
+          ]
+        : []),
+      ...(LazyVerifyDemoPage
+        ? [
+            {
+              path: "/verify-demo",
+              element: (
+                <Suspense fallback={<p className="muted">Loading verification demo...</p>}>
+                  <LazyVerifyDemoPage />
+                </Suspense>
+              ),
+            },
+          ]
+        : []),
+    ]
+  : [];
 
 export const routes: RouteObject[] = [
   { path: "/", element: <IntroPage /> },
@@ -44,7 +62,6 @@ export const routes: RouteObject[] = [
           { path: "/audit", element: <AuditPage /> },
         ],
       },
-      { path: "/spike", element: <SpikePage /> },
       ...devRoutes,
     ],
   },

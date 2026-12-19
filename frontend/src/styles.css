@@ -964,6 +964,22 @@ h3 {
   text-align: center;
 }
 
+.intro-status {
+  margin: 0;
+  min-height: 2.8em;
+  max-width: 22rem;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  color: var(--muted);
+  text-align: center;
+  opacity: 0;
+  transition: opacity 260ms ease;
+}
+
+.intro-status--visible {
+  opacity: 1;
+}
+
 @keyframes introLogoIn {
   from {
     opacity: 0;
@@ -1000,6 +1016,7 @@ h3 {
 
 @media (prefers-reduced-motion: reduce) {
   .intro-stage,
+  .intro-status,
   .intro-animated .intro-mark,
   .intro-animated .intro-wordmark,
   .intro-animated.intro-fading .intro-stage {

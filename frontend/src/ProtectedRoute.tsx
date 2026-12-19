@@ -2,15 +2,19 @@ import type { ReactNode } from "react";
 import { Navigate, Outlet, useLocation } from "react-router-dom";
 import { getRefreshToken } from "./lib/auth";
 import { useAuth } from "./lib/AuthContext";
+import { SLOW_LOADING_MESSAGE, useSlowLoadingMessage } from "./lib/useSlowLoadingMessage";
 
 export function ProtectedRoute({ children }: { children?: ReactNode }) {
   const { isAuthenticated, isLoading, isOffline, authEndReason } = useAuth();
   const location = useLocation();
+  const slowMessage = useSlowLoadingMessage(isLoading);
 
   if (isLoading) {
     return (
       <section className="card" aria-busy="true">
-        <p className="muted">Restoring session...</p>
+        <p className="muted" role="status" aria-live="polite">
+          {slowMessage ?? SLOW_LOADING_MESSAGE}
+        </p>
       </section>
     );
   }

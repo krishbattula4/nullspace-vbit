@@ -11,6 +11,9 @@ import {
   prefersReducedMotion,
   resolveIntroDestination,
 } from "../lib/introState";
+import { useSlowLoadingMessage } from "../lib/useSlowLoadingMessage";
+
+const INTRO_FADE_OUT_MS = INTRO_DURATION_MS - INTRO_FADE_OUT_START_MS;
 
 export function IntroPage() {
   const { isAuthenticated, isLoading } = useAuth();
@@ -19,14 +22,18 @@ export function IntroPage() {
   const [alreadySeen] = useState<boolean>(() => hasSeenIntroInSession());
   const [reducedMotion] = useState<boolean>(() => prefersReducedMotion());
   const [isFading, setIsFading] = useState(false);
-  const [readyToLeave, setReadyToLeave] = useState(false);
+  const [delayElapsed, setDelayElapsed] = useState(false);
+  const [skipRequested, setSkipRequested] = useState(false);
 
+  const slowMessage = useSlowLoadingMessage(isLoading);
   const destination = resolveIntroDestination(isAuthenticated);
   const destinationRef = useRef(destination);
   destinationRef.current = destination;
   const isLoadingRef = useRef(isLoading);
   isLoadingRef.current = isLoading;
   const hasNavigatedRef = useRef(false);
+  const fadeAlreadyStartedOnWaitEndRef = useRef(false);
+  const fadeCompletedBeforeWaitEndRef = useRef(false);
 
   const commitNavigation = useCallback(() => {
     if (hasNavigatedRef.current) return;
@@ -37,7 +44,7 @@ export function IntroPage() {
 
   const triggerSkip = useCallback(() => {
     if (alreadySeen || hasNavigatedRef.current) return;
-    setReadyToLeave(true);
+    setSkipRequested(true);
     if (!isLoadingRef.current) {
       commitNavigation();
     }
@@ -62,12 +69,15 @@ export function IntroPage() {
     const fadeTimer = reducedMotion
       ? undefined
       : window.setTimeout(() => {
+          if (!isLoadingRef.current) {
+            fadeCompletedBeforeWaitEndRef.current = true;
+          }
           setIsFading(true);
         }, INTRO_FADE_OUT_START_MS);
 
     const doneTimer = window.setTimeout(
       () => {
-        setReadyToLeave(true);
+        setDelayElapsed(true);
       },
       reducedMotion ? INTRO_REDUCED_DURATION_MS : INTRO_DURATION_MS,
     );
@@ -83,11 +93,27 @@ export function IntroPage() {
   }, [alreadySeen, reducedMotion, triggerSkip]);
 
   useEffect(() => {
-    if (alreadySeen) return;
-    if (readyToLeave && !isLoading) {
+    if (alreadySeen || isLoading) return;
+    if (skipRequested) {
       commitNavigation();
+      return;
     }
-  }, [alreadySeen, readyToLeave, isLoading, commitNavigation]);
+    if (!delayElapsed) return;
+    if (reducedMotion || fadeCompletedBeforeWaitEndRef.current) {
+      commitNavigation();
+      return;
+    }
+    if (fadeAlreadyStartedOnWaitEndRef.current) return;
+    fadeAlreadyStartedOnWaitEndRef.current = true;
+    setIsFading(true);
+    const timer = window.setTimeout(() => {
+      commitNavigation();
+    }, INTRO_FADE_OUT_MS);
+    return () => {
+      window.clearTimeout(timer);
+      fadeAlreadyStartedOnWaitEndRef.current = false;
+    };
+  }, [alreadySeen, delayElapsed, isLoading, reducedMotion, skipRequested, commitNavigation]);
 
   if (alreadySeen) {
     if (!isLoading) {
@@ -98,7 +124,15 @@ export function IntroPage() {
         className="intro-screen intro-screen--blank"
         aria-label="Nullspace"
         aria-busy="true"
-      />
+      >
+        <p
+          className={`intro-status${slowMessage ? " intro-status--visible" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {slowMessage ?? ""}
+        </p>
+      </main>
     );
   }
 
@@ -123,6 +157,13 @@ export function IntroPage() {
         <h1 className="logo-wordmark intro-wordmark" aria-live="polite">
           nullspace
         </h1>
+        <p
+          className={`intro-status${slowMessage ? " intro-status--visible" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {slowMessage ?? ""}
+        </p>
       </div>
     </main>
   );

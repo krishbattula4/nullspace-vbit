@@ -557,7 +557,7 @@ describe("ChatPage", () => {
       });
 
       expect(await screen.findByText("Earlier history")).toBeInTheDocument();
-      expect(screen.getByText("Connected")).toBeInTheDocument();
+      expect(document.querySelector(".chat-status-pill")).not.toBeInTheDocument();
 
       const textarea = screen.getByLabelText("Message Bob Builder");
       await user.type(textarea, "Hello live chat!{Enter}");
@@ -741,5 +741,53 @@ describe("ChatPage", () => {
 
     document.documentElement.removeAttribute("data-theme");
     localStorage.removeItem(THEME_STORAGE_KEY);
+  });
+
+  it("hides connection pill when authenticated and shows friendly pills otherwise", () => {
+    const spy = vi.spyOn(useMessagingModule, "useMessaging");
+    const statuses: Array<{
+      status: MessagingContextValue["connectionStatus"];
+      expected: string | null;
+      cls?: string;
+    }> = [
+      { status: "authenticated", expected: null },
+      { status: "connecting", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "authenticating", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "reconnecting", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "disconnected", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "auth_failed", expected: "Please log in again", cls: "chat-status-error" },
+    ];
+
+    let rerenderFn: ((ui: React.ReactElement) => void) | null = null;
+    for (const entry of statuses) {
+      spy.mockReturnValue(
+        makeMessagingValue({
+          connectionStatus: entry.status,
+        }),
+      );
+      const tree = (
+        <MemoryRouter initialEntries={[`/chat/${CONV_BOB}`]}>
+          <Routes>
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/chat/:conversationId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>
+      );
+      if (!rerenderFn) {
+        rerenderFn = render(tree).rerender;
+      } else {
+        rerenderFn(tree);
+      }
+
+      const pill = document.querySelector(".chat-status-pill");
+      if (entry.expected === null) {
+        expect(pill).not.toBeInTheDocument();
+      } else {
+        expect(pill).toBeInTheDocument();
+        expect(pill).toHaveAttribute("role", "status");
+        expect(pill).toHaveTextContent(entry.expected);
+        expect(pill).toHaveClass(entry.cls!);
+      }
+    }
   });
 });

@@ -11,9 +11,16 @@ import { AuthProvider, useAuth, type AuthContextValue } from "../lib/AuthContext
 import {
   HAS_VISITED_STORAGE_KEY,
   INTRO_DURATION_MS,
+  INTRO_FADE_OUT_START_MS,
   INTRO_REDUCED_DURATION_MS,
   INTRO_SEEN_SESSION_KEY,
 } from "../lib/introState";
+import {
+  SLOW_LOADING_HINT_MS,
+  SLOW_LOADING_MESSAGE,
+  VERY_SLOW_LOADING_HINT_MS,
+  VERY_SLOW_LOADING_MESSAGE,
+} from "../lib/useSlowLoadingMessage";
 import { ThemeProvider } from "../lib/ThemeContext";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
@@ -240,7 +247,75 @@ describe("IntroPage and visitor state", () => {
         }),
       );
     });
+    expect(screen.getByRole("main", { name: "Nullspace" })).toHaveClass("intro-fading");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INTRO_DURATION_MS - INTRO_FADE_OUT_START_MS);
+    });
     expect(testRouter.state.location.pathname).toBe("/chat");
+  });
+
+  it("shows quiet slow-server lines at 4s and 15s and fades out normally once auth finishes", async () => {
+    const { testRouter, updateAuth } = renderMockedIntroRoutes(
+      ["/"],
+      makeAuthValue({ isLoading: true }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SLOW_LOADING_HINT_MS - 1);
+    });
+    expect(screen.queryByText(SLOW_LOADING_MESSAGE)).not.toBeInTheDocument();
+    expect(testRouter.state.location.pathname).toBe("/");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText(SLOW_LOADING_MESSAGE)).toBeInTheDocument();
+    expect(testRouter.state.location.pathname).toBe("/");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(VERY_SLOW_LOADING_HINT_MS - SLOW_LOADING_HINT_MS - 1);
+    });
+    expect(screen.getByText(SLOW_LOADING_MESSAGE)).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText(VERY_SLOW_LOADING_MESSAGE)).toBeInTheDocument();
+    expect(testRouter.state.location.pathname).toBe("/");
+
+    await act(async () => {
+      updateAuth(
+        makeAuthValue({
+          isLoading: false,
+          isAuthenticated: true,
+          user: {
+            user_id: "user-1",
+            username: "alice",
+            display_name: "Alice",
+            created_at: "2026-12-01T00:00:00Z",
+          },
+        }),
+      );
+    });
+    expect(screen.getByRole("main", { name: "Nullspace" })).toHaveClass("intro-fading");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INTRO_DURATION_MS - INTRO_FADE_OUT_START_MS);
+    });
+    expect(testRouter.state.location.pathname).toBe("/chat");
+  });
+
+  it("does not register /spike when import.meta.env.DEV is false", async () => {
+    vi.stubEnv("DEV", false);
+    vi.resetModules();
+    const prodRouterModule = await import("../router");
+    const allPaths = prodRouterModule.routes.flatMap((r) => [
+      r.path,
+      ...(r.children ?? []).map((c) => c.path),
+    ]);
+    expect(allPaths).not.toContain("/spike");
+    expect(allPaths).not.toContain("/verify-demo");
   });
 
   it("skips immediately on click, touch, or key press without trapping focus", async () => {

@@ -1,17 +1,7 @@
 import { Link, Outlet, useNavigate } from "react-router-dom";
 import { Logo } from "./components/Logo";
-import { useBackendHealth } from "./lib/api";
 import { useAuth } from "./lib/AuthContext";
 import { useTheme } from "./lib/ThemeContext";
-
-function DevBackendHealth() {
-  const health = useBackendHealth();
-  return (
-    <span className={`health health-${health.state}`} title={health.detail}>
-      backend: {health.state}
-    </span>
-  );
-}
 
 function ThemeIcon({ theme }: { theme: "light" | "dark" }) {
   if (theme === "dark") {
@@ -53,7 +43,6 @@ export function AppShell() {
   const { user, isOffline, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
-  const isDev = import.meta.env.DEV;
 
   const handleLogout = async () => {
     await logout();
@@ -70,8 +59,7 @@ export function AppShell() {
           {user ? (
             <>
               <Link to="/chat">Chat</Link>
-              <Link to="/audit">Server audit</Link>
-              {isDev && <Link to="/spike">Spike</Link>}
+              <Link to="/audit">Privacy audit</Link>
               <span className="user-badge" data-testid="authenticated-username">
                 {user.username}
               </span>
@@ -83,7 +71,6 @@ export function AppShell() {
             <>
               <Link to="/login">Login</Link>
               <Link to="/register">Register</Link>
-              {isDev && <Link to="/spike">Spike</Link>}
             </>
           )}
         </nav>
@@ -96,7 +83,6 @@ export function AppShell() {
         >
           <ThemeIcon theme={theme} />
         </button>
-        {isDev && <DevBackendHealth />}
       </header>
       {isOffline && (
         <div className="offline-banner" role="status">

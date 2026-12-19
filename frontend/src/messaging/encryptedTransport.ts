@@ -175,7 +175,7 @@ function mapEncryptOrSendFailure(err: unknown): FailedSendReason {
     }
     return {
       errorCode: "bundle_fetch_failed",
-      errorMessage: "Unable to fetch recipient encryption keys. Please try again.",
+      errorMessage: "Couldn't reach this person's secure keys. Check your connection and try again.",
     };
   }
   if (err instanceof MessagePayloadError) {

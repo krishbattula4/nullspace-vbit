@@ -15,21 +15,18 @@ import "./chat.css";
 function getConnectionBadge(status: ConnectionStatus): {
   label: string;
   className: string;
-} {
+} | null {
   switch (status) {
     case "authenticated":
-      return { label: "Connected", className: "chat-status-pill chat-status-ok" };
+      return null;
     case "connecting":
-      return { label: "Connecting...", className: "chat-status-pill chat-status-warn" };
     case "authenticating":
-      return { label: "Authenticating...", className: "chat-status-pill chat-status-warn" };
     case "reconnecting":
-      return { label: "Reconnecting...", className: "chat-status-pill chat-status-warn" };
-    case "auth_failed":
-      return { label: "Session expired", className: "chat-status-pill chat-status-error" };
     case "disconnected":
     default:
-      return { label: "Disconnected", className: "chat-status-pill chat-status-warn" };
+      return { label: "Reconnecting\u2026", className: "chat-status-pill chat-status-warn" };
+    case "auth_failed":
+      return { label: "Please log in again", className: "chat-status-pill chat-status-error" };
   }
 }
 
@@ -151,9 +148,11 @@ export function ChatPage() {
                   to={`/chat/${encodeURIComponent(activeConversation.id)}/verify`}
                   peerName={activeConversation.peer.display_name}
                 />
-                <span className={connectionBadge.className} role="status" aria-live="polite">
-                  {connectionBadge.label}
-                </span>
+                {connectionBadge && (
+                  <span className={connectionBadge.className} role="status" aria-live="polite">
+                    {connectionBadge.label}
+                  </span>
+                )}
               </div>
             </header>
 
@@ -194,9 +193,11 @@ export function ChatPage() {
               <div className="chat-header-peer">
                 <h2 className="chat-header-name">Conversation</h2>
               </div>
-              <span className={connectionBadge.className} role="status" aria-live="polite">
-                {connectionBadge.label}
-              </span>
+              {connectionBadge && (
+                <span className={connectionBadge.className} role="status" aria-live="polite">
+                  {connectionBadge.label}
+                </span>
+              )}
             </header>
 
             {isLoadingMissingConversation && (
