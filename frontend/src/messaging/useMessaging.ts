@@ -36,6 +36,7 @@ export interface MessagingContextValue {
   continueWithNewKey: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;
   setDraft: (conversationId: string, text: string) => void;
   markConversationRead: (conversationId: string) => void;
+  reloadSession?: () => void;
 }
 
 export const MessagingContext = createContext<MessagingContextValue | null>(null);

@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import {
+  dismissBackupReminderForSession,
+  hasBackedUpKeys,
+  isBackupReminderDismissed,
+} from "../lib/backupState";
 import {
   ChatApiError,
   createChatApi,
@@ -74,11 +79,19 @@ export function ConversationList({
     conversationsLoading,
     conversationsError,
     activeConversationId,
+    keysStatus,
     peerTrustStates,
     refreshConversations,
     startConversation,
   } = useMessaging();
   const navigate = useNavigate();
+  const [reminderDismissed, setReminderDismissed] = useState<boolean>(() =>
+    isBackupReminderDismissed(),
+  );
+  const backedUp = hasBackedUpKeys();
+  const hasLocalKeys =
+    keysStatus === "ok" || keysStatus === "skipped" || keysStatus === "failed";
+  const showBackupReminder = hasLocalKeys && !backedUp && !reminderDismissed;
 
   const [searchQuery, setSearchQuery] = useState("");
   const [userResults, setUserResults] = useState<ChatPeer[]>([]);
@@ -412,6 +425,28 @@ export function ConversationList({
           </div>
         )}
       </div>
+
+      {showBackupReminder && (
+        <div className="conv-backup-reminder" role="region" aria-label="Backup reminder">
+          <p className="conv-backup-reminder-text">
+            Back up your keys so you never lose your messages.{" "}
+            <Link to="/backup" className="conv-backup-reminder-link">
+              Back up now
+            </Link>
+          </p>
+          <button
+            type="button"
+            className="conv-backup-dismiss-btn"
+            aria-label="Dismiss backup reminder"
+            onClick={() => {
+              dismissBackupReminderForSession();
+              setReminderDismissed(true);
+            }}
+          >
+            &times;
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

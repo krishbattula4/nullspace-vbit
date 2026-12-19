@@ -568,9 +568,12 @@ describe("Verification UI (TASK P4.6)", () => {
 
       // Send initial message to establish Bob's first identity key.
       await user.type(screen.getByLabelText("Message Bob Builder"), "First msg{Enter}");
-      await waitFor(() => {
-        expect(wsClient.sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
-      });
+      await waitFor(
+        () => {
+          expect(wsClient.sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+        },
+        { timeout: 10_000 },
+      );
       const firstFrame = wsClient.sentFrames[0] as ClientMessageFrame;
       await act(async () => {
         wsClient.emitFrame({

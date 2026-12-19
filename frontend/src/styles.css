@@ -1014,6 +1014,51 @@ h3 {
   opacity: 0;
 }
 
+.backup-card {
+  max-width: 480px;
+}
+
+.backup-intro,
+.backup-snapshot-note {
+  margin: 0.4rem 0 0;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.backup-snapshot-note {
+  font-style: italic;
+}
+
+.backup-last-status {
+  margin: 0.85rem 0 0;
+  padding: 0.55rem 0.8rem;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.backup-success-msg {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  background: var(--green-surface);
+  border: 1px solid var(--green-border);
+  color: var(--green);
+  font-size: 0.9rem;
+}
+
+.backup-result-msg:focus,
+.backup-result-msg:focus-visible {
+  outline: none;
+}
+
+.backup-file-input {
+  padding: 0.55rem 0.7rem;
+  cursor: pointer;
+}
+
 .state-screen {
   min-height: 100vh;
   min-height: 100dvh;
