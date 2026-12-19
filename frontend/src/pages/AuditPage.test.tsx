@@ -231,7 +231,7 @@ describe("AuditPage", () => {
 
     render(<AuditPage />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/unable to load server audit/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't load the privacy audit/i);
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
     expect(await screen.findByText("alice_demo")).toBeInTheDocument();
@@ -280,7 +280,7 @@ describe("AuditPage", () => {
 
     render(<AuditPage />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/unable to load server audit/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't load the privacy audit/i);
   });
 
   it("copies the full ungrouped hex string on Copy sample and shows Copied", async () => {
