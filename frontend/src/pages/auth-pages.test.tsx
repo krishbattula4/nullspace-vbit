@@ -1003,12 +1003,15 @@ describe("Authentication pages and protected routing", () => {
       expect(screen.queryByRole("heading", { name: "Chat" })).not.toBeInTheDocument();
     });
 
-    it("keeps /spike public for anonymous users", async () => {
-      stubHealthOnlyFetch();
-      const { getPathname } = renderApp(["/spike"]);
-
-      expect(await screen.findByRole("heading", { name: "Signal Protocol Spike" })).toBeInTheDocument();
-      expect(getPathname()).toBe("/spike");
+    it("keeps /spike unregistered outside DEV", async () => {
+      vi.stubEnv("DEV", false);
+      vi.resetModules();
+      const prodRouterModule = await import("../router");
+      const allPaths = prodRouterModule.routes.flatMap((r) => [
+        r.path,
+        ...(r.children ?? []).map((c) => c.path),
+      ]);
+      expect(allPaths).not.toContain("/spike");
     });
 
     it("restores authenticated session on startup with a single refresh even in StrictMode and grants access to protected routes", async () => {
@@ -1074,7 +1077,7 @@ describe("Authentication pages and protected routing", () => {
 
       const { getPathname } = renderApp(["/chat"]);
 
-      expect(screen.getByText("Restoring session...")).toBeInTheDocument();
+      expect(screen.getByText("Getting things ready\u2026")).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Chat" })).not.toBeInTheDocument();
 
       refreshDeferred.resolve(jsonResponse({ detail: "token_expired" }, 401));
@@ -2108,7 +2111,7 @@ describe("Authentication pages and protected routing", () => {
       expect(document.documentElement).toHaveAttribute("data-theme", "dark");
     });
 
-    it("renders the Nullspace keyhole logo in the header and hides Spike and health badge outside DEV", async () => {
+    it("renders the Nullspace keyhole logo in the header and hides Spike and health badge in both DEV and production", async () => {
       stubHealthOnlyFetch();
       vi.stubEnv("DEV", true);
       renderApp(["/login"]);
@@ -2118,8 +2121,8 @@ describe("Authentication pages and protected routing", () => {
       expect(brandLink).toHaveAttribute("href", "/chat");
       expect(brandLink.querySelector("svg")).toBeInTheDocument();
       expect(screen.getByText("nullspace")).toBeInTheDocument();
-      expect(screen.getByRole("link", { name: "Spike" })).toBeInTheDocument();
-      expect(await screen.findByText(/^backend:/i)).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Spike" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/^backend:/i)).not.toBeInTheDocument();
 
       cleanup();
       vi.stubEnv("DEV", false);
@@ -2406,7 +2409,7 @@ describe("Authentication pages and protected routing", () => {
       );
 
       // Navigate to /audit and back to /chat/conv-1
-      await user.click(screen.getByRole("link", { name: "Server audit" }));
+      await user.click(screen.getByRole("link", { name: "Privacy audit" }));
       expect(mount1.getPathname()).toBe("/audit");
       await user.click(screen.getByRole("link", { name: "Chat" }));
       await user.click(await screen.findByText("Charlie"));

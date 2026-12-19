@@ -345,7 +345,7 @@ describe("AuditPage", () => {
     expect(screen.queryByText("On your device it reads:")).not.toBeInTheDocument();
   });
 
-  it("redirects /audit to /login when logged out and shows Server audit nav link when logged in", async () => {
+  it("redirects /audit to /login when logged out and shows Privacy audit nav link when logged in", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/health")) {
@@ -386,9 +386,9 @@ describe("AuditPage", () => {
     await waitFor(() => {
       expect(screen.getByTestId("current-pathname")).toHaveTextContent("/login");
     });
-    expect(screen.queryByRole("link", { name: "Server audit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Privacy audit" })).not.toBeInTheDocument();
 
-    // 2. Logged in -> /audit renders AuditPage and shows "Server audit" link
+    // 2. Logged in -> /audit renders AuditPage and shows "Privacy audit" link
     cleanup();
     sessionStorage.setItem(authModule.REFRESH_TOKEN_STORAGE_KEY, "initial-refresh");
     render(
@@ -402,7 +402,7 @@ describe("AuditPage", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "What the server knows about you" }),
     ).toBeInTheDocument();
-    const auditLink = screen.getByRole("link", { name: "Server audit" });
+    const auditLink = screen.getByRole("link", { name: "Privacy audit" });
     expect(auditLink).toHaveAttribute("href", "/audit");
   });
 
