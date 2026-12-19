@@ -1,7 +1,8 @@
 import { lazy, Suspense } from "react";
-import { createBrowserRouter, Navigate, type RouteObject } from "react-router-dom";
+import { createBrowserRouter, type RouteObject } from "react-router-dom";
 import { AppShell } from "./AppShell";
 import { ProtectedRoute } from "./ProtectedRoute";
+import { IntroPage } from "./pages/IntroPage";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
@@ -28,10 +29,10 @@ const devRoutes: RouteObject[] =
     : [];
 
 export const routes: RouteObject[] = [
+  { path: "/", element: <IntroPage /> },
   {
     element: <AppShell />,
     children: [
-      { path: "/", element: <Navigate to="/chat" replace /> },
       { path: "/login", element: <LoginPage /> },
       { path: "/register", element: <RegisterPage /> },
       {
