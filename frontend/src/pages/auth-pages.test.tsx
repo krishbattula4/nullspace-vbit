@@ -207,7 +207,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      const usernameInput = screen.getByLabelText("Username");
+      const usernameInput = await screen.findByLabelText("Username");
       await user.type(usernameInput, "ab");
       // Helper stays in non-error style while still focused/typing.
       expect(
@@ -232,7 +232,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       expect(usernameInput).toHaveAttribute("maxLength", "32");
       await user.type(usernameInput, "a".repeat(35));
 
@@ -244,7 +244,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       expect(
         screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p"),
       ).toHaveClass("field-helper");
@@ -271,7 +271,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       await user.type(usernameInput, "123alice");
       expect(usernameInput.value).toBe("123alice");
       expect(
@@ -284,7 +284,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), "Short#123");
       await user.type(screen.getByLabelText("Confirm password"), "Short#123");
       await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -299,6 +299,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
+      await screen.findByLabelText("Username");
       const checklist = document.getElementById("register-password-checklist")!;
       const getItems = () => Array.from(checklist.querySelectorAll("li"));
       expect(getItems()).toHaveLength(5);
@@ -389,7 +390,7 @@ describe("Authentication pages and protected routing", () => {
       expect(tooManyBytes.length).toBeLessThan(72);
       expect(new TextEncoder().encode(tooManyBytes).length).toBe(76);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), tooManyBytes);
       expect(screen.getByText("Password is too long (72 bytes maximum)")).toBeInTheDocument();
 
@@ -405,7 +406,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_12345");
+      await user.type(await screen.findByLabelText("Username"), "alice_12345");
       await user.type(screen.getByLabelText("Password"), "Alice_12345");
       await user.type(screen.getByLabelText("Confirm password"), "Alice_12345");
       await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -442,7 +443,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
       await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
       await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -458,7 +459,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      const passwordInput = screen.getByLabelText("Password") as HTMLInputElement;
+      const passwordInput = (await screen.findByLabelText("Password")) as HTMLInputElement;
       const confirmInput = screen.getByLabelText("Confirm password") as HTMLInputElement;
       await user.type(passwordInput, "secret_pass_123");
       await user.type(confirmInput, "secret_pass_123");
@@ -494,7 +495,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
       const confirmInput = screen.getByLabelText("Confirm password");
       await user.type(confirmInput, "Different-Pass#2026");
@@ -557,7 +558,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
       await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
 
@@ -623,7 +624,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -664,7 +665,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/login"]);
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       await user.type(usernameInput, "alice");
       await user.type(screen.getByLabelText("Password"), "wrong_password");
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -703,7 +704,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      const usernameInput = screen.getByLabelText("Username");
+      const usernameInput = await screen.findByLabelText("Username");
       const passwordInput = screen.getByLabelText("Password");
       const keepSignedInCheckbox = screen.getByLabelText("Keep me signed in") as HTMLInputElement;
 
@@ -737,7 +738,7 @@ describe("Authentication pages and protected routing", () => {
       vi.stubGlobal("fetch", fetchMock);
       const user = userEvent.setup();
       renderApp(["/login"]);
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "bad-password");
       await user.click(screen.getByRole("button", { name: "Log in" }));
       expect(await screen.findByText("Too many attempts. Try again in 9 seconds")).toBeInTheDocument();
@@ -828,10 +829,10 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       expect(document.getElementById("register-password-checklist")).toBeNull();
       expect(screen.queryByText(/At least 10 characters/i)).not.toBeInTheDocument();
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
       await user.click(usernameInput);
       await user.paste("  alice  ");
       expect(usernameInput.value).toBe("  alice  ");
@@ -915,7 +916,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -961,7 +962,7 @@ describe("Authentication pages and protected routing", () => {
       const { getPathname } = renderApp(["/login"]);
 
       // Whitespace-only username is rejected client-side without calling /auth/login.
-      await user.type(screen.getByLabelText("Username"), "   ");
+      await user.type(await screen.findByLabelText("Username"), "   ");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -1415,7 +1416,7 @@ describe("Authentication pages and protected routing", () => {
 
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByLabelText("Keep me signed in"));
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -1942,7 +1943,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login?next=//evil.com/phish"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -2285,7 +2286,7 @@ describe("Authentication pages and protected routing", () => {
         wsClient = c;
       });
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -2383,7 +2384,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const mount1 = renderChatSessionApp(["/login"], api);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByLabelText("Keep me signed in"));
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -2466,7 +2467,7 @@ describe("Authentication pages and protected routing", () => {
       const { getPathname } = renderChatSessionApp(["/login"], api);
 
       // Keep me signed in is checked by default
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
       await waitFor(() => {

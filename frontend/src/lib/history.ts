@@ -99,6 +99,20 @@ export function normalizeTimestamp(s: string): string {
   return `${base}.${fraction}Z`;
 }
 
+/**
+ * Parses a server timestamp string into a Date, treating timezone-naive strings as UTC.
+ * Reuses normalizeTimestamp; returns null on malformed or unparseable input.
+ */
+export function parseUtcTimestamp(iso: string): Date | null {
+  try {
+    const normalized = normalizeTimestamp(iso);
+    const parsed = new Date(normalized);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  } catch {
+    return null;
+  }
+}
+
 function isValidBase64OrEmpty(s: unknown): s is string {
   if (typeof s !== "string") return false;
   if (s === "") return true;

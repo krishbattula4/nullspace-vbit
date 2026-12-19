@@ -32,7 +32,9 @@ describe("authRedirect", () => {
       expect(validateReturnDestination("/chat/conv-123?tab=info#bottom")).toBe(
         "/chat/conv-123?tab=info#bottom",
       );
+      expect(validateReturnDestination("/chat/abc/verify?x=1")).toBe("/chat/abc/verify?x=1");
       expect(validateReturnDestination("/audit")).toBe("/audit");
+      expect(validateReturnDestination("/backup")).toBe("/backup");
     });
 
     it("rejects external, protocol-relative, backslash, traversal, and auth URLs", () => {
@@ -62,6 +64,9 @@ describe("authRedirect", () => {
         "/chat/%2e%2e",
         "/chat/../login",
         "/chat/a/b",
+        "/chat/./verify",
+        "/chat/../verify",
+        "/chat/a/b/verify",
         "/chat@evil.com",
         "javascript:alert(1)",
         "data:text/html,<script>alert(1)</script>",

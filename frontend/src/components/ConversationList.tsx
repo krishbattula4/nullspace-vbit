@@ -91,7 +91,8 @@ export function ConversationList({
   const backedUp = hasBackedUpKeys();
   const hasLocalKeys =
     keysStatus === "ok" || keysStatus === "skipped" || keysStatus === "failed";
-  const showBackupReminder = hasLocalKeys && !backedUp && !reminderDismissed;
+  const showBackupReminder =
+    hasLocalKeys && !backedUp && !reminderDismissed && conversations.length > 0;
 
   const [searchQuery, setSearchQuery] = useState("");
   const [userResults, setUserResults] = useState<ChatPeer[]>([]);
