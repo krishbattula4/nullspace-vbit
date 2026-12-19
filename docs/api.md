@@ -950,6 +950,125 @@ Returned when the per-user audit rate limit is exceeded (default 20 per 60 s). I
 
 ---
 
+## Encrypted Media Relay
+
+### Upload Encrypted Media
+
+Uploads an opaque client-encrypted media blob (e.g., an AES-256-GCM encrypted image) scoped to a conversation the caller participates in. The server never inspects magic bytes, decrypts contents, or trusts client-supplied filenames or MIME types.
+
+- **Method**: `POST`
+- **Path**: `/media`
+- **Authentication**: Required (`Bearer <access_token>`)
+- **Content-Type**: `multipart/form-data`
+- **Rate Limit**: Per-user sliding window (`RATE_LIMIT_MEDIA_UPLOAD_COUNT=20` per `RATE_LIMIT_MEDIA_UPLOAD_WINDOW=60` s; proposed project defaults). Authentication and rate limiting execute before multipart parsing.
+
+#### Multipart Form Fields (Exact)
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `conversation_id` | string (canonical UUID) | Yes | Exact 36-char lowercase/standard UUID | Conversation the caller belongs to. |
+| `file` | binary file (`UploadFile`) | Yes | `1 <= size <= 5242896` bytes (`MAX_MEDIA_BYTES`) | Opaque encrypted bytes (5 MiB max plaintext + 16-byte AES-GCM authentication tag). |
+
+> [!NOTE]
+> **Two Distinct Size Limits (`payload_too_large` vs `media_too_large`)**:
+> - `BodyLimitMiddleware` enforces `MAX_BODY_MEDIA_BYTES=6291456` (6 MiB) on the entire HTTP/multipart request body (headers + boundary + fields) and rejects larger payloads with `413 {"detail": "payload_too_large"}` before route authentication/throttling. `MAX_BODY_MEDIA_BYTES` must strictly exceed `MAX_MEDIA_BYTES` to accommodate multipart overhead.
+> - `POST /media` independently enforces `MAX_MEDIA_BYTES` (default and immutable upper bound `5242896` bytes = 5 MiB + 16-byte AES-GCM tag matching `ck_media_size_range`) on the uploaded `file` payload itself and rejects larger files with `413 {"detail": "media_too_large"}`. Lower operational values of `MAX_MEDIA_BYTES` (`>= 1`) are permitted; values above `5242896` are rejected at configuration startup.
+
+#### Server Storage Behavior
+
+- Generates `media_id` with `uuid.uuid4()` and stores the blob strictly as `<media_id>.bin` inside `MEDIA_DIR` using exclusive file creation (`O_CREAT | O_EXCL`, never overwriting pre-existing blobs).
+- Fixes `mime_type = "application/octet-stream"`, computes raw 32-byte `sha256` incrementally, records exact `size_bytes`, and sets timezone-aware UTC `created_at` and `expires_at = created_at + MEDIA_TTL_HOURS` (proposed default `168` hours / 7 days).
+- Original image MIME type, AES-GCM key, and IV remain exclusively inside the end-to-end encrypted Signal message payload.
+
+#### Responses
+
+##### 201 Created
+Returned when the encrypted blob is persisted and its metadata row is committed.
+
+**Response Body**:
+```json
+{
+  "media_id": "3f8b1c4e-5a2d-4e9f-8c3b-1a2b3c4d5e6f"
+}
+```
+
+##### 400 Bad Request
+Returned when `Content-Type` is not `multipart/form-data` or the multipart stream is malformed / exceeds multipart parser bounds (`{"detail": "invalid_multipart"}`).
+
+##### 401 Unauthorized
+Returned when authentication fails (`not_authenticated`, `invalid_token`, or `token_expired`, with `WWW-Authenticate: Bearer`).
+
+##### 403 Forbidden
+Returned when the authenticated caller is not a participant in `conversation_id` (`{"detail": "not_participant"}`).
+
+##### 404 Not Found
+Returned when `conversation_id` does not match an existing conversation (`{"detail": "conversation_not_found"}`).
+
+##### 413 Payload Too Large
+- `{"detail": "media_too_large"}` when the encrypted `file` exceeds `5242896` bytes.
+- `{"detail": "payload_too_large"}` when the raw HTTP multipart request exceeds `6291456` bytes (`BodyLimitMiddleware`).
+
+##### 422 Unprocessable Entity
+- `{"detail": "invalid_multipart_fields"}` for missing, duplicate, extra, or wrongly typed multipart fields.
+- `{"detail": "invalid_conversation_id"}` when `conversation_id` is not a valid canonical UUID.
+- `{"detail": "empty_media"}` when `file` is 0 bytes.
+
+##### 429 Too Many Requests
+Returned when the per-user `media_upload` rate limit is exceeded (`{"detail": "rate_limited"}` with `Retry-After: <seconds>`). Authenticated oversized and invalid upload attempts reaching the route count against this quota.
+
+##### 500 Internal Server Error
+Returned with sanitized body `{"detail": "media_storage_error"}` on filesystem or database errors without exposing filesystem paths or raw error details.
+
+---
+
+### Download Encrypted Media
+
+Streams the exact stored encrypted bytes for a media attachment to an authorized participant of the associated conversation.
+
+- **Method**: `GET`
+- **Path**: `/media/{id}`
+- **Authentication**: Required (`Bearer <access_token>`)
+
+#### Path Parameters
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `id` | UUID | Yes | Canonical media UUID returned by `POST /media`. |
+
+#### Response Headers
+
+- `Content-Type: application/octet-stream`
+- `Cache-Control: no-store` (also enforced across all `/media` and `/media/*` responses via `SecurityHeadersMiddleware`)
+- `Content-Disposition: attachment`
+- `Content-Length: <actual_bytes>`
+
+#### Responses
+
+##### 200 OK
+Streams the opaque encrypted bytes unchanged.
+
+##### 401 Unauthorized
+Returned when authentication fails (`not_authenticated`, `invalid_token`, or `token_expired`).
+
+##### 403 Forbidden
+Returned when the authenticated caller is not a participant in the media item's conversation (`{"detail": "not_participant"}`).
+
+##### 404 Not Found
+Returned when `{id}` is unknown, the media item has expired (`expires_at <= now`, refused immediately even before hourly cleanup runs), or the backing blob is missing/unsafe (`{"detail": "media_not_found"}`).
+
+##### 422 Unprocessable Entity
+Returned when `{id}` is not a valid UUID.
+
+#### Security & Operational Limitations
+
+1. **No Proof of Encryption**: The server cannot cryptographically verify that arbitrary uploaded bytes are encrypted; a malicious client could upload plaintext bytes.
+2. **Metadata & Integrity Scope**: The server still observes metadata (`size_bytes`, `uploader_id`, `conversation_id`, `created_at`, `expires_at`), and `sha256` alone does not establish authenticity (authenticity relies on the AES-GCM tag verified client-side using the key/IV inside the Signal message).
+3. **Expiry & Live Downloads**: Hourly background cleanup (`MEDIA_CLEANUP_INTERVAL_SECONDS=3600`) purges expired server blobs and database rows. Expiry removes the live server copy, not copies already retained by clients or backups, and an already-authorized download whose descriptor was opened before expiry/unlink may finish streaming.
+4. **Non-Atomic DB + Filesystem**: Database commits and filesystem writes are not jointly atomic. Confirmed rollbacks unlink newly created files, while uncertain commit outcomes, process crashes, or power loss preserve the blob as a recoverable orphan rather than risking deletion of a committed row's file.
+5. **Process-Local Rate Limiting & Middleware Buffering**: The `media_upload` rate limiter is process-local in memory (not a distributed quota or total disk storage cap). `BodyLimitMiddleware` buffers up to `6 MiB` before route authentication and throttling run. Multi-worker deployments sharing PostgreSQL use `FOR UPDATE SKIP LOCKED` during cleanup and must share the same `MEDIA_DIR` storage volume.
+
+---
+
 ## Security and Privacy Rules
 
 1. **Password Hashing**: Passwords are hashed using standard bcrypt (`$2b$`) with cost factor configured via `BCRYPT_ROUNDS` (defaults to 12).
@@ -958,7 +1077,7 @@ Returned when the per-user audit rate limit is exceeded (default 20 per 60 s). I
 4. **JWT Security**: All tokens are signed with `HS256` using `settings.jwt_secret`. Algorithm `"none"` and non-whitelisted algorithms are strictly rejected.
 5. **Single-Use Rotation**: Refresh tokens are single-use with database-backed atomic rotation. Presentation of an already-revoked token outside the short retry grace window (or one revoked by logout) triggers immediate cascade revocation of all active refresh tokens for that user.
 6. **Timing Attack Mitigation**: Login requests for non-existent users compute a dummy bcrypt verification to maintain constant-time parity with invalid password attempts.
-7. **Request Body Size Limits**: All HTTP endpoints enforce path-scoped body size caps (`/auth/*`: 16 KiB, `/keys/*`: 256 KiB, `/media/*`: 6 MiB, default: 1 MiB) and return `413 {"detail": "payload_too_large"}`.
+7. **Request Body Size Limits**: All HTTP endpoints enforce path-scoped body size caps (`/auth/*`: 16 KiB, `/keys/*`: 256 KiB, `/media` / `/media/*`: 6 MiB, default: 1 MiB) and return `413 {"detail": "payload_too_large"}`. In addition, `POST /media` enforces `MAX_MEDIA_BYTES` (`5242896` bytes = 5 MiB + 16-byte AES-GCM tag) on the encrypted `file` field and returns `413 {"detail": "media_too_large"}`.
 8. **WebSocket Close Codes (`4401`) & Message Rate Limit**:
    - Handshake connections carrying an `Origin` header not in `CORS_ORIGINS` are refused with HTTP `403` before accept.
    - `4401` reasons: `auth_timeout`, `invalid_token`, `token_expired` (both at handshake and when an open socket's access token passes `exp + WS_TOKEN_GRACE_SECONDS`), and `session_revoked` (all open sockets for a user are closed when refresh token reuse is detected).
