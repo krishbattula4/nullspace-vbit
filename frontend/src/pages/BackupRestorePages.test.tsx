@@ -163,12 +163,12 @@ describe("Backup & Restore UI", () => {
     }
   });
 
-  it("ChatPage missingLocalKeys banner includes a Restore from backup link to /restore", () => {
+  it("ChatPage missingLocalKeys banner sits outside .chat-main-pane so mobile list and conversation views both show Restore from backup", () => {
     vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
       makeMessagingValue({ keysStatus: "missing_local_keys" }),
     );
 
-    render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={["/chat"]}>
         <Routes>
           <Route path="/chat" element={<ChatPage />} />
@@ -176,8 +176,31 @@ describe("Backup & Restore UI", () => {
       </MemoryRouter>,
     );
 
-    const restoreLink = screen.getByRole("link", { name: "Restore from backup" });
-    expect(restoreLink).toHaveAttribute("href", "/restore");
+    const restoreLinks = screen.getAllByRole("link", { name: "Restore from backup" });
+    expect(restoreLinks).toHaveLength(1);
+    expect(restoreLinks[0]).toHaveAttribute("href", "/restore");
+
+    const banner = screen.getByRole("alert");
+    expect(banner.parentElement).toHaveClass("chat-shell");
+    expect(banner.closest(".chat-main-pane")).toBeNull();
+    expect(banner).toHaveClass("chat-security-banner-missing-keys");
+    unmount();
+
+    // Also present when a conversation is active (/chat/:conversationId).
+    render(
+      <MemoryRouter initialEntries={["/chat/conv-1"]}>
+        <Routes>
+          <Route path="/chat/:conversationId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const activeBanner = screen.getByRole("alert");
+    expect(activeBanner.parentElement).toHaveClass("chat-shell");
+    expect(activeBanner.closest(".chat-main-pane")).toBeNull();
+    expect(screen.getByRole("link", { name: "Restore from backup" })).toHaveAttribute(
+      "href",
+      "/restore",
+    );
   });
 
   it("RestorePage refuses existing local keys, surfaces wrong passphrase error, and succeeds with focus + reloadSession", async () => {

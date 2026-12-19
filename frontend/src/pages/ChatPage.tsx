@@ -96,24 +96,27 @@ export function ChatPage() {
       className={`chat-shell${conversationId ? " chat-has-active" : ""}`}
       aria-label="Chat workspace"
     >
+      {missingLocalKeys && (
+        <div
+          className="chat-security-banner chat-security-banner-error chat-security-banner-missing-keys"
+          role="alert"
+        >
+          <span>
+            This account already has encryption keys on another browser or device, and this browser
+            has none. Existing messages can&apos;t be displayed and sending is disabled to protect
+            your identity.
+          </span>
+          <Link to="/restore" className="btn-secondary chat-banner-action">
+            Restore from backup
+          </Link>
+        </div>
+      )}
+
       <div className="chat-sidebar-pane">
         <ConversationList />
       </div>
 
       <div className="chat-main-pane">
-        {missingLocalKeys && (
-          <div className="chat-security-banner chat-security-banner-error" role="alert">
-            <span>
-              This account already has encryption keys on another browser or device, and this
-              browser has none. Existing messages can&apos;t be displayed and sending is disabled to
-              protect your identity.
-            </span>
-            <Link to="/restore" className="btn-secondary chat-banner-action">
-              Restore from backup
-            </Link>
-          </div>
-        )}
-
         {!conversationId && (
           <div className="chat-welcome">
             <Logo size={96} className="chat-welcome-logo" />
