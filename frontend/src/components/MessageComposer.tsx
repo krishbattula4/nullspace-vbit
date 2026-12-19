@@ -25,16 +25,16 @@ function getConnectionNotice(status: ConnectionStatus): string | null {
     case "authenticated":
       return null;
     case "connecting":
-      return "Connecting to messaging server... Drafts are saved while you type.";
+      return "Connecting\u2026";
     case "authenticating":
-      return "Signing in to messaging... Drafts are saved while you type.";
+      return "Getting ready\u2026";
     case "reconnecting":
       return "Reconnecting... You can keep typing; sending unlocks once connected.";
     case "auth_failed":
       return "Session expired. Please sign in again to send messages.";
     case "disconnected":
     default:
-      return "Disconnected. Waiting to reconnect before sending.";
+      return "You're offline. We'll send once you're back.";
   }
 }
 

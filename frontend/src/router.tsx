@@ -7,6 +7,8 @@ import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AuditPage } from "./pages/AuditPage";
+import { NotFoundPage } from "./pages/NotFoundPage";
+import { RouteErrorPage } from "./pages/RouteErrorPage";
 import { VerificationScreen } from "./verify/VerificationScreen";
 
 const LazySpikePage = import.meta.env.DEV
@@ -47,9 +49,10 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
   : [];
 
 export const routes: RouteObject[] = [
-  { path: "/", element: <IntroPage /> },
+  { path: "/", element: <IntroPage />, errorElement: <RouteErrorPage /> },
   {
     element: <AppShell />,
+    errorElement: <RouteErrorPage />,
     children: [
       { path: "/login", element: <LoginPage /> },
       { path: "/register", element: <RegisterPage /> },
@@ -63,6 +66,7 @@ export const routes: RouteObject[] = [
         ],
       },
       ...devRoutes,
+      { path: "*", element: <NotFoundPage /> },
     ],
   },
 ];

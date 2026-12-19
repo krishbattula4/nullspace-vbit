@@ -258,7 +258,7 @@ export function AuditPage() {
       if (!res.ok) {
         setState({
           kind: "error",
-          message: `Unable to load server audit (HTTP ${res.status}).`,
+          message: "Couldn't load the privacy audit. Please try again.",
         });
         return;
       }
@@ -276,7 +276,7 @@ export function AuditPage() {
       }
       setState({
         kind: "error",
-        message: "Unable to load server audit. Please check your connection and try again.",
+        message: "Couldn't load the privacy audit. Check your connection and try again.",
       });
     }
   }, []);
@@ -351,7 +351,7 @@ export function AuditPage() {
       </header>
 
       {state.kind === "loading" && (
-        <div className="audit-skeleton-stack" aria-busy="true" aria-label="Loading server audit">
+        <div className="audit-skeleton-stack" aria-busy="true" aria-label="Loading the privacy audit">
           <div className="audit-skeleton-card" />
           <div className="audit-skeleton-card" />
           <div className="audit-skeleton-card" />
