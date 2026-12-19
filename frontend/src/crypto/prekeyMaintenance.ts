@@ -71,6 +71,29 @@ export class PrekeyState {
     await db.put("state", record, "current");
   }
 
+  async exportSnapshot(): Promise<PrekeyStateRecord | null> {
+    return this.get();
+  }
+
+  async restoreSnapshot(record: PrekeyStateRecord | null): Promise<void> {
+    const db = await this.getDb();
+    const tx = db.transaction("state", "readwrite");
+    try {
+      await tx.store.clear();
+      if (record) {
+        await tx.store.put(record, "current");
+      }
+      await tx.done;
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      throw err;
+    }
+  }
+
   close(): void {
     if (this.db) {
       const set = PrekeyState.activeConnections.get(this.dbName);

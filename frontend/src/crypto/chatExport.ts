@@ -106,7 +106,7 @@ export interface ExportPayload {
   conversations: ExportConversation[];
 }
 
-const UUID_REGEX =
+export const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const ALLOWED_STATUSES = new Set<string>([
@@ -145,7 +145,7 @@ export function validatePassphrase(
   return { ok: true };
 }
 
-function isValidIsoDate(str: unknown): boolean {
+export function isValidIsoDate(str: unknown): boolean {
   if (typeof str !== "string") return false;
   const time = Date.parse(str);
   if (isNaN(time)) return false;
@@ -155,7 +155,7 @@ function isValidIsoDate(str: unknown): boolean {
   );
 }
 
-function hasExactKeys(
+export function hasExactKeys(
   obj: Record<string, unknown>,
   required: string[],
   optional: string[] = [],
@@ -172,161 +172,20 @@ function buildHeaderString(
   iterations: number,
   saltBase64: string,
   ivBase64: string,
+  headerPrefix = "NULLSPACE-EXPORT",
 ): string {
-  return `NULLSPACE-EXPORT\n${version}\n${kdfName}\n${iterations}\n${saltBase64}\n${ivBase64}`;
+  return `${headerPrefix}\n${version}\n${kdfName}\n${iterations}\n${saltBase64}\n${ivBase64}`;
 }
 
-/**
- * Exports one or more conversations to a passphrase-encrypted .nullspace container.
- * Strictly client-side: no network access, never imports Signal key stores.
- */
-export async function exportChats(args: {
-  messages: MessageStore;
-  userId: string;
-  conversations: { id: string; peerId: string; peerName?: string | null }[];
+export async function encryptPassphraseContainer<TFormat extends string>(args: {
+  format: TFormat;
+  headerPrefix: string;
+  version: 1;
   passphrase: string;
-  now?: () => Date;
-  testOverrides?: { kdfIterations?: number };
-}): Promise<{
-  bytes: Uint8Array;
-  filename: string;
-  counts: {
-    conversations: number;
-    messages: number;
-    versions: number;
-    tombstones: number;
-  };
-}> {
-  const validation = validatePassphrase(args.passphrase);
-  if (!validation.ok) {
-    throw new ExportError("weak_passphrase", validation.reason);
-  }
-
-  let totalExportableMessages = 0;
-  let totalVersions = 0;
-  let totalTombstones = 0;
-  const exportedConversations: ExportConversation[] = [];
-
-  for (const conv of args.conversations) {
-    const rawMessages: MessageRecord[] = [];
-    let beforeCursor: { createdAt: string; id: string } | undefined = undefined;
-
-    // Page listMessages with before cursor (limit 200) until short page
-    while (true) {
-      const page = await args.messages.listMessages(conv.id, {
-        limit: 200,
-        before: beforeCursor,
-      });
-      if (page.length === 0) break;
-      rawMessages.push(...page);
-      if (page.length < 200) break;
-      const last = page[page.length - 1];
-      beforeCursor = { createdAt: last.createdAt, id: last.id };
-    }
-
-    // Sort messages chronologically ascending for deterministic export
-    rawMessages.sort((a, b) => {
-      const timeCmp = a.createdAt.localeCompare(b.createdAt);
-      if (timeCmp !== 0) return timeCmp;
-      return a.id.localeCompare(b.id);
-    });
-
-    const exportMessages: ExportMessage[] = [];
-
-    for (const msg of rawMessages) {
-      // Exclude unconfirmed SENDING or FAILED messages
-      if (msg.status === "SENDING" || msg.status === "FAILED") {
-        continue;
-      }
-      // Exclude messages with decryptFailed (including own_unavailable)
-      if (msg.decryptFailed) {
-        continue;
-      }
-
-      if (msg.deletedAt) {
-        // Tombstone: exported with no versions (plaintext erased)
-        totalTombstones++;
-        totalExportableMessages++;
-        const tombstoneMsg: ExportMessage = {
-          id: msg.id,
-          senderId: msg.senderId,
-          createdAt: msg.createdAt,
-          status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
-          currentVersion: msg.currentVersion ?? 1,
-          deletedAt: msg.deletedAt,
-          ...(msg.deletedBy ? { deletedBy: msg.deletedBy } : {}),
-          ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
-          ...(msg.retractedBy ? { retractedBy: msg.retractedBy } : {}),
-          versions: [],
-        };
-        exportMessages.push(tombstoneMsg);
-      } else {
-        const rawVersions = await args.messages.getVersions(msg.id);
-        rawVersions.sort((a, b) => a.versionNo - b.versionNo);
-
-        const versions: ExportVersion[] = rawVersions.map((v) => ({
-          versionNo: v.versionNo,
-          plaintext: v.plaintext,
-          action: v.action,
-          createdAt: v.createdAt,
-        }));
-
-        totalVersions += versions.length;
-        totalExportableMessages++;
-
-        const exportMsg: ExportMessage = {
-          id: msg.id,
-          senderId: msg.senderId,
-          createdAt: msg.createdAt,
-          status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
-          currentVersion: msg.currentVersion ?? 1,
-          ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
-          ...(msg.retractedBy ? { retractedBy: msg.retractedBy } : {}),
-          versions,
-        };
-        exportMessages.push(exportMsg);
-      }
-    }
-
-    if (exportMessages.length > 0) {
-      exportedConversations.push({
-        id: conv.id,
-        peerId: conv.peerId,
-        peerName: conv.peerName ?? null,
-        messages: exportMessages,
-      });
-    }
-  }
-
-  if (totalExportableMessages === 0) {
-    throw new ExportError("nothing_to_export", "No exportable messages found");
-  }
-
-  const nowDate = args.now ? args.now() : new Date();
-  const yyyyMmDd = nowDate.toISOString().slice(0, 10);
-  let nameTag = "chat";
-  if (args.conversations.length === 1 && args.conversations[0].peerName) {
-    const cleaned = args.conversations[0].peerName.replace(
-      /[^a-zA-Z0-9_-]/g,
-      "",
-    );
-    if (cleaned.length > 0) {
-      nameTag = cleaned;
-    }
-  }
-  const filename = `nullspace-${nameTag}-${yyyyMmDd}.nullspace`;
-
-  const payload: ExportPayload = {
-    schema: 1,
-    exportedAt: nowDate.toISOString(),
-    exporter: {
-      userId: args.userId,
-    },
-    conversations: exportedConversations,
-  };
-
-  const iterations =
-    args.testOverrides?.kdfIterations ?? EXPORT_KDF_ITERATIONS;
+  payload: unknown;
+  kdfIterations?: number;
+}): Promise<Uint8Array> {
+  const iterations = args.kdfIterations ?? EXPORT_KDF_ITERATIONS;
   const saltBytes = crypto.getRandomValues(new Uint8Array(16));
   const ivBytes = crypto.getRandomValues(new Uint8Array(12));
 
@@ -357,14 +216,15 @@ export async function exportChats(args: {
   const saltB64 = toBase64(saltBytes);
   const ivB64 = toBase64(ivBytes);
   const headerStr = buildHeaderString(
-    1,
+    args.version,
     "PBKDF2-SHA256",
     iterations,
     saltB64,
     ivB64,
+    args.headerPrefix,
   );
   const additionalData = enc.encode(headerStr);
-  const plaintextBytes = enc.encode(JSON.stringify(payload));
+  const plaintextBytes = enc.encode(JSON.stringify(args.payload));
 
   const ciphertextBuffer = await crypto.subtle.encrypt(
     {
@@ -376,63 +236,37 @@ export async function exportChats(args: {
     plaintextBytes,
   );
 
-  const container: ExportContainer = {
-    format: "nullspace-export",
-    version: 1,
+  const container = {
+    format: args.format,
+    version: args.version,
     kdf: {
-      name: "PBKDF2-SHA256",
+      name: "PBKDF2-SHA256" as const,
       iterations,
       salt: saltB64,
     },
     cipher: {
-      name: "AES-256-GCM",
+      name: "AES-256-GCM" as const,
       iv: ivB64,
     },
     data: toBase64(new Uint8Array(ciphertextBuffer)),
   };
 
-  const bytes = enc.encode(JSON.stringify(container));
-
-  return {
-    bytes,
-    filename,
-    counts: {
-      conversations: exportedConversations.length,
-      messages: totalExportableMessages,
-      versions: totalVersions,
-      tombstones: totalTombstones,
-    },
-  };
+  return enc.encode(JSON.stringify(container));
 }
 
-/**
- * Imports conversations from a passphrase-protected .nullspace container file.
- * Validates container, derives key, decrypts, strictly parses payload,
- * checks account identity, and merges messages into the local store.
- */
-export async function importChats(args: {
+export async function decryptPassphraseContainer(args: {
   file: Uint8Array;
+  format: string;
+  headerPrefix: string;
   passphrase: string;
-  messages: MessageStore;
-  userId: string;
-  now?: () => Date;
   maxFileBytes?: number;
-  testOverrides?: { minKdfIterations?: number };
-}): Promise<{
-  conversations: number;
-  messagesAdded: number;
-  messagesMerged: number;
-  versionsAdded: number;
-  tombstonesApplied: number;
-  skipped: number;
-}> {
-  // Step 1: File size check
+  minKdfIterations?: number;
+}): Promise<unknown> {
   const maxBytes = args.maxFileBytes ?? MAX_FILE_BYTES;
   if (args.file.byteLength > maxBytes) {
     throw new ImportError("file_too_large", "File exceeds maximum allowed size");
   }
 
-  // Step 2: Strict container validation before key derivation
   let containerRaw: unknown;
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(args.file);
@@ -458,7 +292,7 @@ export async function importChats(args: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic container validation
   const container = containerRaw as Record<string, any>;
 
-  if (container.format !== "nullspace-export") {
+  if (container.format !== args.format) {
     throw new ImportError(
       "unsupported_format",
       `Unsupported container format: ${String(container.format)}`,
@@ -472,9 +306,7 @@ export async function importChats(args: {
     );
   }
 
-  if (
-    !hasExactKeys(container, ["format", "version", "kdf", "cipher", "data"])
-  ) {
+  if (!hasExactKeys(container, ["format", "version", "kdf", "cipher", "data"])) {
     throw new ImportError(
       "wrong_passphrase_or_corrupted",
       "Container has unexpected or missing fields",
@@ -510,8 +342,7 @@ export async function importChats(args: {
     );
   }
 
-  const minIterations =
-    args.testOverrides?.minKdfIterations ?? MIN_KDF_ITERATIONS;
+  const minIterations = args.minKdfIterations ?? MIN_KDF_ITERATIONS;
   if (container.kdf.iterations < minIterations) {
     throw new ImportError(
       "kdf_too_weak",
@@ -584,7 +415,6 @@ export async function importChats(args: {
     );
   }
 
-  // Step 3: Derive key and decrypt with additionalData header
   let decryptedBytes: ArrayBuffer;
   try {
     const enc = new TextEncoder();
@@ -617,6 +447,7 @@ export async function importChats(args: {
       container.kdf.iterations,
       container.kdf.salt,
       container.cipher.iv,
+      args.headerPrefix,
     );
     const additionalData = enc.encode(headerStr);
 
@@ -636,68 +467,125 @@ export async function importChats(args: {
     );
   }
 
-  // Step 4: Parse payload strictly
-  let payloadRaw: unknown;
   try {
     const decryptedText = new TextDecoder("utf-8", { fatal: true }).decode(
       decryptedBytes,
     );
-    payloadRaw = JSON.parse(decryptedText);
+    return JSON.parse(decryptedText) as unknown;
   } catch {
     throw new ImportError("invalid_payload", "Payload is not valid JSON");
   }
+}
 
-  if (
-    typeof payloadRaw !== "object" ||
-    payloadRaw === null ||
-    Array.isArray(payloadRaw)
-  ) {
-    throw new ImportError("invalid_payload", "Payload must be a JSON object");
+export async function collectExportConversations(
+  messages: MessageStore,
+  conversations: { id: string; peerId: string; peerName?: string | null }[],
+): Promise<{
+  conversations: ExportConversation[];
+  totalMessages: number;
+  totalVersions: number;
+  totalTombstones: number;
+}> {
+  let totalMessages = 0;
+  let totalVersions = 0;
+  let totalTombstones = 0;
+  const exportedConversations: ExportConversation[] = [];
+
+  for (const conv of conversations) {
+    const rawMessages: MessageRecord[] = [];
+    let beforeCursor: { createdAt: string; id: string } | undefined = undefined;
+
+    while (true) {
+      const page = await messages.listMessages(conv.id, {
+        limit: 200,
+        before: beforeCursor,
+      });
+      if (page.length === 0) break;
+      rawMessages.push(...page);
+      if (page.length < 200) break;
+      const last = page[page.length - 1];
+      beforeCursor = { createdAt: last.createdAt, id: last.id };
+    }
+
+    rawMessages.sort((a, b) => {
+      const timeCmp = a.createdAt.localeCompare(b.createdAt);
+      if (timeCmp !== 0) return timeCmp;
+      return a.id.localeCompare(b.id);
+    });
+
+    const exportMessages: ExportMessage[] = [];
+    for (const msg of rawMessages) {
+      if (msg.status === "SENDING" || msg.status === "FAILED") {
+        continue;
+      }
+      if (msg.decryptFailed) {
+        continue;
+      }
+      if (msg.deletedAt) {
+        totalTombstones++;
+        totalMessages++;
+        exportMessages.push({
+          id: msg.id,
+          senderId: msg.senderId,
+          createdAt: msg.createdAt,
+          status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
+          currentVersion: msg.currentVersion ?? 1,
+          deletedAt: msg.deletedAt,
+          ...(msg.deletedBy ? { deletedBy: msg.deletedBy } : {}),
+          ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
+          ...(msg.retractedBy ? { retractedBy: msg.retractedBy } : {}),
+          versions: [],
+        });
+      } else {
+        const rawVersions = await messages.getVersions(msg.id);
+        rawVersions.sort((a, b) => a.versionNo - b.versionNo);
+        const versions: ExportVersion[] = rawVersions.map((v) => ({
+          versionNo: v.versionNo,
+          plaintext: v.plaintext,
+          action: v.action,
+          createdAt: v.createdAt,
+        }));
+        totalVersions += versions.length;
+        totalMessages++;
+        exportMessages.push({
+          id: msg.id,
+          senderId: msg.senderId,
+          createdAt: msg.createdAt,
+          status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
+          currentVersion: msg.currentVersion ?? 1,
+          ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
+          ...(msg.retractedBy ? { retractedBy: msg.retractedBy } : {}),
+          versions,
+        });
+      }
+    }
+
+    if (exportMessages.length > 0) {
+      exportedConversations.push({
+        id: conv.id,
+        peerId: conv.peerId,
+        peerName: conv.peerName ?? null,
+        messages: exportMessages,
+      });
+    }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic payload validation
-  const payload = payloadRaw as Record<string, any>;
+  return {
+    conversations: exportedConversations,
+    totalMessages,
+    totalVersions,
+    totalTombstones,
+  };
+}
 
-  if (
-    !hasExactKeys(payload, [
-      "schema",
-      "exportedAt",
-      "exporter",
-      "conversations",
-    ])
-  ) {
-    throw new ImportError("invalid_payload", "Payload has unexpected fields");
-  }
-
-  if (payload.schema !== 1) {
-    throw new ImportError("invalid_payload", "Unsupported payload schema");
-  }
-
-  if (!isValidIsoDate(payload.exportedAt)) {
-    throw new ImportError("invalid_payload", "Invalid exportedAt timestamp");
-  }
-
-  if (
-    typeof payload.exporter !== "object" ||
-    payload.exporter === null ||
-    Array.isArray(payload.exporter) ||
-    !hasExactKeys(payload.exporter, ["userId"]) ||
-    typeof payload.exporter.userId !== "string" ||
-    payload.exporter.userId.length === 0
-  ) {
-    throw new ImportError("invalid_payload", "Invalid exporter object");
-  }
-
-  if (!Array.isArray(payload.conversations)) {
-    throw new ImportError(
-      "invalid_payload",
-      "conversations must be an array",
-    );
+export function validateExportConversations(raw: unknown): ExportConversation[] {
+  if (!Array.isArray(raw)) {
+    throw new ImportError("invalid_payload", "conversations must be an array");
   }
 
   let totalMessageCount = 0;
 
-  for (const conv of payload.conversations) {
+  for (const conv of raw) {
     if (
       typeof conv !== "object" ||
       conv === null ||
@@ -840,7 +728,6 @@ export async function importChats(args: {
       }
 
       if (msg.deletedAt !== undefined) {
-        // Deleted messages must be exported as tombstones with NO versions
         if (msg.versions.length !== 0) {
           throw new ImportError(
             "invalid_payload",
@@ -899,7 +786,6 @@ export async function importChats(args: {
             );
           }
 
-          // Validate non-deleted version plaintext format with decodeMessagePayload
           try {
             decodeMessagePayload(v.plaintext);
           } catch {
@@ -912,6 +798,154 @@ export async function importChats(args: {
       }
     }
   }
+
+  return raw as ExportConversation[];
+}
+
+/**
+ * Exports one or more conversations to a passphrase-encrypted .nullspace container.
+ * Strictly client-side: no network access, never imports Signal key stores.
+ */
+export async function exportChats(args: {
+  messages: MessageStore;
+  userId: string;
+  conversations: { id: string; peerId: string; peerName?: string | null }[];
+  passphrase: string;
+  now?: () => Date;
+  testOverrides?: { kdfIterations?: number };
+}): Promise<{
+  bytes: Uint8Array;
+  filename: string;
+  counts: {
+    conversations: number;
+    messages: number;
+    versions: number;
+    tombstones: number;
+  };
+}> {
+  const validation = validatePassphrase(args.passphrase);
+  if (!validation.ok) {
+    throw new ExportError("weak_passphrase", validation.reason);
+  }
+
+  const collected = await collectExportConversations(args.messages, args.conversations);
+  if (collected.totalMessages === 0) {
+    throw new ExportError("nothing_to_export", "No exportable messages found");
+  }
+
+  const nowDate = args.now ? args.now() : new Date();
+  const yyyyMmDd = nowDate.toISOString().slice(0, 10);
+  let nameTag = "chat";
+  if (args.conversations.length === 1 && args.conversations[0].peerName) {
+    const cleaned = args.conversations[0].peerName.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (cleaned.length > 0) {
+      nameTag = cleaned;
+    }
+  }
+  const filename = `nullspace-${nameTag}-${yyyyMmDd}.nullspace`;
+
+  const payload: ExportPayload = {
+    schema: 1,
+    exportedAt: nowDate.toISOString(),
+    exporter: {
+      userId: args.userId,
+    },
+    conversations: collected.conversations,
+  };
+
+  const bytes = await encryptPassphraseContainer({
+    format: "nullspace-export",
+    headerPrefix: "NULLSPACE-EXPORT",
+    version: 1,
+    passphrase: args.passphrase,
+    payload,
+    kdfIterations: args.testOverrides?.kdfIterations,
+  });
+
+  return {
+    bytes,
+    filename,
+    counts: {
+      conversations: collected.conversations.length,
+      messages: collected.totalMessages,
+      versions: collected.totalVersions,
+      tombstones: collected.totalTombstones,
+    },
+  };
+}
+
+/**
+ * Imports conversations from a passphrase-protected .nullspace container file.
+ * Validates container, derives key, decrypts, strictly parses payload,
+ * checks account identity, and merges messages into the local store.
+ */
+export async function importChats(args: {
+  file: Uint8Array;
+  passphrase: string;
+  messages: MessageStore;
+  userId: string;
+  now?: () => Date;
+  maxFileBytes?: number;
+  testOverrides?: { minKdfIterations?: number };
+}): Promise<{
+  conversations: number;
+  messagesAdded: number;
+  messagesMerged: number;
+  versionsAdded: number;
+  tombstonesApplied: number;
+  skipped: number;
+}> {
+  const payloadRaw = await decryptPassphraseContainer({
+    file: args.file,
+    format: "nullspace-export",
+    headerPrefix: "NULLSPACE-EXPORT",
+    passphrase: args.passphrase,
+    maxFileBytes: args.maxFileBytes,
+    minKdfIterations: args.testOverrides?.minKdfIterations,
+  });
+
+  if (
+    typeof payloadRaw !== "object" ||
+    payloadRaw === null ||
+    Array.isArray(payloadRaw)
+  ) {
+    throw new ImportError("invalid_payload", "Payload must be a JSON object");
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic payload validation
+  const payload = payloadRaw as Record<string, any>;
+
+  if (
+    !hasExactKeys(payload, [
+      "schema",
+      "exportedAt",
+      "exporter",
+      "conversations",
+    ])
+  ) {
+    throw new ImportError("invalid_payload", "Payload has unexpected fields");
+  }
+
+  if (payload.schema !== 1) {
+    throw new ImportError("invalid_payload", "Unsupported payload schema");
+  }
+
+  if (!isValidIsoDate(payload.exportedAt)) {
+    throw new ImportError("invalid_payload", "Invalid exportedAt timestamp");
+  }
+
+  if (
+    typeof payload.exporter !== "object" ||
+    payload.exporter === null ||
+    Array.isArray(payload.exporter) ||
+    !hasExactKeys(payload.exporter, ["userId"]) ||
+    typeof payload.exporter.userId !== "string" ||
+    payload.exporter.userId.length === 0
+  ) {
+    throw new ImportError("invalid_payload", "Invalid exporter object");
+  }
+
+  validateExportConversations(payload.conversations);
 
   // Step 5: Verify exporter account matches
   if (payload.exporter.userId !== args.userId) {

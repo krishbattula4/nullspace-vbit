@@ -7,7 +7,9 @@ import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AuditPage } from "./pages/AuditPage";
+import { BackupPage } from "./pages/BackupPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
+import { RestorePage } from "./pages/RestorePage";
 import { RouteErrorPage } from "./pages/RouteErrorPage";
 import { VerificationScreen } from "./verify/VerificationScreen";
 
@@ -62,6 +64,8 @@ export const routes: RouteObject[] = [
           { path: "/chat", element: <ChatPage /> },
           { path: "/chat/:conversationId", element: <ChatPage /> },
           { path: "/chat/:conversationId/verify", element: <VerificationScreen /> },
+          { path: "/backup", element: <BackupPage /> },
+          { path: "/restore", element: <RestorePage /> },
           { path: "/audit", element: <AuditPage /> },
         ],
       },

@@ -134,6 +134,7 @@ export function MessagingProvider({
   const [state, setState] = useState<InternalMessagingState>(IDLE_STATE);
   const [transportState, setTransportState] =
     useState<InternalTransportState>(IDLE_TRANSPORT_STATE);
+  const [sessionRevision, setSessionRevision] = useState(0);
 
   const sendFrameRef = useRef(sendFrame);
   sendFrameRef.current = sendFrame;
@@ -365,7 +366,7 @@ export function MessagingProvider({
         session.close();
       }
     };
-  }, [userId, socket, effectiveStorageKind]);
+  }, [userId, socket, effectiveStorageKind, sessionRevision]);
 
   useEffect(() => {
     if (!userId || state.userId !== userId || !state.session) {
@@ -439,6 +440,9 @@ export function MessagingProvider({
       },
       markConversationRead: (conversationId: string) => {
         activeTransport?.markConversationRead(conversationId);
+      },
+      reloadSession: () => {
+        setSessionRevision((n) => n + 1);
       },
     }),
     [activeTransport],

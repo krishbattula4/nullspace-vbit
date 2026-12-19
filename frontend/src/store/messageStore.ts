@@ -62,6 +62,12 @@ export interface ConversationMetaRecord {
   historyComplete: boolean;
 }
 
+export interface MessageStoreSnapshot {
+  messages: MessageRecord[];
+  versions: VersionRecord[];
+  meta: ConversationMetaRecord[];
+}
+
 export interface MessageDBSchema extends DBSchema {
   messages: {
     key: string;
@@ -611,5 +617,45 @@ export class MessageStore {
       historyComplete: state.historyComplete,
     };
     await db.put("meta", record);
+  }
+
+  async exportSnapshot(): Promise<MessageStoreSnapshot> {
+    const db = await this.getDb();
+    const tx = db.transaction(["messages", "versions", "meta"], "readonly");
+    const [messages, versions, meta] = await Promise.all([
+      tx.objectStore("messages").getAll(),
+      tx.objectStore("versions").getAll(),
+      tx.objectStore("meta").getAll(),
+    ]);
+    await tx.done;
+    return { messages, versions, meta };
+  }
+
+  async restoreSnapshot(snapshot: MessageStoreSnapshot): Promise<void> {
+    const db = await this.getDb();
+    const tx = db.transaction(["messages", "versions", "meta"], "readwrite");
+    try {
+      const msgStore = tx.objectStore("messages");
+      const verStore = tx.objectStore("versions");
+      const metaStore = tx.objectStore("meta");
+      await Promise.all([msgStore.clear(), verStore.clear(), metaStore.clear()]);
+      for (const msg of snapshot.messages) {
+        await msgStore.put(msg);
+      }
+      for (const ver of snapshot.versions) {
+        await verStore.put(ver);
+      }
+      for (const m of snapshot.meta) {
+        await metaStore.put(m);
+      }
+      await tx.done;
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      throw err;
+    }
   }
 }

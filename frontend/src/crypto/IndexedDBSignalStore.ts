@@ -12,6 +12,20 @@ export interface StoredKeyPair {
   signature?: ArrayBuffer;
 }
 
+export interface SignalStoreSnapshot {
+  identityKeyPair?: KeyPairType<ArrayBuffer>;
+  registrationId?: number;
+  trustedIdentities: Record<string, ArrayBuffer>;
+  preKeys: Array<{ keyId: number; pubKey: ArrayBuffer; privKey: ArrayBuffer }>;
+  signedPreKeys: Array<{
+    keyId: number;
+    pubKey: ArrayBuffer;
+    privKey: ArrayBuffer;
+    signature?: ArrayBuffer;
+  }>;
+  sessions: Record<string, SessionRecordType>;
+}
+
 export interface SignalDBSchema extends DBSchema {
   identity: {
     key: string;
@@ -390,6 +404,175 @@ export class IndexedDBSignalStore implements StorageType {
       }
     }
     await tx.done;
+  }
+
+  // --- Snapshot / Restore ---
+
+  async exportSnapshot(): Promise<SignalStoreSnapshot> {
+    const db = await this.getDb();
+    const tx = db.transaction(
+      ["identity", "trustedIdentities", "preKeys", "signedPreKeys", "sessions"],
+      "readonly",
+    );
+
+    const [
+      rawKeyPair,
+      rawRegistrationId,
+      trustedKeys,
+      trustedVals,
+      preKeyKeys,
+      preKeyVals,
+      signedKeys,
+      signedVals,
+      sessionKeys,
+      sessionVals,
+    ] = await Promise.all([
+      tx.objectStore("identity").get("keyPair"),
+      tx.objectStore("identity").get("registrationId"),
+      tx.objectStore("trustedIdentities").getAllKeys(),
+      tx.objectStore("trustedIdentities").getAll(),
+      tx.objectStore("preKeys").getAllKeys(),
+      tx.objectStore("preKeys").getAll(),
+      tx.objectStore("signedPreKeys").getAllKeys(),
+      tx.objectStore("signedPreKeys").getAll(),
+      tx.objectStore("sessions").getAllKeys(),
+      tx.objectStore("sessions").getAll(),
+    ]);
+    await tx.done;
+
+    const identityKeyPair =
+      rawKeyPair && typeof rawKeyPair !== "number"
+        ? {
+            pubKey: toArrayBuffer(rawKeyPair.pubKey),
+            privKey: toArrayBuffer(rawKeyPair.privKey),
+          }
+        : undefined;
+
+    const registrationId =
+      typeof rawRegistrationId === "number" ? rawRegistrationId : undefined;
+
+    const trustedIdentities: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < trustedKeys.length; i++) {
+      trustedIdentities[String(trustedKeys[i])] = toArrayBuffer(trustedVals[i]);
+    }
+
+    const preKeys: Array<{ keyId: number; pubKey: ArrayBuffer; privKey: ArrayBuffer }> = [];
+    const seenPreKeys = new Set<number>();
+    for (let i = 0; i < preKeyKeys.length; i++) {
+      const n = typeof preKeyKeys[i] === "number" ? (preKeyKeys[i] as number) : Number(preKeyKeys[i]);
+      if (Number.isInteger(n) && n > 0 && !seenPreKeys.has(n)) {
+        seenPreKeys.add(n);
+        preKeys.push({
+          keyId: n,
+          pubKey: toArrayBuffer(preKeyVals[i].pubKey),
+          privKey: toArrayBuffer(preKeyVals[i].privKey),
+        });
+      }
+    }
+    preKeys.sort((a, b) => a.keyId - b.keyId);
+
+    const signedPreKeys: Array<{
+      keyId: number;
+      pubKey: ArrayBuffer;
+      privKey: ArrayBuffer;
+      signature?: ArrayBuffer;
+    }> = [];
+    const seenSigned = new Set<number>();
+    for (let i = 0; i < signedKeys.length; i++) {
+      const n = typeof signedKeys[i] === "number" ? (signedKeys[i] as number) : Number(signedKeys[i]);
+      if (Number.isInteger(n) && n > 0 && !seenSigned.has(n)) {
+        seenSigned.add(n);
+        signedPreKeys.push({
+          keyId: n,
+          pubKey: toArrayBuffer(signedVals[i].pubKey),
+          privKey: toArrayBuffer(signedVals[i].privKey),
+          ...(signedVals[i].signature
+            ? { signature: toArrayBuffer(signedVals[i].signature!) }
+            : {}),
+        });
+      }
+    }
+    signedPreKeys.sort((a, b) => a.keyId - b.keyId);
+
+    const sessions: Record<string, SessionRecordType> = {};
+    for (let i = 0; i < sessionKeys.length; i++) {
+      sessions[String(sessionKeys[i])] = sessionVals[i];
+    }
+
+    return {
+      identityKeyPair,
+      registrationId,
+      trustedIdentities,
+      preKeys,
+      signedPreKeys,
+      sessions,
+    };
+  }
+
+  async restoreSnapshot(snapshot: SignalStoreSnapshot): Promise<void> {
+    const db = await this.getDb();
+    const tx = db.transaction(
+      ["identity", "trustedIdentities", "preKeys", "signedPreKeys", "sessions"],
+      "readwrite",
+    );
+    try {
+      const idStore = tx.objectStore("identity");
+      const tiStore = tx.objectStore("trustedIdentities");
+      const pkStore = tx.objectStore("preKeys");
+      const spkStore = tx.objectStore("signedPreKeys");
+      const sStore = tx.objectStore("sessions");
+
+      await Promise.all([
+        idStore.clear(),
+        tiStore.clear(),
+        pkStore.clear(),
+        spkStore.clear(),
+        sStore.clear(),
+      ]);
+
+      if (snapshot.identityKeyPair) {
+        await idStore.put(
+          {
+            pubKey: toArrayBuffer(snapshot.identityKeyPair.pubKey),
+            privKey: toArrayBuffer(snapshot.identityKeyPair.privKey),
+          },
+          "keyPair",
+        );
+      }
+      if (snapshot.registrationId !== undefined) {
+        await idStore.put(snapshot.registrationId, "registrationId");
+      }
+      for (const [address, pubKey] of Object.entries(snapshot.trustedIdentities)) {
+        await tiStore.put(toArrayBuffer(pubKey), address);
+      }
+      for (const pk of snapshot.preKeys) {
+        await pkStore.put(
+          { pubKey: toArrayBuffer(pk.pubKey), privKey: toArrayBuffer(pk.privKey) },
+          pk.keyId,
+        );
+      }
+      for (const spk of snapshot.signedPreKeys) {
+        await spkStore.put(
+          {
+            pubKey: toArrayBuffer(spk.pubKey),
+            privKey: toArrayBuffer(spk.privKey),
+            ...(spk.signature ? { signature: toArrayBuffer(spk.signature) } : {}),
+          },
+          spk.keyId,
+        );
+      }
+      for (const [address, record] of Object.entries(snapshot.sessions)) {
+        await sStore.put(record, address);
+      }
+      await tx.done;
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      throw err;
+    }
   }
 
   // --- Database Management ---

@@ -118,6 +118,29 @@ export class VerificationStore {
     return records.map(normalizeRecord);
   }
 
+  async exportSnapshot(): Promise<TrustRecord[]> {
+    return this.list();
+  }
+
+  async restoreSnapshot(records: TrustRecord[]): Promise<void> {
+    const db = await this.getDb();
+    const tx = db.transaction("trust", "readwrite");
+    try {
+      await tx.store.clear();
+      for (const rec of records) {
+        await tx.store.put(normalizeRecord(rec));
+      }
+      await tx.done;
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      throw err;
+    }
+  }
+
   async recordFirstUse(peerId: string, identityKey: ArrayBuffer): Promise<TrustRecord> {
     const db = await this.getDb();
     const tx = db.transaction("trust", "readwrite");

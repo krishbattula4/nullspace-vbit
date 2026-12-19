@@ -59,6 +59,7 @@ export function AppShell() {
           {user ? (
             <>
               <Link to="/chat">Chat</Link>
+              <Link to="/backup">Backup</Link>
               <Link to="/audit">Privacy audit</Link>
               <span className="user-badge" data-testid="authenticated-username">
                 {user.username}
