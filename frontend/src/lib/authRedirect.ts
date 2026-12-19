@@ -66,13 +66,23 @@ export function validateReturnDestination(candidate: string | null | undefined):
   const normalizedPathname =
     parsed.pathname === "/chat/" ? DEFAULT_POST_LOGIN_PATH : parsed.pathname;
 
-  if (normalizedPathname === DEFAULT_POST_LOGIN_PATH || normalizedPathname === "/audit") {
+  if (
+    normalizedPathname === DEFAULT_POST_LOGIN_PATH ||
+    normalizedPathname === "/audit" ||
+    normalizedPathname === "/backup"
+  ) {
     return `${normalizedPathname}${parsed.search}${parsed.hash}`;
   }
 
   if (normalizedPathname.startsWith("/chat/")) {
-    const segment = normalizedPathname.slice("/chat/".length);
-    if (segment.length === 0 || segment.includes("/")) {
+    const segments = normalizedPathname.slice("/chat/".length).split("/");
+    const isChatConversation = segments.length === 1;
+    const isChatVerify = segments.length === 2 && segments[1] === "verify";
+    if (!isChatConversation && !isChatVerify) {
+      return null;
+    }
+    const segment = segments[0];
+    if (segment.length === 0) {
       return null;
     }
     let decoded: string;

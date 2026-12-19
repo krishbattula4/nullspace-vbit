@@ -285,11 +285,39 @@ describe("Backup & Restore UI", () => {
     expect(restoreSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("ConversationList shows backup reminder when keys exist without backup, dismisses for session, and hides once backed up", () => {
-    vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
-      makeMessagingValue({ keysStatus: "ok" }),
-    );
+  it("ConversationList hides backup reminder with no conversations, shows it once a conversation exists, dismisses for session, and hides once backed up", () => {
+    const sampleConversation = {
+      id: "conv-1",
+      peer: {
+        user_id: "22222222-2222-4222-8222-222222222222",
+        username: "bob",
+        display_name: "Bob",
+        created_at: "2026-12-19T06:30:55Z",
+      },
+      createdAt: "2026-12-19T06:30:55Z",
+      lastMessageAt: null,
+      unreadCount: 0,
+    };
 
+    const messagingSpy = vi
+      .spyOn(useMessagingModule, "useMessaging")
+      .mockReturnValue(makeMessagingValue({ keysStatus: "ok", conversations: [] }));
+
+    // Brand-new account with 0 conversations -> reminder is hidden.
+    const { unmount: unmountEmpty } = render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <ConversationList />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.queryByText(/Back up your keys so you never lose your messages/i),
+    ).not.toBeInTheDocument();
+    unmountEmpty();
+
+    // Once at least one conversation exists -> reminder appears.
+    messagingSpy.mockReturnValue(
+      makeMessagingValue({ keysStatus: "ok", conversations: [sampleConversation] }),
+    );
     const { unmount } = render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ConversationList />

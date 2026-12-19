@@ -8,6 +8,7 @@ import {
 } from "react";
 import { decodeMessagePayload } from "../crypto/messagePayload";
 import { authFetch } from "../lib/auth";
+import { parseUtcTimestamp } from "../lib/history";
 import { useMessaging } from "../messaging/useMessaging";
 import {
   groupHexChunks,
@@ -37,8 +38,8 @@ function formatTimestamp(iso: string | null): string {
   if (!iso) {
     return "Never";
   }
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) {
+  const parsed = parseUtcTimestamp(iso);
+  if (!parsed) {
     return iso;
   }
   return parsed.toLocaleString();
