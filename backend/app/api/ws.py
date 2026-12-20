@@ -22,7 +22,7 @@ from app.ws.envelope import (
     validate_uuid_str,
 )
 from app.ws.registry import registry
-from app.ws.router import handle_edit_frame, handle_message_frame
+from app.ws.router import handle_delivered_frame, handle_edit_frame, handle_message_frame
 
 AUTH_TIMEOUT_SECONDS: float = 5.0
 HEARTBEAT_INTERVAL_SECONDS: float = 30.0
@@ -236,7 +236,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         frame = parse_client_frame(raw_text)
                     except EnvelopeError as err:
                         correlated_message_id: str | None = None
-                        if msg_type == "EDIT":
+                        if msg_type in ("EDIT", "DELIVERED"):
                             raw_message_id = payload.get("message_id")
                             if raw_message_id is not None:
                                 try:
@@ -254,6 +254,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         await handle_message_frame(user.user_id, websocket, frame)
                     elif frame.type == "EDIT":
                         await handle_edit_frame(user.user_id, websocket, frame)
+                    elif frame.type == "DELIVERED":
+                        await handle_delivered_frame(user.user_id, websocket, frame)
                     else:
                         # Ignore unsupported frame types for now, as specified by the task
                         pass

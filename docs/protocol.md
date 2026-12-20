@@ -226,7 +226,7 @@ type CipherEnvelope = {
 
 10. **`ERROR`**: Server error frame for rejected messages or parser failures.
     - Fields: `code` (string), `detail` (string, optional), `client_msg_id` (UUID, optional), `message_id` (UUID, optional)
-    - `client_msg_id` ties the error to a `MESSAGE` the client sent (the outgoing bubble becomes failed). `message_id` ties it to an `EDIT`, `DELETE` or `RETRACT` of an existing message (for example `forbidden`, `message_not_found`, `already_read`, `not_read`): nothing changed locally, and the UI can show which message was refused and why. An error that names neither is a generic protocol error. The server SHOULD set `message_id` for every refused `EDIT`, `DELETE` and `RETRACT`.
+    - `client_msg_id` ties the error to a `MESSAGE` the client sent (the outgoing bubble becomes failed). `message_id` ties it to a `DELIVERED`, `EDIT`, `DELETE` or `RETRACT` of an existing message (for example `forbidden`, `message_not_found`, `already_read`, `not_read`): nothing changed locally, and the UI can show which message was refused and why. An error that names neither is a generic protocol error. The server SHOULD set `message_id` for every refused `DELIVERED`, `EDIT`, `DELETE` and `RETRACT` when the frame carries a valid canonical lowercase `message_id` UUID.
     ```json
     {
       "v": 1,
@@ -289,8 +289,8 @@ When a received WebSocket data frame violates protocol rules or routing constrai
 | `invalid_frame` | One or more fields failed validation (e.g. non-canonical UUID, invalid ctype, invalid base64, decoded payload > 65536 bytes, non-canonical padding, extra unknown fields). |
 | `conversation_not_found` | The requested conversation does not exist or the authenticated sender is not a participant in the conversation. |
 | `message_not_found` | The target message does not exist or the authenticated caller is not a participant in its conversation. |
-| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit, or editing a deleted or retracted message). |
-| `rate_limited` | The per-user WebSocket message/edit sliding-window rate limit was exceeded. |
+| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit, sender attempting to confirm `DELIVERED` on their own message, or editing a deleted or retracted message). |
+| `rate_limited` | The per-user WebSocket sliding-window rate limit was exceeded (`ws_message` for `MESSAGE`/`EDIT`, or the independent `ws_receipt` bucket for `DELIVERED`). |
 | `internal_error` | Unexpected server error, inconsistent persisted message version state, or concurrent edit retry limit exhausted without committing. |
 
 ### Message Routing and Persistence Flow
@@ -300,7 +300,7 @@ For incoming `MESSAGE` frames:
 1. **Client Transmission**: The client transmits an encrypted `MESSAGE` frame containing `conversation_id`, `client_msg_id`, `ctype` (`1` or `3`), and base64 `body`.
 2. **Envelope Validation**: The frame is checked against protocol version (`v: 1`) and client frame constraints. Malformed frames generate an `ERROR` frame (`invalid_frame`, `unsupported_version`, `unknown_type`), and the WebSocket connection remains open.
 3. **Session & Membership Validation**: A short-lived database session is opened for the frame. The server queries the conversation and verifies that the authenticated `sender_id` matches `user_a_id` or `user_b_id`. If the conversation does not exist or the sender is not a participant, the server sends an `ERROR` frame (`conversation_not_found`), stores no data, and aborts routing.
-4. **Idempotency Enforcement**: The server queries for an existing message using `(sender_id, client_msg_id)`. If found, no new message or version rows are inserted; the server immediately returns the original `ACK` referencing the existing server `message_id` and status. Uniqueness races on concurrent requests are safely handled via database uniqueness constraints and transaction rollbacks.
+4. **Idempotency Enforcement**: The server queries for an existing message using `(sender_id, client_msg_id)`. If found, no new message or version rows are inserted; the server immediately returns the original `ACK` referencing the existing server `message_id` and original `created_at` with a normalized ACK status (`QUEUED` if stored status is `QUEUED`, otherwise `SENT` for `SENT`, `DELIVERED`, or any other stored status). Uniqueness races on concurrent requests are safely handled via `uq_messages_sender_id_client_msg_id` conflict classification and transaction rollbacks without swallowing unrelated integrity errors.
 5. **Ciphertext Storage & Persistence**:
    - Exactly one `Message` row is created with server-generated UUID `id`, `conversation_id`, `sender_id`, `client_msg_id`, and initial status (`SENT` if recipient is online, otherwise `QUEUED`).
    - Exactly one `MessageVersion` row is created (`version_no = 1`, `action = CREATE`, `actor_id = sender_id`, `ctype` from frame).
@@ -311,9 +311,54 @@ For incoming `MESSAGE` frames:
    - An outgoing `MESSAGE` frame is constructed using `message_frame(...)` and pushed to the recipient using `registry.send_to_user(recipient_id, out_frame)`.
    - The message is never routed back to the sender socket.
 7. **Delivery Status & Sender ACK**:
-   - If `send_to_user` delivers to at least one active socket, status is `SENT`.
-   - If the recipient has no active sockets (offline), status is `QUEUED`.
+   - `SENT` means the server accepted the message (and initial push reached at least one active socket when routing live).
+   - `QUEUED` means the message is persisted and awaiting recipient delivery confirmation according to the existing routing behavior (no active recipient sockets received the initial live push).
+   - `DELIVERED` means the recipient client explicitly acknowledged receipt of the message (see below).
+   - Any post-push `SENT <-> QUEUED` status update is conditional on `delivered_at IS NULL` and `read_at IS NULL` so a delayed or failed live push never downgrades a concurrently acknowledged `DELIVERED` or read message.
    - The server transmits an `ACK` frame (`client_msg_id`, `message_id`, `status`, `created_at`) strictly to the originating WebSocket. If the sender has multiple connected tabs, only the tab that submitted the message receives the acknowledgment.
+
+### Message Delivery Acknowledgement Flow
+
+A delivery acknowledgement confirms **receipt by the recipient client** only. It is **not** a read receipt.
+
+For incoming `DELIVERED` frames (`ClientDeliveredFrame`):
+
+1. **Client Transmission & Envelope Validation**: The authenticated recipient sends:
+   ```json
+   {
+     "v": 1,
+     "type": "DELIVERED",
+     "message_id": "44444444-4444-4444-4444-444444444444"
+   }
+   ```
+   Envelope parsing enforces `v == 1`, a canonical lowercase hyphenated `message_id` UUID, and no extra fields. Malformed `DELIVERED` frames return `ERROR` (`invalid_frame`, `missing_version`, or `unsupported_version`) and keep the socket open; a valid canonical `message_id` is correlated in the `ERROR` frame when present, and invalid identifiers are never echoed. Unauthenticated sockets are rejected during the `AUTH` handshake (`4401`).
+2. **Receipt Rate Limiting**: `DELIVERED` uses a dedicated per-user sliding-window bucket (`ws_receipt`, default `300` receipts per `10` seconds shared across all active sockets belonging to the same authenticated user) independent of `ws_message` (`30` per `10` seconds), so receipt bursts do not consume `MESSAGE`/`EDIT` allowance. Malformed frames rejected during envelope parsing do not consume `ws_receipt`; valid canonical `DELIVERED` frames hit `ws_receipt` before database authorization lookups (matching existing `ws_message` conventions). Within the same 10-second window, receipts `1..300` are allowed and receipt `301` returns `ERROR` (`code = "rate_limited"`, `message_id`) with no `retry_after` field, without modifying database state or closing the socket. Clients **MUST** retry rate-limited `DELIVERED` receipts (with backoff) if they want delivery confirmed; otherwise the message can remain `QUEUED` or `SENT`.
+3. **Recipient-Only Authorization**: A short-lived `AsyncSession` loads the target `Message` and its `Conversation` in a single query. Sender and recipient identities are derived strictly from the stored conversation participants and `Message.sender_id` (never from client-supplied fields):
+   - If the message does not exist, or the authenticated caller is not a participant in its conversation (or stored sender membership is inconsistent), the server closes the session and returns `ERROR` (`code = "message_not_found"`, `message_id`) without a `detail` field so existence is never disclosed to third parties.
+   - If the authenticated caller is the original message sender (`caller_id == message.sender_id`), the server closes the session and returns `ERROR` (`code = "forbidden"`, `detail = "only the recipient may confirm delivery"`, `message_id`).
+   - Unauthorized requests never mutate state or notify any user.
+4. **Atomic, Idempotent Transition (Commit-Before-Push)**:
+   - Only messages currently in `SENT` or `QUEUED` with `delivered_at IS NULL` and `read_at IS NULL` transition to `status = "DELIVERED"` and `delivered_at = <current UTC timestamp>`.
+   - The update executes as an atomic conditional `UPDATE` checking `id`, `conversation_id`, `sender_id`, `status IN ('SENT', 'QUEUED')`, `delivered_at IS NULL`, and `read_at IS NULL` so concurrent receipts produce **at most one** transition and concurrent `MESSAGE` fallback updates cannot downgrade `DELIVERED`.
+   - Repeated `DELIVERED` receipts, messages with an existing `delivered_at` or non-null `read_at` (never downgraded), and inconsistent historical rows (never silently repaired) are silent idempotent no-ops: no write occurs and no duplicate notification is pushed.
+   - Original `id`, `conversation_id`, `sender_id`, `client_msg_id`, `created_at`, `read_at`, `current_version`, ciphertext, and all `message_versions` rows remain untouched.
+   - Database exceptions or task cancellations before commit roll back any uncommitted transaction and exit the session without notifying the sender. If cancellation or a transport error interrupts `commit()` itself, the database outcome is ambiguous (the server cannot guarantee rollback prevented persistence), but no live notification is emitted; if the commit landed, history recovery reflects `DELIVERED`. The session closes before any WebSocket send.
+5. **Sender Notification & Offline / Recovery Semantics**:
+   - Only after a confirmed winning transition commit, the server pushes:
+     ```json
+     {
+       "v": 1,
+       "type": "DELIVERED",
+       "message_id": "44444444-4444-4444-4444-444444444444",
+       "delivered_at": "2026-11-18T12:00:05.123456Z"
+     }
+     ```
+     (UTC ISO 8601 ending in `Z`, carrying the persisted `delivered_at`) to **all** active WebSockets belonging to the original sender via `registry.send_to_user(sender_id, out_frame)`.
+   - No success frame is sent back to the recipient.
+   - Failed sender sockets do not roll back the committed delivery state and do not prevent healthy sender sockets from receiving the notification.
+   - If the sender is offline (or disconnects/process crashes between database commit and socket send), the committed `DELIVERED` status and `delivered_at` remain persisted and are recovered via `GET /conversations/{id}/messages`.
+   - **Ordering vs `ACK`**: Because recipient delivery and acknowledgement can finish before `handle_message_frame` writes the sender's `ACK`, a sender MAY receive `DELIVERED` before `ACK` for the same server-generated `message_id`. Clients MUST reconcile early receipts and MUST NOT downgrade `DELIVERED` when a later `SENT` or `QUEUED` `ACK` arrives.
+   - **Limitations**: Database commits and WebSocket sends are not jointly atomic (a crash or cancellation after commit but before `send_to_user` drops the live push, recoverable via history), and `ConnectionRegistry` is process-local (multi-worker deployments require a shared pub/sub broker).
 
 ### Message Edit Routing and Persistence Flow
 
