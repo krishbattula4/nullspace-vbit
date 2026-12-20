@@ -8,7 +8,7 @@ import binascii
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import WebSocket
 from sqlalchemy import select
@@ -36,6 +36,10 @@ from app.ws.registry import registry
 log = logging.getLogger("nullspace.ws.router")
 
 MAX_EDIT_RETRIES: int = 3
+_MESSAGES_IDEMPOTENCY_CONSTRAINT = "uq_messages_sender_id_client_msg_id"
+_SQLITE_MESSAGES_IDEMPOTENCY_MSG = (
+    "UNIQUE constraint failed: messages.sender_id, messages.client_msg_id"
+)
 
 
 def _format_iso_z(dt: datetime) -> str:
@@ -73,6 +77,53 @@ def _get_recipient_id(conversation: Conversation, sender_id: uuid.UUID) -> uuid.
         if sender_id == conversation.user_a_id
         else conversation.user_a_id
     )
+
+
+def _normalize_ack_status(status: MessageStatus | str) -> Literal["SENT", "QUEUED"]:
+    """Normalize persisted message status to an ACK-valid routing status.
+
+    ACK frames only accept SENT or QUEUED. Stored QUEUED maps to QUEUED;
+    every other stored status (SENT, DELIVERED, future READ, etc.) maps to SENT.
+    """
+    status_val = status.value if isinstance(status, MessageStatus) else str(status)
+    return "QUEUED" if status_val == MessageStatus.QUEUED.value else "SENT"
+
+
+def _build_existing_message_ack(client_msg_id: str, existing_msg: Message) -> dict[str, Any]:
+    """Build an ACK frame from an already-persisted message without mutating it."""
+    return ack_frame(
+        client_msg_id=client_msg_id,
+        message_id=str(existing_msg.id),
+        status=_normalize_ack_status(existing_msg.status),
+        created_at=_format_iso_z(existing_msg.created_at),
+    )
+
+
+def _is_message_uniqueness_conflict(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError is caused by (sender_id, client_msg_id) uniqueness."""
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    # Check underlying driver exception first (asyncpg sets constraint_name on orig.__cause__)
+    cause = getattr(orig, "__cause__", None)
+    candidates = [cause, orig] if cause is not None else [orig]
+    has_sqlstate_metadata = False
+    for candidate in candidates:
+        sqlstate = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        constraint_name = getattr(candidate, "constraint_name", None)
+        if sqlstate is not None or constraint_name is not None:
+            has_sqlstate_metadata = True
+        if constraint_name is not None:
+            return (
+                sqlstate == "23505"
+                and constraint_name == _MESSAGES_IDEMPOTENCY_CONSTRAINT
+            )
+    if has_sqlstate_metadata:
+        return False
+
+    # SQLite reports exact message without sqlstate/constraint_name attributes.
+    return str(orig).strip() == _SQLITE_MESSAGES_IDEMPOTENCY_MSG
 
 
 def _is_version_uniqueness_conflict(exc: IntegrityError) -> bool:
@@ -179,17 +230,7 @@ async def handle_message_frame(
         existing_msg = res_existing.scalar_one_or_none()
 
         if existing_msg is not None:
-            status_val = (
-                existing_msg.status.value
-                if isinstance(existing_msg.status, MessageStatus)
-                else str(existing_msg.status)
-            )
-            ack = ack_frame(
-                client_msg_id=frame.client_msg_id,
-                message_id=str(existing_msg.id),
-                status=status_val,
-                created_at=_format_iso_z(existing_msg.created_at),
-            )
+            ack = _build_existing_message_ack(frame.client_msg_id, existing_msg)
             await websocket.send_json(ack)
             return
 
@@ -231,23 +272,15 @@ async def handle_message_frame(
         try:
             await session.commit()
             await session.refresh(msg)
-        except IntegrityError:
+        except IntegrityError as exc:
             await session.rollback()
+            if not _is_message_uniqueness_conflict(exc):
+                raise
             # Handle concurrent duplicate creation race
             res_existing = await session.execute(stmt_existing)
             existing_msg = res_existing.scalar_one_or_none()
             if existing_msg is not None:
-                status_val = (
-                    existing_msg.status.value
-                    if isinstance(existing_msg.status, MessageStatus)
-                    else str(existing_msg.status)
-                )
-                ack = ack_frame(
-                    client_msg_id=frame.client_msg_id,
-                    message_id=str(existing_msg.id),
-                    status=status_val,
-                    created_at=_format_iso_z(existing_msg.created_at),
-                )
+                ack = _build_existing_message_ack(frame.client_msg_id, existing_msg)
                 await websocket.send_json(ack)
                 return
             raise
