@@ -5,6 +5,8 @@ from typing import Self
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+FIXED_DB_MAX_MEDIA_BYTES = 5 * 1024 * 1024 + 16
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -57,6 +59,36 @@ class Settings(BaseSettings):
     rate_limit_ws_message_window: int = Field(default=10, ge=1)
     rate_limit_audit_count: int = Field(default=20, ge=1)
     rate_limit_audit_window: int = Field(default=60, ge=1)
+    # Proposed project defaults for encrypted media relay (P6.2)
+    rate_limit_media_upload_count: int = Field(
+        default=20,
+        ge=1,
+        description="Proposed default per-user media upload attempts per window.",
+    )
+    rate_limit_media_upload_window: int = Field(
+        default=60,
+        ge=1,
+        description="Proposed default media upload rate-limit window in seconds.",
+    )
+    media_ttl_hours: int = Field(
+        default=168,
+        ge=1,
+        description="Proposed default encrypted media lifetime in hours (7 days).",
+    )
+    media_cleanup_interval_seconds: int = Field(
+        default=3600,
+        ge=1,
+        description="Interval in seconds between scheduled expired-media cleanup runs.",
+    )
+    max_media_bytes: int = Field(
+        default=FIXED_DB_MAX_MEDIA_BYTES,
+        ge=1,
+        le=FIXED_DB_MAX_MEDIA_BYTES,
+        description=(
+            "Maximum encrypted media file size in bytes (5 MiB + 16-byte AES-GCM tag; "
+            "cannot exceed fixed DB ck_media_size_range limit of 5242896)."
+        ),
+    )
 
     enable_hsts: bool = False
     max_body_auth_bytes: int = Field(default=16 * 1024, ge=1)
@@ -66,6 +98,20 @@ class Settings(BaseSettings):
 
     ws_enforce_token_expiry: bool = True
     ws_token_grace_seconds: int = Field(default=60, ge=0)
+
+    @model_validator(mode="after")
+    def validate_media_settings(self) -> Self:
+        if not self.media_dir or not self.media_dir.strip():
+            raise ValueError("media_dir must not be empty")
+        if self.max_media_bytes > FIXED_DB_MAX_MEDIA_BYTES:
+            raise ValueError(
+                f"max_media_bytes must not exceed fixed DB limit of {FIXED_DB_MAX_MEDIA_BYTES}"
+            )
+        if self.max_body_media_bytes <= self.max_media_bytes:
+            raise ValueError(
+                "max_body_media_bytes must exceed max_media_bytes to accommodate multipart overhead"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_jwt_secret(self) -> Self:

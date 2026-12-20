@@ -17,7 +17,7 @@ describe("/verify-demo dev-only route", () => {
   });
 
   it("is registered under routes when running in DEV mode", () => {
-    const shellChildren = routes[0]?.children ?? [];
+    const shellChildren = routes.flatMap((r) => r.children ?? []);
     const demoRoute = shellChildren.find((r) => r.path === "/verify-demo");
     expect(import.meta.env.DEV).toBe(true);
     expect(demoRoute).toBeDefined();

@@ -42,6 +42,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "cm-1" }),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -282,6 +284,27 @@ describe("MessageComposer", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.keyDown(screen.getByLabelText("Message Bob"), { key: "Enter" });
     expect(sendMessage).not.toHaveBeenCalled();
+
+    const statusCopyCases: Array<{
+      status: MessagingContextValue["connectionStatus"];
+      text: string;
+    }> = [
+      { status: "connecting", text: "Connecting\u2026" },
+      { status: "authenticating", text: "Getting ready\u2026" },
+      { status: "disconnected", text: "You're offline. We'll send once you're back." },
+    ];
+    for (const c of statusCopyCases) {
+      spy.mockImplementation(() =>
+        makeMessagingValue({
+          connectionStatus: c.status,
+          drafts: { [CONV_1]: currentDraft },
+          sendMessage,
+        }),
+      );
+      rerender(<MessageComposer conversationId={CONV_1} peerDisplayName="Bob" />);
+      expect(screen.getByRole("status")).toHaveTextContent(c.text);
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    }
   });
 
   it("shows character-count warning near limit and blocks messages over 10,000 characters", () => {

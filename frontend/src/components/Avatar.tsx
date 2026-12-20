@@ -8,19 +8,17 @@ export interface AvatarColorPair {
 }
 
 /**
- * High-contrast avatar palette (each background has >= 4.5:1 contrast with #ffffff).
+ * Muted neutral Titanium avatar palette (each background has >= 4.5:1 contrast with #ECECEA).
  */
 const AVATAR_PALETTE: readonly AvatarColorPair[] = [
-  { backgroundColor: "#1d4ed8", color: "#ffffff" },
-  { backgroundColor: "#0f766e", color: "#ffffff" },
-  { backgroundColor: "#6d28d9", color: "#ffffff" },
-  { backgroundColor: "#b45309", color: "#ffffff" },
-  { backgroundColor: "#be123c", color: "#ffffff" },
-  { backgroundColor: "#0369a1", color: "#ffffff" },
-  { backgroundColor: "#4338ca", color: "#ffffff" },
-  { backgroundColor: "#15803d", color: "#ffffff" },
-  { backgroundColor: "#7e22ce", color: "#ffffff" },
-  { backgroundColor: "#c2410c", color: "#ffffff" },
+  { backgroundColor: "#2E3033", color: "#ECECEA" },
+  { backgroundColor: "#3D3A35", color: "#ECECEA" },
+  { backgroundColor: "#4A4945", color: "#ECECEA" },
+  { backgroundColor: "#37393C", color: "#ECECEA" },
+  { backgroundColor: "#524B43", color: "#ECECEA" },
+  { backgroundColor: "#434642", color: "#ECECEA" },
+  { backgroundColor: "#59554E", color: "#ECECEA" },
+  { backgroundColor: "#26282B", color: "#ECECEA" },
 ];
 
 /**

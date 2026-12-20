@@ -61,6 +61,7 @@ function createApiMock(
   listConversations: ReturnType<typeof vi.fn<MessagingApi["listConversations"]>>;
   createConversation: ReturnType<typeof vi.fn<MessagingApi["createConversation"]>>;
   fetchMessages: ReturnType<typeof vi.fn<MessagingApi["fetchMessages"]>>;
+  verifyConversation: ReturnType<typeof vi.fn<NonNullable<MessagingApi["verifyConversation"]>>>;
 } {
   return {
     listConversations: vi
@@ -70,6 +71,9 @@ function createApiMock(
       .fn<MessagingApi["createConversation"]>()
       .mockResolvedValue(makeConversation(CONV_2, peerId)),
     fetchMessages: vi.fn<MessagingApi["fetchMessages"]>().mockResolvedValue([]),
+    verifyConversation: vi
+      .fn<NonNullable<MessagingApi["verifyConversation"]>>()
+      .mockResolvedValue(makeConversation(convId, peerId)),
   };
 }
 
@@ -1200,5 +1204,172 @@ describe("createEncryptedTransport", () => {
       signal: undefined,
     });
     expect(transport.getSnapshot().conversations).toHaveLength(1);
+  });
+
+  it("loads trust states for all listed peers, marks verified best-effort, and executes one-shot continueWithNewKey recovery", async () => {
+    const aliceId = newUserId();
+    const alice2Id = newUserId();
+    const bobId = newUserId();
+    const carolId = newUserId();
+    const daveId = newUserId();
+
+    const bob1 = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+    api.listConversations.mockResolvedValue([
+      makeConversation(CONV_1, bobId, "bob", "Bob", "2026-12-10T10:00:00.000000Z"),
+      makeConversation(CONV_2, carolId, "carol", "Carol", "2026-12-10T09:00:00.000000Z"),
+      makeConversation("99999999-9999-4999-8999-999999999999", daveId, "dave", "Dave", "2026-12-10T08:00:00.000000Z"),
+    ]);
+
+    const { session: aliceSess, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      initialSessionReady: true,
+    });
+
+    // Seed Bob as VERIFIED and Carol as KEY_CHANGED; Dave has no trust record yet -> UNVERIFIED.
+    const bobKey = (await bob1.signal.getIdentityKeyPair())!.pubKey;
+    const carolKey1 = (await (await createPublishedPeer(carolId)).signal.getIdentityKeyPair())!.pubKey;
+    const carolKey2 = (await (await createPublishedPeer(newUserId())).signal.getIdentityKeyPair())!.pubKey;
+    await aliceSess.verificationStore.recordFirstUse(bobId, bobKey);
+    await aliceSess.verificationStore.markVerified(bobId);
+    await aliceSess.verificationStore.recordFirstUse(carolId, carolKey1);
+    await aliceSess.verificationStore.observeIdentity(carolId, carolKey2);
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    expect(transport.getSnapshot().peerTrustStates).toEqual({
+      [bobId]: "VERIFIED",
+      [carolId]: "KEY_CHANGED",
+      [daveId]: "UNVERIFIED",
+    });
+
+    // Server verify failure must not undo local VERIFIED state.
+    api.verifyConversation.mockRejectedValueOnce(new Error("Server offline"));
+    await transport.markPeerVerified(carolId, CONV_2);
+    expect(api.verifyConversation).toHaveBeenCalledWith(CONV_2);
+    expect((await aliceSess.verificationStore.get(carolId))?.state).toBe("VERIFIED");
+    expect(transport.getSnapshot().peerTrustStates?.[carolId]).toBe("VERIFIED");
+
+    // Trigger KEY_CHANGED blocked send for Bob, then recover once with continueWithNewKey.
+    const sentFrames: ClientMessageFrame[] = [];
+    const { session: aliceSendSess, transport: sendTransport } = createSessionAndTransport({
+      userId: alice2Id,
+      api: createApiMock(bobId),
+      initialSessionReady: true,
+      sendFrame: (f) => {
+        if (f.type === "MESSAGE") sentFrames.push(f);
+      },
+    });
+    await aliceSendSess.publishKeys();
+    sendTransport.handleConnectionStatus("authenticated");
+    await sendTransport.refreshConversations();
+
+    const firstSend = sendTransport.sendMessage(CONV_1, "First");
+    expect(firstSend.ok).toBe(true);
+    if (!firstSend.ok) throw new Error("unreachable");
+    await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
+
+    async function publishFreshPeer(peerId: string): Promise<{
+      signal: IndexedDBSignalStore;
+      sessions: SessionManager;
+    }> {
+      const signal = new IndexedDBSignalStore(peerId);
+      const auth = keyServer.createAuthFetch(peerId);
+      const { bundle } = await provisionKeys(peerId, signal);
+      await auth("/keys/bundle", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bundle),
+      });
+      await maintainPrekeys({ userId: peerId, store: signal, authFetch: auth });
+      return { signal, sessions: new SessionManager(peerId, signal, keyServer) };
+    }
+
+    await bob1.signal.wipe();
+    await wipePrekeyState(bobId);
+    const bob2 = await publishFreshPeer(bobId);
+    await aliceSendSess.signalStore.removeAllSessions(bobId);
+
+    const acceptSpy = vi.spyOn(aliceSendSess.sessions, "acceptNewIdentity");
+    const blockedSend = sendTransport.sendMessage(CONV_1, "Blocked");
+    expect(blockedSend.ok).toBe(true);
+    if (!blockedSend.ok) throw new Error("unreachable");
+
+    await vi.waitFor(() => {
+      const m = sendTransport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((x) => x.clientMsgId === blockedSend.clientMsgId);
+      expect(m?.status).toBe("FAILED");
+      expect(m?.errorCode).toBe("identity_changed");
+    });
+    expect(acceptSpy).not.toHaveBeenCalled();
+    expect(sentFrames).toHaveLength(1);
+
+    // Clicking Continue with new key accepts once, retries once, and leaves state KEY_CHANGED.
+    const continueRes = await sendTransport.continueWithNewKey(CONV_1, blockedSend.clientMsgId);
+    expect(continueRes.ok).toBe(true);
+    expect(acceptSpy).toHaveBeenCalledTimes(1);
+    expect(acceptSpy).toHaveBeenCalledWith(bobId);
+    expect(sentFrames).toHaveLength(2);
+    expect(sendTransport.getSnapshot().peerTrustStates?.[bobId]).toBe("KEY_CHANGED");
+
+    // Incoming message from Bob's new key still decrypts and keeps KEY_CHANGED.
+    const incoming = await encryptFromPeer(bob2.sessions, bobId, alice2Id, "Hello after reset", {
+      id: MSG_2,
+    });
+    sendTransport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_2,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: incoming.ctype,
+      body: incoming.frameBody,
+      created_at: "2026-12-10T10:05:00.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(
+        sendTransport
+          .getSnapshot()
+          .timelines[CONV_1]?.messages.some((m) => m.text === "Hello after reset"),
+      ).toBe(true);
+    });
+    expect(sendTransport.getSnapshot().peerTrustStates?.[bobId]).toBe("KEY_CHANGED");
+
+    // Second failure during continueWithNewKey retry shows error and does not loop.
+    const retryErrSpy = vi
+      .spyOn(aliceSendSess.messenger, "retrySend")
+      .mockRejectedValueOnce(new Error("Network down"));
+    await bob2.signal.wipe();
+    await wipePrekeyState(bobId);
+    await publishFreshPeer(bobId);
+    await aliceSendSess.signalStore.removeAllSessions(bobId);
+
+    const blocked2 = sendTransport.sendMessage(CONV_1, "Blocked 2");
+    expect(blocked2.ok).toBe(true);
+    if (!blocked2.ok) throw new Error("unreachable");
+    await vi.waitFor(() => {
+      const m = sendTransport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((x) => x.clientMsgId === blocked2.clientMsgId);
+      expect(m?.errorCode).toBe("identity_changed");
+    });
+
+    const failRes = await sendTransport.continueWithNewKey(CONV_1, blocked2.clientMsgId);
+    expect(failRes.ok).toBe(false);
+    expect(acceptSpy).toHaveBeenCalledTimes(2);
+    expect(retryErrSpy).toHaveBeenCalledTimes(1);
+    const failedAgain = sendTransport
+      .getSnapshot()
+      .timelines[CONV_1]?.messages.find((x) => x.clientMsgId === blocked2.clientMsgId);
+    expect(failedAgain?.status).toBe("FAILED");
+    expect(failedAgain?.errorCode).not.toBe("identity_changed");
+
+    // Calling continueWithNewKey again is rejected (no retry loop).
+    const loopRes = await sendTransport.continueWithNewKey(CONV_1, blocked2.clientMsgId);
+    expect(loopRes.ok).toBe(false);
+    expect(acceptSpy).toHaveBeenCalledTimes(2);
   });
 });

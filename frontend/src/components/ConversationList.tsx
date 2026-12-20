@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import {
+  dismissBackupReminderForSession,
+  hasBackedUpKeys,
+  isBackupReminderDismissed,
+} from "../lib/backupState";
 import {
   ChatApiError,
   createChatApi,
@@ -8,6 +13,7 @@ import {
 } from "../lib/chatApi";
 import type { ChatPeer, ConversationItem } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import { StatusDot } from "../verify/StatusDot";
 import { Avatar } from "./Avatar";
 import "../pages/chat.css";
 
@@ -73,10 +79,20 @@ export function ConversationList({
     conversationsLoading,
     conversationsError,
     activeConversationId,
+    keysStatus,
+    peerTrustStates,
     refreshConversations,
     startConversation,
   } = useMessaging();
   const navigate = useNavigate();
+  const [reminderDismissed, setReminderDismissed] = useState<boolean>(() =>
+    isBackupReminderDismissed(),
+  );
+  const backedUp = hasBackedUpKeys();
+  const hasLocalKeys =
+    keysStatus === "ok" || keysStatus === "skipped" || keysStatus === "failed";
+  const showBackupReminder =
+    hasLocalKeys && !backedUp && !reminderDismissed && conversations.length > 0;
 
   const [searchQuery, setSearchQuery] = useState("");
   const [userResults, setUserResults] = useState<ChatPeer[]>([]);
@@ -321,14 +337,17 @@ export function ConversationList({
                         </span>
                         <span className="conv-item-bottom">
                           <span className="conv-item-username">@{conv.peer.username}</span>
-                          {conv.unreadCount > 0 && (
-                            <span
-                              className="conv-unread-badge"
-                              aria-label={`${conv.unreadCount} unread messages`}
-                            >
-                              {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
-                            </span>
-                          )}
+                          <span className="conv-item-indicators">
+                            <StatusDot state={peerTrustStates?.[conv.peer.user_id] ?? "UNVERIFIED"} />
+                            {conv.unreadCount > 0 && (
+                              <span
+                                className="conv-unread-badge"
+                                aria-label={`${conv.unreadCount} unread messages`}
+                              >
+                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                              </span>
+                            )}
+                          </span>
                         </span>
                       </span>
                     </button>
@@ -407,6 +426,28 @@ export function ConversationList({
           </div>
         )}
       </div>
+
+      {showBackupReminder && (
+        <div className="conv-backup-reminder" role="region" aria-label="Backup reminder">
+          <p className="conv-backup-reminder-text">
+            Back up your keys so you never lose your messages.{" "}
+            <Link to="/backup" className="conv-backup-reminder-link">
+              Back up now
+            </Link>
+          </p>
+          <button
+            type="button"
+            className="conv-backup-dismiss-btn"
+            aria-label="Dismiss backup reminder"
+            onClick={() => {
+              dismissBackupReminderForSession();
+              setReminderDismissed(true);
+            }}
+          >
+            &times;
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

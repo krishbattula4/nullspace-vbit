@@ -104,6 +104,7 @@ const IDLE_TRANSPORT_SNAPSHOT: MessagingTransportSnapshot = {
   timelines: {},
   drafts: {},
   peerTrustStates: {},
+  peerKeyChangeTokens: {},
 };
 
 const IDLE_TRANSPORT_STATE: InternalTransportState = {
@@ -133,6 +134,7 @@ export function MessagingProvider({
   const [state, setState] = useState<InternalMessagingState>(IDLE_STATE);
   const [transportState, setTransportState] =
     useState<InternalTransportState>(IDLE_TRANSPORT_STATE);
+  const [sessionRevision, setSessionRevision] = useState(0);
 
   const sendFrameRef = useRef(sendFrame);
   sendFrameRef.current = sendFrame;
@@ -364,7 +366,7 @@ export function MessagingProvider({
         session.close();
       }
     };
-  }, [userId, socket, effectiveStorageKind]);
+  }, [userId, socket, effectiveStorageKind, sessionRevision]);
 
   useEffect(() => {
     if (!userId || state.userId !== userId || !state.session) {
@@ -421,11 +423,26 @@ export function MessagingProvider({
         }
         return activeTransport.retryMessage(conversationId, clientMsgId);
       },
+      markPeerVerified: async (peerId: string, conversationId?: string) => {
+        if (!activeTransport) {
+          throw new Error("Messaging transport is not ready");
+        }
+        await activeTransport.markPeerVerified(peerId, conversationId);
+      },
+      continueWithNewKey: async (conversationId: string, clientMsgId: string) => {
+        if (!activeTransport) {
+          return { ok: false as const, error: "Messaging transport is not ready" };
+        }
+        return activeTransport.continueWithNewKey(conversationId, clientMsgId);
+      },
       setDraft: (conversationId: string, text: string) => {
         activeTransport?.setDraft(conversationId, text);
       },
       markConversationRead: (conversationId: string) => {
         activeTransport?.markConversationRead(conversationId);
+      },
+      reloadSession: () => {
+        setSessionRevision((n) => n + 1);
       },
     }),
     [activeTransport],
@@ -454,6 +471,7 @@ export function MessagingProvider({
       timelines: snap.timelines,
       drafts: snap.drafts,
       peerTrustStates: snap.peerTrustStates ?? {},
+      peerKeyChangeTokens: snap.peerKeyChangeTokens ?? {},
       ...transportActions,
     };
   }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);

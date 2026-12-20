@@ -327,15 +327,32 @@ async def test_prekeys_constraints(db_session: AsyncSession) -> None:
 
 
 async def test_media_constraints(db_session: AsyncSession) -> None:
-    """Media enforces size_range (<= 5MB) and sha256_length (32 bytes)."""
+    """Media enforces conversation_id FK, size_range (<= 5242896), and sha256_length (32 bytes)."""
     _, u_id = await _create_test_user(db_session, "media_user")
+    _, peer_id = await _create_test_user(db_session, "media_peer")
+    _, conv_id = await _create_test_conversation(db_session, u_id, peer_id)
 
-    # size > 5242880 bytes is rejected
+    # Unknown conversation_id FK is rejected
+    m_bad_conv = Media(
+        conversation_id=uuid.uuid4(),
+        uploader_id=u_id,
+        storage_path="media/bad_conv.bin",
+        mime_type="application/octet-stream",
+        size_bytes=100,
+        sha256=b"x" * 32,
+    )
+    db_session.add(m_bad_conv)
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    # size > 5242896 bytes (5 MiB + 16-byte AES-GCM tag) is rejected
     m_too_big = Media(
+        conversation_id=conv_id,
         uploader_id=u_id,
         storage_path="media/big.bin",
         mime_type="application/octet-stream",
-        size_bytes=5242881,
+        size_bytes=5242897,
         sha256=b"x" * 32,
     )
     db_session.add(m_too_big)
@@ -345,6 +362,7 @@ async def test_media_constraints(db_session: AsyncSession) -> None:
 
     # size 0 is rejected
     m_zero = Media(
+        conversation_id=conv_id,
         uploader_id=u_id,
         storage_path="media/zero.bin",
         mime_type="application/octet-stream",
@@ -356,12 +374,13 @@ async def test_media_constraints(db_session: AsyncSession) -> None:
         await db_session.commit()
     await db_session.rollback()
 
-    # Valid size (5 MB boundary)
+    # Valid size (5 MiB + 16-byte AES-GCM tag boundary)
     m_ok = Media(
+        conversation_id=conv_id,
         uploader_id=u_id,
         storage_path="media/ok.bin",
         mime_type="application/octet-stream",
-        size_bytes=5242880,
+        size_bytes=5242896,
         sha256=b"x" * 32,
     )
     db_session.add(m_ok)
@@ -369,6 +388,7 @@ async def test_media_constraints(db_session: AsyncSession) -> None:
 
     # sha256 not 32 bytes (31 bytes) is rejected
     m_short_sha = Media(
+        conversation_id=conv_id,
         uploader_id=u_id,
         storage_path="media/short.bin",
         mime_type="application/octet-stream",
@@ -382,6 +402,7 @@ async def test_media_constraints(db_session: AsyncSession) -> None:
 
     # sha256 not 32 bytes (33 bytes) is rejected
     m_long_sha = Media(
+        conversation_id=conv_id,
         uploader_id=u_id,
         storage_path="media/long.bin",
         mime_type="application/octet-stream",
@@ -459,7 +480,7 @@ async def test_cascades(db_session: AsyncSession) -> None:
     # 3. Deleting a message sets media.message_id to NULL and keeps the media row
     _, u3_id = await _create_test_user(db_session, "cascade_u3")
     _, u4_id = await _create_test_user(db_session, "cascade_u4")
-    _, conv2_id = await _create_test_conversation(db_session, u3_id, u4_id)
+    conv2, conv2_id = await _create_test_conversation(db_session, u3_id, u4_id)
 
     msg2 = Message(
         conversation_id=conv2_id,
@@ -472,6 +493,7 @@ async def test_cascades(db_session: AsyncSession) -> None:
     msg2_id = msg2.id
 
     med = Media(
+        conversation_id=conv2_id,
         message_id=msg2_id,
         uploader_id=u3_id,
         storage_path="media/attachment.bin",
@@ -492,6 +514,12 @@ async def test_cascades(db_session: AsyncSession) -> None:
     preserved_media = res_med.scalar_one_or_none()
     assert preserved_media is not None
     assert preserved_media.message_id is None
+
+    # Deleting a conversation while media references it is restricted (never silently orphans files)
+    await db_session.delete(conv2)
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
 
 
 async def test_ciphertext_round_trip(db_session: AsyncSession) -> None:

@@ -47,6 +47,10 @@ export interface ChatApi {
     options?: { before?: string; limit?: number; signal?: AbortSignal },
   ): Promise<ServerHistoryMessage[]>;
   searchUsers(query: string, options?: { signal?: AbortSignal }): Promise<ChatPeer[]>;
+  verifyConversation(
+    conversationId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ConversationApiRecord>;
 }
 
 function parseRetryAfter(res: Response): number | null {
@@ -206,6 +210,24 @@ export function createChatApi(authFetch: AuthFetchFn = defaultAuthFetch): ChatAp
         throw new ChatApiError("User search response must be an array", 500, "invalid_response");
       }
       return data.map(parseUserPublic);
+    },
+
+    async verifyConversation(
+      conversationId: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ConversationApiRecord> {
+      const res = await authFetch(
+        `/conversations/${encodeURIComponent(conversationId)}/verify`,
+        {
+          method: "POST",
+          signal: options.signal,
+        },
+      );
+      if (!res.ok) {
+        return throwApiError(res, "Failed to mark conversation verified");
+      }
+      const data: unknown = await res.json();
+      return parseConversationRecord(data);
     },
   };
 }

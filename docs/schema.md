@@ -14,6 +14,7 @@ erDiagram
     users ||--o{ message_versions : "authors"
     users ||--o{ media : "uploads"
     conversations ||--o{ messages : "contains"
+    conversations ||--o{ media : "scopes"
     messages ||--o{ message_versions : "tracks"
     messages ||--o{ media : "references"
 
@@ -82,14 +83,15 @@ erDiagram
 
     media {
         Uuid id PK
+        Uuid conversation_id FK "RESTRICT on delete, not null"
         Uuid message_id FK "SET NULL on delete, nullable"
         Uuid uploader_id FK
         Text storage_path
         String mime_type
-        Integer size_bytes "0 < size <= 5242880 (5 MB)"
+        Integer size_bytes "0 < size <= 5242896 (5 MiB + 16 B tag)"
         LargeBinary sha256 "32-byte blob hash"
         DateTime created_at
-        DateTime expires_at "nullable"
+        DateTime expires_at "nullable, indexed"
     }
 ```
 
@@ -123,10 +125,13 @@ erDiagram
 | `ck_message_versions_ctype_values` | `message_versions` | Check | `ctype IN (1, 3)` | Ciphertext type: `1` (`WhisperMessage` ratchet) or `3` (`PreKeyWhisperMessage` handshake). |
 | `uq_message_versions_message_id_version_no` | `message_versions` | Unique | `(message_id, version_no)` | Monotonically ascending version sequence per message. |
 | `pk_media` | `media` | Primary Key | `id` | Unique media identifier. |
+| `fk_media_conversation_id_conversations` | `media` | Foreign Key | `conversation_id -> conversations.id` | Non-null restrictive FK (`ON DELETE RESTRICT`) scoping media access to conversation participants and preventing silent blob orphaning. |
 | `fk_media_message_id_messages` | `media` | Foreign Key | `message_id -> messages.id` | Nullable FK; sets to `NULL` on message deletion (`ON DELETE SET NULL`). |
 | `fk_media_uploader_id_users` | `media` | Foreign Key | `uploader_id -> users.user_id` | Account that uploaded the encrypted blob. |
-| `ck_media_size_range` | `media` | Check | `0 < size_bytes AND size_bytes <= 5242880` | File attachment size limit (greater than 0 and maximum 5 MB). |
+| `ck_media_size_range` | `media` | Check | `0 < size_bytes AND size_bytes <= 5242896` | Encrypted attachment size limit (`> 0` and `<= 5 MiB + 16-byte AES-GCM authentication tag`). |
 | `ck_media_sha256_length` | `media` | Check | `length(sha256) = 32` | Binary SHA-256 digest of ciphertext blob must be exactly 32 bytes. |
+| `ix_media_conversation_id` | `media` | Index | `conversation_id` | Supports conversation-scoped media lookups. |
+| `ix_media_expires_at` | `media` | Index | `expires_at` | Supports bounded hourly expiry cleanup queries. |
 
 ---
 
@@ -136,7 +141,7 @@ erDiagram
 The Nullspace backend operates under a strict zero-knowledge confidentiality model:
 - Every column holding message payloads or cryptographic keys (`message_versions.ciphertext`, `prekeys.public_key`, `prekeys.signature`, `users.identity_key`, `media.sha256`) uses `LargeBinary` (`BYTEA` on PostgreSQL, `BLOB` on SQLite).
 - Plaintext columns (such as `body`, `content`, or `text`) are forbidden in `messages` and `message_versions`. The only textual / enum columns permitted in messaging tables are metadata columns (`status` and `action`).
-- Within the `messages`, `message_versions`, and `media` tables, the only permitted non-enum text columns are `media.storage_path` (a server-generated UUID-based file path, never client-supplied) and `media.mime_type` (metadata that will be fixed to `application/octet-stream` when P6.2 lands).
+- Within the `messages`, `message_versions`, and `media` tables, the only permitted non-enum text columns are `media.storage_path` (a server-generated canonical `<uuid>.bin` relative filename, never client-supplied) and `media.mime_type` (metadata fixed to `application/octet-stream` by the P6.2 media relay).
 - This invariant is enforced by an automated reflection test in `backend/tests/test_schema.py:test_no_plaintext_columns`.
 
 ### 2. Ordered Pair Invariant (`ordered_pair`)
@@ -162,3 +167,9 @@ The `prekeys` table models published public keys for Double Ratchet / X3DH sessi
 - **Key Kinds**: `SIGNED` (medium-term signed prekey with 64-byte XEdDSA signature) and `ONE_TIME` (ephemeral prekey, `signature` must be NULL, enforced by `ck_prekeys_signature_rule`).
 - **Atomic Consumption**: When peers request a prekey bundle (`GET /keys/bundle/{user_id}`), at most one unconsumed one-time prekey (`consumed_at IS NULL`) is atomically marked consumed (`consumed_at = now`) via conditional update with optimistic concurrency control. Once consumed, an OTPK is never offered again.
 - **Re-registration**: When a user uploads a bundle with a new identity key, the server treats it as re-registration and purges all existing unconsumed one-time prekeys, preventing stale prekeys from being paired with the new identity.
+
+### 6. Encrypted Media Storage, Expiry, and Migration Rules (P6.2)
+- **Opaque Ciphertext Relay**: `media` stores metadata only (`id`, `conversation_id`, `message_id`, `uploader_id`, `storage_path`, `mime_type`, `size_bytes`, `sha256`, `created_at`, `expires_at`). Encrypted bytes live on disk in `MEDIA_DIR/<media_id>.bin` with `mime_type = "application/octet-stream"` and up to `5242896` bytes (`5 MiB + 16-byte` AES-GCM tag). Original image MIME type, key, and IV stay inside the Signal message.
+- **What the Server Knows and Cannot Prove**: The server cannot prove uploaded bytes are encrypted (a malicious client could upload plaintext bytes), `sha256` alone does not establish authenticity, and metadata (`size_bytes`, `uploader_id`, `conversation_id`, `created_at`, `expires_at`) remains visible to the server.
+- **Expiry & Non-Atomic Persistence**: Proposed default TTL is `168` hours (7 days) with hourly cleanup (`3600` s) using keyset pagination and PostgreSQL `FOR UPDATE SKIP LOCKED`. Expiry removes live server copies only (not client/backup copies), and already-authorized open downloads may complete. Filesystem and DB operations are not jointly atomic: uncertain commit outcomes preserve the blob as a recoverable orphan rather than risking deletion of a committed row's file.
+- **Migration & Downgrade Restrictions**: Upgrading to revision `b7c4e91f2a30` runs preflight checks before DDL and fails closed if any legacy `media` row has `message_id IS NULL`, a missing message/conversation, an ambiguous association, or an `uploader_id` who is not a participant. Downgrading drops `media.conversation_id` and fails closed before DDL without deleting or reassigning data if any row has `message_id IS NULL` (preventing irreversible loss of its only conversation association), references a missing message/conversation, has `media.conversation_id` differing from its linked `messages.conversation_id`, has an `uploader_id` who is not a participant in the associated conversation, or has `size_bytes > 5242880`.

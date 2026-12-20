@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   normalizeTimestamp,
+  parseUtcTimestamp,
   parseHistoryPage,
   HistoryParseError,
 } from "./history";
@@ -37,6 +38,26 @@ describe("history.ts parser and normalizer", () => {
 
     it("accepts valid leap year Feb 29", () => {
       expect(normalizeTimestamp("2024-02-29T12:00:00Z")).toBe("2024-02-29T12:00:00.000000Z");
+    });
+  });
+
+  describe("parseUtcTimestamp", () => {
+    it("parses naive, fractional-second naive, Z, and offset strings to the exact UTC instant", () => {
+      const expectedWholeSecond = Date.UTC(2026, 11, 19, 6, 30, 55, 0);
+      const expectedWithMs = Date.UTC(2026, 11, 19, 6, 30, 55, 864);
+
+      expect(parseUtcTimestamp("2026-12-19T06:30:55")?.getTime()).toBe(expectedWholeSecond);
+      expect(parseUtcTimestamp("2026-12-19T06:30:55.864054")?.getTime()).toBe(expectedWithMs);
+      expect(parseUtcTimestamp("2026-12-19T06:30:55Z")?.getTime()).toBe(expectedWholeSecond);
+      expect(parseUtcTimestamp("2026-12-19T12:00:55+05:30")?.getTime()).toBe(expectedWholeSecond);
+      expect(parseUtcTimestamp("2026-12-19T02:30:55-04:00")?.getTime()).toBe(expectedWholeSecond);
+    });
+
+    it("returns null for empty, malformed, or impossible timestamps", () => {
+      expect(parseUtcTimestamp("")).toBeNull();
+      expect(parseUtcTimestamp("   ")).toBeNull();
+      expect(parseUtcTimestamp("not-a-timestamp")).toBeNull();
+      expect(parseUtcTimestamp("2026-02-31T10:00:00")).toBeNull();
     });
   });
 

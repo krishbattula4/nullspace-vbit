@@ -206,3 +206,5 @@ and end-to-end delivery through `createEncryptedTransport` + `createWsClient`),
 then scans every database value and the server log for the plaintext marker. It is not part of
 `npm test` or CI. It does not cover PostgreSQL, a real browser, or features whose server half is not
 built yet (delivery and read receipts, edit, delete, retract, offline flush, media).
+
+- `frontend/src/integration/realBackendEdit.itest.ts`: real-backend message editing (`E1`–`E5`, with `E5` marked `it.fails` pending P5.3).

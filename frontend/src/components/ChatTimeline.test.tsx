@@ -69,6 +69,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn(),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -529,5 +531,166 @@ describe("ChatTimeline", () => {
     expect(screen.queryByRole("button", { name: /New messages/i })).not.toBeInTheDocument();
 
     vi.unstubAllGlobals();
+  });
+
+  it("animates only newly sent or received messages and never animates initial history or prepended older messages", async () => {
+    const user = userEvent.setup();
+    const loadOlderMessages = vi.fn().mockResolvedValue(undefined);
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+
+    const t = (min: number) => new Date(2026, 11, 16, 10, min, 0).toISOString();
+    const hist1 = makeMsg({ localKey: "hist-1", text: "History 1", createdAt: t(10) });
+    const hist2 = makeMsg({ localKey: "hist-2", text: "History 2", createdAt: t(11) });
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: [hist1, hist2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: true,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { container, rerender } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const rowFor = (key: string) =>
+      container.querySelector(`[data-message-key="${key}"] .timeline-row`);
+
+    // Initial history does not animate
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-2")).not.toHaveClass("timeline-row-enter");
+
+    // Prepending older messages on Load older messages does not animate
+    await user.click(screen.getByRole("button", { name: "Load older messages" }));
+    const older0 = makeMsg({ localKey: "hist-0", text: "Older 0", createdAt: t(5) });
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        loadOlderMessages,
+        timelines: {
+          [CONV_ID]: {
+            messages: [older0, hist1, hist2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(rowFor("hist-0")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-2")).not.toHaveClass("timeline-row-enter");
+
+    // Newly sent live message gets the animation class and keeps the same DOM node across SENDING -> SENT
+    const liveOwn = makeMsg({
+      localKey: "live-own",
+      id: null,
+      clientMsgId: "live-own",
+      senderId: ALICE_ID,
+      isOwn: true,
+      text: "Fresh send",
+      status: "SENDING",
+      createdAt: t(12),
+    });
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [older0, hist1, hist2, liveOwn],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    const liveRow = rowFor("live-own");
+    expect(liveRow).toHaveClass("timeline-row-enter");
+    expect(rowFor("hist-1")).not.toHaveClass("timeline-row-enter");
+
+    // Status update SENDING -> SENT reuses the exact same row element without restarting animation
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              older0,
+              hist1,
+              hist2,
+              { ...liveOwn, id: "server-live-own", status: "SENT" },
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+
+    expect(rowFor("live-own")).toBe(liveRow);
+    expect(rowFor("live-own")).toHaveClass("timeline-row-enter");
+  });
+
+  it("renders 'Continue with new key' for identity_changed failed messages and invokes continueWithNewKey on click", async () => {
+    const user = userEvent.setup();
+    const continueWithNewKey = vi
+      .fn()
+      .mockResolvedValue({ ok: true, clientMsgId: "cm-id-change" });
+    const retryMessage = vi.fn();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        continueWithNewKey,
+        retryMessage,
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "cm-id-change",
+                id: null,
+                clientMsgId: "cm-id-change",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Blocked send",
+                createdAt: "2026-12-16T10:00:00.000000Z",
+                status: "FAILED",
+                errorCode: "identity_changed",
+                errorMessage: "Contact's encryption key changed. Message was not sent.",
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    const continueBtn = screen.getByRole("button", { name: "Continue with new key" });
+    expect(continueBtn).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry sending message" })).not.toBeInTheDocument();
+    expect(continueWithNewKey).not.toHaveBeenCalled();
+
+    await user.click(continueBtn);
+    expect(continueWithNewKey).toHaveBeenCalledTimes(1);
+    expect(continueWithNewKey).toHaveBeenCalledWith(CONV_ID, "cm-id-change");
+    expect(retryMessage).not.toHaveBeenCalled();
   });
 });

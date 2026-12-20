@@ -30,6 +30,7 @@ import {
 
 import { clearSessionRedirectState } from "./authRedirect";
 import { clearUserSessionStorage } from "./draftStore";
+import { markAppVisited } from "./introState";
 
 export type AuthEndReason = "none" | "expired" | "logged_out";
 
@@ -122,6 +123,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const wasPersistent = sessionKindRef.current === "local";
       setSessionKind(result.storageKind);
       setUser(result.user);
+      if (result.user) {
+        markAppVisited();
+      }
       if (result.user && result.storageKind === "local") {
         persistUserId(result.user.user_id);
       } else if (!result.user && !result.offline && wasPersistent) {
@@ -268,6 +272,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw new AuthError("Session cleared during login", 401, "not_authenticated");
         }
         setUser(currentUser);
+        markAppVisited();
         if (nextStorageKind === "local") {
           persistUserId(currentUser.user_id);
         }

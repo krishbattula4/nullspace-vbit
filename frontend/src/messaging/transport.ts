@@ -6,7 +6,8 @@ import type { WsConnectionStatus } from "../lib/wsClient";
 export type MessagingApi = Pick<
   ChatApi,
   "listConversations" | "createConversation" | "fetchMessages"
->;
+> &
+  Partial<Pick<ChatApi, "verifyConversation">>;
 
 export type ConnectionStatus = WsConnectionStatus;
 
@@ -71,6 +72,7 @@ export interface MessagingTransportSnapshot {
   timelines: Record<string, ConversationTimelineState>;
   drafts: Record<string, string>;
   peerTrustStates?: Record<string, VerificationState>;
+  peerKeyChangeTokens?: Record<string, string>;
 }
 
 export const EMPTY_TIMELINE_STATE: ConversationTimelineState = {
@@ -97,6 +99,8 @@ export interface MessagingTransport {
   retryLoadMessages(conversationId: string): Promise<void>;
   sendMessage(conversationId: string, text: string): SendMessageResult;
   retryMessage(conversationId: string, clientMsgId: string): SendMessageResult;
+  markPeerVerified(peerId: string, conversationId?: string): Promise<void>;
+  continueWithNewKey(conversationId: string, clientMsgId: string): Promise<SendMessageResult>;
   setDraft(conversationId: string, text: string): void;
   markConversationRead(conversationId: string): void;
   dispose(): void;

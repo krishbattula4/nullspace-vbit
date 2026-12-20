@@ -1,31 +1,33 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import type { VerificationState } from "../crypto/verification";
 import { Avatar } from "../components/Avatar";
 import { ChatTimeline } from "../components/ChatTimeline";
 import { ConversationList } from "../components/ConversationList";
+import { Logo } from "../components/Logo";
 import { MessageComposer } from "../components/MessageComposer";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import { HeaderBadge } from "../verify/HeaderBadge";
+import { KeyChangedBanner } from "../verify/KeyChangedBanner";
+import { VerifyNudge } from "../verify/VerifyNudge";
 import "./chat.css";
 
 function getConnectionBadge(status: ConnectionStatus): {
   label: string;
   className: string;
-} {
+} | null {
   switch (status) {
     case "authenticated":
-      return { label: "Connected", className: "chat-status-pill chat-status-ok" };
+      return null;
     case "connecting":
-      return { label: "Connecting...", className: "chat-status-pill chat-status-warn" };
     case "authenticating":
-      return { label: "Authenticating...", className: "chat-status-pill chat-status-warn" };
     case "reconnecting":
-      return { label: "Reconnecting...", className: "chat-status-pill chat-status-warn" };
-    case "auth_failed":
-      return { label: "Session expired", className: "chat-status-pill chat-status-error" };
     case "disconnected":
     default:
-      return { label: "Disconnected", className: "chat-status-pill chat-status-warn" };
+      return { label: "Reconnecting\u2026", className: "chat-status-pill chat-status-warn" };
+    case "auth_failed":
+      return { label: "Please log in again", className: "chat-status-pill chat-status-error" };
   }
 }
 
@@ -37,11 +39,15 @@ export function ChatPage() {
     conversationsError,
     connectionStatus,
     keysStatus,
+    session,
     peerTrustStates,
+    peerKeyChangeTokens,
     timelines,
     setActiveConversation,
     refreshConversations,
   } = useMessaging();
+  const [dismissedKeyChanges, setDismissedKeyChanges] = useState<Record<string, string>>({});
+  const [messageCount, setMessageCount] = useState<number | null>(null);
 
   useEffect(() => {
     setActiveConversation(conversationId ?? null);
@@ -59,10 +65,48 @@ export function ChatPage() {
   );
 
   const activeTimeline = conversationId ? timelines[conversationId] : undefined;
+  const activeTimelineCount = activeTimeline?.messages.length ?? 0;
+  const lastTimelineMsg =
+    activeTimelineCount > 0 ? activeTimeline!.messages[activeTimelineCount - 1] : undefined;
+  const timelineCountKey = `${activeTimelineCount}:${lastTimelineMsg?.id ?? ""}:${lastTimelineMsg?.status ?? ""}`;
   const connectionBadge = getConnectionBadge(connectionStatus);
   const missingLocalKeys = keysStatus === "missing_local_keys";
+  const activePeerId = activeConversation?.peer.user_id ?? null;
+  const rawActiveTrustState: VerificationState | undefined = activePeerId
+    ? peerTrustStates?.[activePeerId]
+    : undefined;
+  const activeTrustState: VerificationState = rawActiveTrustState ?? "UNVERIFIED";
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!conversationId || !session?.messageStore?.countMessages) {
+      setMessageCount(null);
+      return;
+    }
+    void session.messageStore
+      .countMessages(conversationId)
+      .then((count) => {
+        if (!cancelled) {
+          setMessageCount(count);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMessageCount(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, conversationId, timelineCountKey]);
+  const activeKeyChangeToken = activePeerId
+    ? (peerKeyChangeTokens?.[activePeerId] ?? "key_changed")
+    : "key_changed";
   const activePeerKeyChanged = Boolean(
-    activeConversation && peerTrustStates?.[activeConversation.peer.user_id] === "KEY_CHANGED",
+    activeConversation &&
+      activePeerId &&
+      activeTrustState === "KEY_CHANGED" &&
+      dismissedKeyChanges[activePeerId] !== activeKeyChangeToken,
   );
 
   const isLoadingMissingConversation =
@@ -83,21 +127,30 @@ export function ChatPage() {
       className={`chat-shell${conversationId ? " chat-has-active" : ""}`}
       aria-label="Chat workspace"
     >
+      {missingLocalKeys && (
+        <div
+          className="chat-security-banner chat-security-banner-error chat-security-banner-missing-keys"
+          role="alert"
+        >
+          <span>
+            This account already has encryption keys on another browser or device, and this browser
+            has none. Existing messages can&apos;t be displayed and sending is disabled to protect
+            your identity.
+          </span>
+          <Link to="/restore" className="btn-secondary chat-banner-action">
+            Restore from backup
+          </Link>
+        </div>
+      )}
+
       <div className="chat-sidebar-pane">
         <ConversationList />
       </div>
 
       <div className="chat-main-pane">
-        {missingLocalKeys && (
-          <div className="chat-security-banner chat-security-banner-error" role="alert">
-            This account already has encryption keys on another browser or device, and this browser
-            has none. Existing messages can&apos;t be displayed and sending is disabled to protect
-            your identity.
-          </div>
-        )}
-
         {!conversationId && (
           <div className="chat-welcome">
+            <Logo size={96} className="chat-welcome-logo" />
             <h2>Select a conversation</h2>
             <p>
               Choose a conversation from the list or search for a username to start chatting.
@@ -128,21 +181,43 @@ export function ChatPage() {
                   @{activeConversation.peer.username}
                 </span>
               </div>
-              <span className={connectionBadge.className} role="status" aria-live="polite">
-                {connectionBadge.label}
-              </span>
+              <div className="chat-header-badges">
+                <HeaderBadge
+                  state={activeTrustState}
+                  to={`/chat/${encodeURIComponent(activeConversation.id)}/verify`}
+                  peerName={activeConversation.peer.display_name}
+                />
+                {connectionBadge && (
+                  <span className={connectionBadge.className} role="status" aria-live="polite">
+                    {connectionBadge.label}
+                  </span>
+                )}
+              </div>
             </header>
 
-            {activePeerKeyChanged && (
-              <div className="chat-security-banner chat-security-banner-error" role="alert">
-                Security alert: {activeConversation.peer.display_name}&apos;s encryption key
-                changed. Verify their safety number before trusting new messages.
-              </div>
+            {activePeerKeyChanged && activePeerId && (
+              <KeyChangedBanner
+                peerName={activeConversation.peer.display_name}
+                conversationId={activeConversation.id}
+                onDismiss={() =>
+                  setDismissedKeyChanges((prev) => ({
+                    ...prev,
+                    [activePeerId]: activeKeyChangeToken,
+                  }))
+                }
+              />
             )}
 
             <ChatTimeline
               conversationId={activeConversation.id}
               peer={activeConversation.peer}
+            />
+            <VerifyNudge
+              userId={session?.userId ?? null}
+              conversationId={activeConversation.id}
+              trustState={rawActiveTrustState}
+              messageCount={messageCount}
+              disabled={missingLocalKeys}
             />
             <MessageComposer
               conversationId={activeConversation.id}
@@ -164,9 +239,11 @@ export function ChatPage() {
               <div className="chat-header-peer">
                 <h2 className="chat-header-name">Conversation</h2>
               </div>
-              <span className={connectionBadge.className} role="status" aria-live="polite">
-                {connectionBadge.label}
-              </span>
+              {connectionBadge && (
+                <span className={connectionBadge.className} role="status" aria-live="polite">
+                  {connectionBadge.label}
+                </span>
+              )}
             </header>
 
             {isLoadingMissingConversation && (

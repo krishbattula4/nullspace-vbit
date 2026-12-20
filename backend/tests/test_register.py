@@ -23,7 +23,7 @@ async def test_register_success(client: AsyncClient, db_session: AsyncSession) -
     """Registration returns 201, UserPublic fields, no passwords or hashes, and persists to DB."""
     payload = {
         "username": "alice",
-        "password": "valid_password_123",
+        "password": "Valid_password_123!",
         "display_name": "Alice Wonderland",
     }
     response = await client.post("/auth/register", json=payload)
@@ -51,7 +51,7 @@ async def test_register_success(client: AsyncClient, db_session: AsyncSession) -
 
 async def test_stored_password_hash(client: AsyncClient, db_session: AsyncSession) -> None:
     """Stored password_hash starts with $2b$, verifies against password, and is not plain text."""
-    plain_password = "secure_user_password_456"
+    plain_password = "Secure_user_password_456!"
     payload = {
         "username": "bob_secure",
         "password": plain_password,
@@ -84,7 +84,7 @@ async def test_duplicate_username_conflict(client: AsyncClient) -> None:
     """Duplicate username returns 409 username_taken, and 'Alice' after 'alice' also returns 409."""
     payload = {
         "username": "alice",
-        "password": "password_number_one",
+        "password": "Password_number_one_1!",
     }
     r1 = await client.post("/auth/register", json=payload)
     assert r1.status_code == 201
@@ -97,7 +97,7 @@ async def test_duplicate_username_conflict(client: AsyncClient) -> None:
     # Duplicate with different casing ("Alice" after "alice")
     payload_variant = {
         "username": "Alice",
-        "password": "password_number_two",
+        "password": "Password_number_two_2!",
     }
     r3 = await client.post("/auth/register", json=payload_variant)
     assert r3.status_code == 409
@@ -107,9 +107,9 @@ async def test_duplicate_username_conflict(client: AsyncClient) -> None:
 @pytest.mark.parametrize(
     ("payload", "description"),
     [
-        ({"username": "ab", "password": "valid_password_1"}, "username too short"),
-        ({"username": "alice bob", "password": "valid_password_1"}, "username with a space"),
-        ({"username": "alice!", "password": "valid_password_1"}, "username with a symbol"),
+        ({"username": "ab", "password": "Valid_password_1!"}, "username too short"),
+        ({"username": "alice bob", "password": "Valid_password_1!"}, "username with a space"),
+        ({"username": "alice!", "password": "Valid_password_1!"}, "username with a symbol"),
         ({"username": "valid_user", "password": "short"}, "password shorter than 10"),
         (
             {"username": "valid_user", "password": "€" * 25},
@@ -138,7 +138,7 @@ async def test_display_name_defaulting_and_stripping(client: AsyncClient) -> Non
     # 1. Omitted display_name defaults to username
     r1 = await client.post(
         "/auth/register",
-        json={"username": "user_one", "password": "secure_password_1"},
+        json={"username": "user_one", "password": "Secure_password_1!"},
     )
     assert r1.status_code == 201
     assert r1.json()["display_name"] == "user_one"
@@ -146,7 +146,7 @@ async def test_display_name_defaulting_and_stripping(client: AsyncClient) -> Non
     # 2. display_name=None defaults to username
     r2 = await client.post(
         "/auth/register",
-        json={"username": "user_two", "password": "secure_password_2", "display_name": None},
+        json={"username": "user_two", "password": "Secure_password_2!", "display_name": None},
     )
     assert r2.status_code == 201
     assert r2.json()["display_name"] == "user_two"
@@ -156,7 +156,7 @@ async def test_display_name_defaulting_and_stripping(client: AsyncClient) -> Non
         "/auth/register",
         json={
             "username": "user_three",
-            "password": "secure_password_3",
+            "password": "Secure_password_3!",
             "display_name": "  Custom Name  ",
         },
     )
@@ -204,7 +204,7 @@ async def test_concurrent_registrations_same_username(client: AsyncClient) -> No
 
     payload = {
         "username": "race_user",
-        "password": "concurrent_password_123",
+        "password": "Concurrent_password_123!",
     }
     r1, r2 = await asyncio.gather(
         client.post("/auth/register", json=payload),

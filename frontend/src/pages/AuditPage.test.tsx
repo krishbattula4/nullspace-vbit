@@ -231,7 +231,7 @@ describe("AuditPage", () => {
 
     render(<AuditPage />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/unable to load server audit/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't load the privacy audit/i);
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
     expect(await screen.findByText("alice_demo")).toBeInTheDocument();
@@ -280,7 +280,7 @@ describe("AuditPage", () => {
 
     render(<AuditPage />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/unable to load server audit/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't load the privacy audit/i);
   });
 
   it("copies the full ungrouped hex string on Copy sample and shows Copied", async () => {
@@ -345,7 +345,7 @@ describe("AuditPage", () => {
     expect(screen.queryByText("On your device it reads:")).not.toBeInTheDocument();
   });
 
-  it("redirects /audit to /login when logged out and shows Server audit nav link when logged in", async () => {
+  it("redirects /audit to /login when logged out and shows Privacy audit nav link when logged in", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/health")) {
@@ -386,9 +386,9 @@ describe("AuditPage", () => {
     await waitFor(() => {
       expect(screen.getByTestId("current-pathname")).toHaveTextContent("/login");
     });
-    expect(screen.queryByRole("link", { name: "Server audit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Privacy audit" })).not.toBeInTheDocument();
 
-    // 2. Logged in -> /audit renders AuditPage and shows "Server audit" link
+    // 2. Logged in -> /audit renders AuditPage and shows "Privacy audit" link
     cleanup();
     sessionStorage.setItem(authModule.REFRESH_TOKEN_STORAGE_KEY, "initial-refresh");
     render(
@@ -402,7 +402,7 @@ describe("AuditPage", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "What the server knows about you" }),
     ).toBeInTheDocument();
-    const auditLink = screen.getByRole("link", { name: "Server audit" });
+    const auditLink = screen.getByRole("link", { name: "Privacy audit" });
     expect(auditLink).toHaveAttribute("href", "/audit");
   });
 
@@ -423,5 +423,54 @@ describe("AuditPage", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("alice_demo")).toBeInTheDocument();
     document.documentElement.removeAttribute("data-theme");
+  });
+
+  it("treats timezone-naive server timestamps as UTC across every audit field while preserving Z timestamps", async () => {
+    const naiveFixture: AuditResponse = {
+      ...FULL_AUDIT_FIXTURE,
+      user: {
+        ...FULL_AUDIT_FIXTURE.user,
+        created_at: "2026-12-19T06:30:55",
+      },
+      prekeys: {
+        ...FULL_AUDIT_FIXTURE.prekeys,
+        signed_prekey_created_at: "2026-12-19T06:31:10.864054",
+      },
+      conversations: [
+        {
+          ...FULL_AUDIT_FIXTURE.conversations[0],
+          created_at: "2026-12-19T06:32:00",
+          last_message_at: "2026-12-19T06:33:05.123456",
+        },
+      ],
+      messages: [
+        {
+          ...FULL_AUDIT_FIXTURE.messages[0],
+          created_at: "2026-12-19T06:34:15.500000",
+        },
+      ],
+      generated_at: "2026-12-19T06:35:00Z",
+    };
+
+    vi.spyOn(authModule, "authFetch").mockImplementation(async () => jsonResponse(naiveFixture));
+    render(<AuditPage />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "What the server knows about you" }),
+    ).toBeInTheDocument();
+
+    const expectedJoined = new Date(Date.UTC(2026, 11, 19, 6, 30, 55)).toLocaleString();
+    const expectedSignedPrekey = new Date(Date.UTC(2026, 11, 19, 6, 31, 10, 864)).toLocaleString();
+    const expectedConvCreated = new Date(Date.UTC(2026, 11, 19, 6, 32, 0)).toLocaleString();
+    const expectedLastActivity = new Date(Date.UTC(2026, 11, 19, 6, 33, 5, 123)).toLocaleString();
+    const expectedMsgTime = new Date(Date.UTC(2026, 11, 19, 6, 34, 15, 500)).toLocaleString();
+    const expectedGenerated = new Date(Date.UTC(2026, 11, 19, 6, 35, 0)).toLocaleString();
+
+    expect(screen.getByText(expectedJoined)).toBeInTheDocument();
+    expect(screen.getByText(`#3 (${expectedSignedPrekey})`)).toBeInTheDocument();
+    expect(screen.getByText(expectedConvCreated)).toBeInTheDocument();
+    expect(screen.getByText(expectedLastActivity)).toBeInTheDocument();
+    expect(screen.getByText(expectedMsgTime)).toBeInTheDocument();
+    expect(screen.getByText(`Snapshot generated: ${expectedGenerated}`)).toBeInTheDocument();
   });
 });

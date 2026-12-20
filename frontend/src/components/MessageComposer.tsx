@@ -25,16 +25,16 @@ function getConnectionNotice(status: ConnectionStatus): string | null {
     case "authenticated":
       return null;
     case "connecting":
-      return "Connecting to messaging server... Drafts are saved while you type.";
+      return "Connecting\u2026";
     case "authenticating":
-      return "Signing in to messaging... Drafts are saved while you type.";
+      return "Getting ready\u2026";
     case "reconnecting":
       return "Reconnecting... You can keep typing; sending unlocks once connected.";
     case "auth_failed":
       return "Session expired. Please sign in again to send messages.";
     case "disconnected":
     default:
-      return "Disconnected. Waiting to reconnect before sending.";
+      return "You're offline. We'll send once you're back.";
   }
 }
 
@@ -176,9 +176,23 @@ export function MessageComposer({
         <button
           type="submit"
           className="composer-send-btn"
+          aria-label="Send"
           disabled={!canSend}
         >
-          Send
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 19V5" />
+            <path d="m5 12 7-7 7 7" />
+          </svg>
         </button>
       </form>
 

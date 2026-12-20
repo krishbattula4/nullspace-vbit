@@ -20,6 +20,7 @@ import {
   UNREAD_STORAGE_PREFIX,
   getDraftStorageKey,
 } from "../lib/draftStore";
+import { SPECIAL_CHARACTERS } from "../lib/passwordPolicy";
 import { THEME_STORAGE_KEY } from "../lib/theme";
 import type { WsClient, WsConnectionStatus, WsEventHandler, WsEventName } from "../lib/wsClient";
 import { MessagingProvider } from "../messaging/MessagingProvider";
@@ -133,6 +134,7 @@ describe("Authentication pages and protected routing", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     clearTokens();
     localStorage.clear();
@@ -150,48 +152,131 @@ describe("Authentication pages and protected routing", () => {
       ).toBeInTheDocument();
     });
 
-    it("validates username minimum length (3 chars)", async () => {
-      const fetchMock = stubHealthOnlyFetch();
-      const user = userEvent.setup();
-      renderApp(["/register"]);
-
-      await user.type(screen.getByLabelText("Username"), "ab");
-      await user.type(screen.getByLabelText("Password"), "valid_password_123");
-      await user.type(screen.getByLabelText("Confirm password"), "valid_password_123");
-      await user.click(screen.getByRole("button", { name: "Create account" }));
-
-      expect(screen.getByText("Username must be at least 3 characters.")).toBeInTheDocument();
-      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+    it("exposes the 32-character special character set for password policy", () => {
+      expect(SPECIAL_CHARACTERS).toBe("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~");
+      expect(SPECIAL_CHARACTERS).toHaveLength(32);
     });
 
-    it("validates username maximum length (32 chars)", async () => {
-      const fetchMock = stubHealthOnlyFetch();
+    it("renders AuthSwitch links between LoginPage (/register) and RegisterPage (/login)", async () => {
+      stubHealthOnlyFetch();
       const user = userEvent.setup();
-      renderApp(["/register"]);
+      const { getPathname } = renderApp(["/login"]);
 
-      await user.type(screen.getByLabelText("Username"), "a".repeat(33));
-      await user.type(screen.getByLabelText("Password"), "valid_password_123");
-      await user.type(screen.getByLabelText("Confirm password"), "valid_password_123");
-      await user.click(screen.getByRole("button", { name: "Create account" }));
+      expect(await screen.findByText("New to Nullspace?")).toBeInTheDocument();
+      const toRegister = screen.getByRole("link", { name: /Create your account/i });
+      expect(toRegister).toHaveAttribute("href", "/register");
+      await user.click(toRegister);
 
-      expect(screen.getByText("Username must be at most 32 characters.")).toBeInTheDocument();
-      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+      expect(getPathname()).toBe("/register");
+      expect(await screen.findByText("Already have an account?")).toBeInTheDocument();
+      const toLogin = screen.getByRole("link", { name: /Log in/i });
+      expect(toLogin).toHaveAttribute("href", "/login");
+      await user.click(toLogin);
+
+      expect(getPathname()).toBe("/login");
     });
 
-    it("rejects invalid username characters", async () => {
+    it("disables browser username autofill attributes on LoginPage and RegisterPage", async () => {
+      stubHealthOnlyFetch();
+      renderApp(["/login"]);
+
+      const loginUsername = await screen.findByLabelText("Username");
+      expect(loginUsername).toHaveAttribute("autocomplete", "off");
+      expect(loginUsername).toHaveAttribute("autocapitalize", "none");
+      expect(loginUsername).toHaveAttribute("autocorrect", "off");
+      expect(loginUsername).toHaveAttribute("spellcheck", "false");
+      expect(screen.getByLabelText("Password")).toHaveAttribute("autocomplete", "current-password");
+
+      cleanup();
+      renderApp(["/register"]);
+
+      const registerUsername = await screen.findByLabelText("Username");
+      expect(registerUsername).toHaveAttribute("autocomplete", "off");
+      expect(registerUsername).toHaveAttribute("autocapitalize", "none");
+      expect(registerUsername).toHaveAttribute("autocorrect", "off");
+      expect(registerUsername).toHaveAttribute("spellcheck", "false");
+      expect(screen.getByLabelText("Password")).toHaveAttribute("autocomplete", "new-password");
+      expect(screen.getByLabelText("Confirm password")).toHaveAttribute(
+        "autocomplete",
+        "new-password",
+      );
+    });
+
+    it("validates username minimum length (3 chars) after blur and on submit", async () => {
       const fetchMock = stubHealthOnlyFetch();
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice-1!");
-      await user.type(screen.getByLabelText("Password"), "valid_password_123");
-      await user.type(screen.getByLabelText("Confirm password"), "valid_password_123");
-      await user.click(screen.getByRole("button", { name: "Create account" }));
-
+      const usernameInput = await screen.findByLabelText("Username");
+      await user.type(usernameInput, "ab");
+      // Helper stays in non-error style while still focused/typing.
       expect(
-        screen.getByText("Username may only contain letters, digits, and underscores."),
-      ).toBeInTheDocument();
+        screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p"),
+      ).toHaveClass("field-helper");
+
+      // Blurring after typing switches helper to specific error style.
+      await user.tab();
+      expect(screen.getByText("Username must be at least 3 characters.")).toHaveClass("field-error");
+
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Create account" }));
+
+      expect(screen.getByRole("alert")).toHaveTextContent("Username must be at least 3 characters.");
+      expect(usernameInput).toHaveFocus();
       expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+    });
+
+    it("enforces username maxLength 32 when typing", async () => {
+      stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
+      expect(usernameInput).toHaveAttribute("maxLength", "32");
+      await user.type(usernameInput, "a".repeat(35));
+
+      expect(usernameInput.value).toBe("a".repeat(32));
+    });
+
+    it("strips invalid username characters without altering case and shows error only after blur", async () => {
+      stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
+      expect(
+        screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p"),
+      ).toHaveClass("field-helper");
+      expect(usernameInput).toHaveAttribute("aria-describedby", "register-username-helper");
+
+      await user.type(usernameInput, "Al");
+      expect(
+        screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p"),
+      ).toHaveClass("field-helper");
+
+      await user.tab();
+      expect(screen.getByText("Username must be at least 3 characters.")).toHaveClass("field-error");
+
+      await user.click(usernameInput);
+      await user.paste("i @c.E-1!_2");
+      expect(usernameInput.value).toBe("AlicE1_2");
+      expect(screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p")).toHaveClass(
+        "field-helper-valid",
+      );
+    });
+
+    it("allows usernames starting with digits", async () => {
+      stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
+      await user.type(usernameInput, "123alice");
+      expect(usernameInput.value).toBe("123alice");
+      expect(
+        screen.getByText("3 to 32 characters: letters, numbers and underscores.").closest("p"),
+      ).toHaveClass("field-helper-valid");
     });
 
     it("validates password minimum length (10 chars)", async () => {
@@ -199,12 +284,99 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
-      await user.type(screen.getByLabelText("Password"), "short1234");
-      await user.type(screen.getByLabelText("Confirm password"), "short1234");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
+      await user.type(screen.getByLabelText("Password"), "Short#123");
+      await user.type(screen.getByLabelText("Confirm password"), "Short#123");
       await user.click(screen.getByRole("button", { name: "Create account" }));
 
       expect(screen.getByText("Password must be at least 10 characters.")).toBeInTheDocument();
+      expect(screen.getByLabelText("Password")).toHaveFocus();
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+    });
+
+    it("toggles each of the 5 password checklist items cleanly across all rules", async () => {
+      const fetchMock = stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      await screen.findByLabelText("Username");
+      const checklist = document.getElementById("register-password-checklist")!;
+      const getItems = () => Array.from(checklist.querySelectorAll("li"));
+      expect(getItems()).toHaveLength(5);
+
+      // Initially neutral while empty.
+      expect(getItems().every((li) => li.dataset.state === "neutral")).toBe(true);
+      expect(getItems().every((li) => li.textContent?.includes("not met"))).toBe(true);
+
+      await user.type(screen.getByLabelText("Username"), "Alice_User1");
+      const passwordInput = screen.getByLabelText("Password");
+      expect(passwordInput).toHaveAttribute(
+        "aria-describedby",
+        "register-password-checklist",
+      );
+
+      // Short (< 10) before blur: unmet length stays neutral, other met rules turn green.
+      await user.type(passwordInput, "Short#1");
+      expect(getItems()[0].dataset.state).toBe("neutral"); // >= 10
+      expect(getItems()[1].dataset.state).toBe("met"); // uppercase
+      expect(getItems()[2].dataset.state).toBe("met"); // lowercase
+      expect(getItems()[3].dataset.state).toBe("met"); // special
+      expect(getItems()[4].dataset.state).toBe("met"); // not same as username
+
+      // Blurring turns unmet length item red ("unmet").
+      await user.tab();
+      expect(getItems()[0].dataset.state).toBe("unmet");
+
+      // No uppercase.
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "valid-pass#2026");
+      expect(getItems()[0].dataset.state).toBe("met");
+      expect(getItems()[1].dataset.state).toBe("unmet");
+      expect(getItems()[2].dataset.state).toBe("met");
+      expect(getItems()[3].dataset.state).toBe("met");
+      expect(getItems()[4].dataset.state).toBe("met");
+
+      // No lowercase.
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "VALID-PASS#2026");
+      expect(getItems()[0].dataset.state).toBe("met");
+      expect(getItems()[1].dataset.state).toBe("met");
+      expect(getItems()[2].dataset.state).toBe("unmet");
+      expect(getItems()[3].dataset.state).toBe("met");
+      expect(getItems()[4].dataset.state).toBe("met");
+
+      // No special character (digits/letters only).
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "ValidPass2026");
+      expect(getItems()[0].dataset.state).toBe("met");
+      expect(getItems()[1].dataset.state).toBe("met");
+      expect(getItems()[2].dataset.state).toBe("met");
+      expect(getItems()[3].dataset.state).toBe("unmet");
+      expect(getItems()[4].dataset.state).toBe("met");
+
+      // Space is NOT a special character.
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "Valid Pass 2026");
+      expect(getItems()[3].dataset.state).toBe("unmet");
+
+      // Equal to username case-insensitively turns item 5 unmet.
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "alice_user1");
+      expect(getItems()[0].dataset.state).toBe("met");
+      expect(getItems()[1].dataset.state).toBe("unmet");
+      expect(getItems()[2].dataset.state).toBe("met");
+      expect(getItems()[3].dataset.state).toBe("met");
+      expect(getItems()[4].dataset.state).toBe("unmet");
+
+      // Valid password satisfies all five items.
+      await user.clear(passwordInput);
+      await user.type(passwordInput, "Valid-Pass#2026");
+      expect(getItems().every((li) => li.dataset.state === "met")).toBe(true);
+      expect(
+        getItems().every(
+          (li) => li.textContent?.includes(" met") && !li.textContent?.includes("not met"),
+        ),
+      ).toBe(true);
       expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
     });
 
@@ -218,12 +390,14 @@ describe("Authentication pages and protected routing", () => {
       expect(tooManyBytes.length).toBeLessThan(72);
       expect(new TextEncoder().encode(tooManyBytes).length).toBe(76);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
       await user.type(screen.getByLabelText("Password"), tooManyBytes);
+      expect(screen.getByText("Password is too long (72 bytes maximum)")).toBeInTheDocument();
+
       await user.type(screen.getByLabelText("Confirm password"), tooManyBytes);
       await user.click(screen.getByRole("button", { name: "Create account" }));
 
-      expect(screen.getByText("Password must be at most 72 UTF-8 bytes.")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("Password is too long (72 bytes maximum)");
       expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
     });
 
@@ -232,26 +406,116 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_12345");
-      await user.type(screen.getByLabelText("Password"), "ALICE_12345");
-      await user.type(screen.getByLabelText("Confirm password"), "ALICE_12345");
+      await user.type(await screen.findByLabelText("Username"), "alice_12345");
+      await user.type(screen.getByLabelText("Password"), "Alice_12345");
+      await user.type(screen.getByLabelText("Confirm password"), "Alice_12345");
       await user.click(screen.getByRole("button", { name: "Create account" }));
 
-      expect(screen.getByText("Password must not equal username.")).toBeInTheDocument();
+      expect(screen.getByText("Password cannot be equal to username")).toBeInTheDocument();
       expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
     });
 
-    it("rejects confirmation password mismatch", async () => {
+    it("shows server 422 password validation error under the password field", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return jsonResponse({ status: "ok", db: "ok" });
+        }
+        if (url.endsWith("/auth/register")) {
+          return jsonResponse(
+            {
+              detail: [
+                {
+                  type: "value_error",
+                  loc: ["body"],
+                  msg: "Value error, Password must contain a special character",
+                  input: { username: "alice_01" },
+                },
+              ],
+            },
+            422,
+          );
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Create account" }));
+
+      const errorAlert = await screen.findByText("Password must contain a special character");
+      expect(errorAlert).toHaveAttribute("role", "alert");
+      expect(errorAlert).toHaveAttribute("id", "register-password-error");
+      expect(screen.getByLabelText("Password")).toHaveFocus();
+    });
+
+    it("toggles visibility for both Password and Confirm password on RegisterPage without submitting", async () => {
       const fetchMock = stubHealthOnlyFetch();
       const user = userEvent.setup();
       renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
-      await user.type(screen.getByLabelText("Password"), "correct_horse_battery");
-      await user.type(screen.getByLabelText("Confirm password"), "different_horse_battery");
+      const passwordInput = (await screen.findByLabelText("Password")) as HTMLInputElement;
+      const confirmInput = screen.getByLabelText("Confirm password") as HTMLInputElement;
+      await user.type(passwordInput, "secret_pass_123");
+      await user.type(confirmInput, "secret_pass_123");
+
+      expect(passwordInput.type).toBe("password");
+      expect(confirmInput.type).toBe("password");
+
+      const toggles = screen.getAllByRole("button", { name: "Show password" });
+      expect(toggles).toHaveLength(2);
+      expect(toggles[0]).toHaveAttribute("aria-pressed", "false");
+      expect(toggles[1]).toHaveAttribute("aria-pressed", "false");
+
+      await user.click(toggles[0]);
+      expect(passwordInput.type).toBe("text");
+      expect(confirmInput.type).toBe("password");
+      expect(screen.getByRole("button", { name: "Hide password" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+
+      await user.click(screen.getByRole("button", { name: "Show password" }));
+      expect(confirmInput.type).toBe("text");
+      expect(screen.getAllByRole("button", { name: "Hide password" })).toHaveLength(2);
+
+      await user.click(screen.getAllByRole("button", { name: "Hide password" })[0]);
+      expect(passwordInput.type).toBe("password");
+      expect(confirmInput.type).toBe("text");
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+    });
+
+    it("shows live confirm password match and rejects mismatch on submit focusing confirm input", async () => {
+      const fetchMock = stubHealthOnlyFetch();
+      const user = userEvent.setup();
+      renderApp(["/register"]);
+
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      const confirmInput = screen.getByLabelText("Confirm password");
+      await user.type(confirmInput, "Different-Pass#2026");
+      expect(screen.getByText("Passwords do not match").closest("p")).toHaveClass(
+        "field-feedback-mismatch",
+      );
+
+      await user.clear(confirmInput);
+      await user.type(confirmInput, "Valid-Pass#2026");
+      expect(screen.getByText("Passwords match").closest("p")).toHaveClass(
+        "field-feedback-match",
+      );
+
+      await user.clear(confirmInput);
+      await user.type(confirmInput, "Wrong-Pass#2026");
       await user.click(screen.getByRole("button", { name: "Create account" }));
 
-      expect(screen.getByText("Passwords do not match.")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("Passwords do not match.");
+      expect(confirmInput).toHaveAttribute("aria-describedby", "register-confirm-password-error");
+      expect(confirmInput).toHaveFocus();
       expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
     });
 
@@ -266,7 +530,7 @@ describe("Authentication pages and protected routing", () => {
           expect(init?.method).toBe("POST");
           expect(JSON.parse(String(init?.body))).toEqual({
             username: "alice_01",
-            password: "correct_horse_battery",
+            password: "Valid-Pass#2026",
           });
           return registerDeferred.promise;
         }
@@ -294,9 +558,9 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/register"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice_01");
-      await user.type(screen.getByLabelText("Password"), "correct_horse_battery");
-      await user.type(screen.getByLabelText("Confirm password"), "correct_horse_battery");
+      await user.type(await screen.findByLabelText("Username"), "alice_01");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
 
       const submitBtn = screen.getByRole("button", { name: "Create account" });
       await user.click(submitBtn);
@@ -360,7 +624,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -401,7 +665,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       renderApp(["/login"]);
 
-      const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
       await user.type(usernameInput, "alice");
       await user.type(screen.getByLabelText("Password"), "wrong_password");
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -440,11 +704,11 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      const usernameInput = screen.getByLabelText("Username");
+      const usernameInput = await screen.findByLabelText("Username");
       const passwordInput = screen.getByLabelText("Password");
       const keepSignedInCheckbox = screen.getByLabelText("Keep me signed in") as HTMLInputElement;
 
-      expect(usernameInput).toHaveAttribute("autocomplete", "username");
+      expect(usernameInput).toHaveAttribute("autocomplete", "off");
       expect(passwordInput).toHaveAttribute("autocomplete", "current-password");
       expect(keepSignedInCheckbox.checked).toBe(true);
 
@@ -474,7 +738,7 @@ describe("Authentication pages and protected routing", () => {
       vi.stubGlobal("fetch", fetchMock);
       const user = userEvent.setup();
       renderApp(["/login"]);
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "bad-password");
       await user.click(screen.getByRole("button", { name: "Log in" }));
       expect(await screen.findByText("Too many attempts. Try again in 9 seconds")).toBeInTheDocument();
@@ -510,18 +774,74 @@ describe("Authentication pages and protected routing", () => {
       expect(refreshAttempts).toBe(2);
     });
 
-    it("remembers only the username and toggles password visibility", async () => {
-      stubHealthOnlyFetch();
+    it("starts username empty, clears any legacy nullspace.username on startup, and toggles password visibility without submitting", async () => {
+      localStorage.setItem("nullspace.username", "stale_alice");
+      const fetchMock = stubHealthOnlyFetch();
       const user = userEvent.setup();
       renderApp(["/login"]);
-      await user.type(screen.getByLabelText("Username"), "alice");
+
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
+      expect(usernameInput.value).toBe("");
+      expect(localStorage.getItem("nullspace.username")).toBeNull();
+
+      await user.type(usernameInput, "alice");
       await user.type(screen.getByLabelText("Password"), "secret-password");
       const password = screen.getByLabelText("Password") as HTMLInputElement;
       expect(password.type).toBe("password");
-      await user.click(screen.getByRole("button", { name: "Show password" }));
+
+      const showBtn = screen.getByRole("button", { name: "Show password" });
+      expect(showBtn).toHaveAttribute("aria-pressed", "false");
+      await user.click(showBtn);
+
       expect(password.type).toBe("text");
-      expect(localStorage.getItem("nullspace.username")).toBe("alice");
-      expect(localStorage.getItem("nullspace.username")).not.toContain("secret-password");
+      const hideBtn = screen.getByRole("button", { name: "Hide password" });
+      expect(hideBtn).toHaveAttribute("aria-pressed", "true");
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+
+      await user.click(hideBtn);
+      expect(password.type).toBe("password");
+      expect(screen.getByRole("button", { name: "Show password" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/auth/"))).toHaveLength(0);
+      expect(localStorage.getItem("nullspace.username")).toBeNull();
+    });
+
+    it("trims leading and trailing spaces in Login username only on submit and allows short legacy passwords without registration rules", async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", db: "ok" });
+        if (url.endsWith("/auth/login")) {
+          expect(JSON.parse(String(init?.body))).toEqual({
+            username: "alice",
+            password: "abc",
+          });
+          return jsonResponse({ access_token: "a", refresh_token: "b", token_type: "bearer", expires_in: 900 });
+        }
+        if (url.endsWith("/auth/me")) {
+          return jsonResponse({ user_id: "user-a", username: "alice", display_name: "Alice", created_at: "now" });
+        }
+        if (url.endsWith("/conversations")) return jsonResponse([]);
+        throw new Error(`Unexpected fetch to ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const user = userEvent.setup();
+      const { getPathname } = renderApp(["/login"]);
+
+      const usernameInput = (await screen.findByLabelText("Username")) as HTMLInputElement;
+      expect(document.getElementById("register-password-checklist")).toBeNull();
+      expect(screen.queryByText(/At least 10 characters/i)).not.toBeInTheDocument();
+
+      await user.click(usernameInput);
+      await user.paste("  alice  ");
+      expect(usernameInput.value).toBe("  alice  ");
+
+      await user.type(screen.getByLabelText("Password"), "abc");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
+      expect(getPathname()).toBe("/chat");
     });
 
     it("stores the user id and reacts to cross-tab logout and account changes", async () => {
@@ -596,7 +916,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -642,7 +962,7 @@ describe("Authentication pages and protected routing", () => {
       const { getPathname } = renderApp(["/login"]);
 
       // Whitespace-only username is rejected client-side without calling /auth/login.
-      await user.type(screen.getByLabelText("Username"), "   ");
+      await user.type(await screen.findByLabelText("Username"), "   ");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -684,12 +1004,15 @@ describe("Authentication pages and protected routing", () => {
       expect(screen.queryByRole("heading", { name: "Chat" })).not.toBeInTheDocument();
     });
 
-    it("keeps /spike public for anonymous users", async () => {
-      stubHealthOnlyFetch();
-      const { getPathname } = renderApp(["/spike"]);
-
-      expect(await screen.findByRole("heading", { name: "Signal Protocol Spike" })).toBeInTheDocument();
-      expect(getPathname()).toBe("/spike");
+    it("keeps /spike unregistered outside DEV", async () => {
+      vi.stubEnv("DEV", false);
+      vi.resetModules();
+      const prodRouterModule = await import("../router");
+      const allPaths = prodRouterModule.routes.flatMap((r) => [
+        r.path,
+        ...(r.children ?? []).map((c) => c.path),
+      ]);
+      expect(allPaths).not.toContain("/spike");
     });
 
     it("restores authenticated session on startup with a single refresh even in StrictMode and grants access to protected routes", async () => {
@@ -755,7 +1078,7 @@ describe("Authentication pages and protected routing", () => {
 
       const { getPathname } = renderApp(["/chat"]);
 
-      expect(screen.getByText("Restoring session...")).toBeInTheDocument();
+      expect(screen.getByText("Getting things ready\u2026")).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Chat" })).not.toBeInTheDocument();
 
       refreshDeferred.resolve(jsonResponse({ detail: "token_expired" }, 401));
@@ -1093,7 +1416,7 @@ describe("Authentication pages and protected routing", () => {
 
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByLabelText("Keep me signed in"));
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -1620,7 +1943,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login?next=//evil.com/phish"]);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -1737,56 +2060,79 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      // Defaults to light on LoginPage
+      // Defaults to dark on LoginPage
       expect(getPathname()).toBe("/login");
       expect(await screen.findByRole("heading", { name: "Log in" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
-      const toggleBtn = screen.getByRole("button", { name: "Switch to dark theme" });
-      expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
-
-      // Toggle to dark without reloading page
-      await user.click(toggleBtn);
       expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+      const toggleBtn = screen.getByRole("button", { name: "Switch to light theme" });
+      expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
+
+      // Toggle to light without reloading page
+      await user.click(toggleBtn);
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
       expect(reloadSpy).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Switch to light theme" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: "Switch to dark theme" })).toHaveAttribute(
         "aria-pressed",
-        "true",
+        "false",
       );
 
       // Navigate to RegisterPage: theme persists cleanly across routes
-      await user.click(screen.getByRole("link", { name: "Create one" }));
+      await user.click(screen.getByRole("link", { name: /Create your account/i }));
       expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
 
-      // Return to LoginPage, sign in, enter /chat while staying dark
-      await user.click(screen.getByRole("link", { name: "Log in" }));
+      // Return to LoginPage, sign in, enter /chat while staying light
+      await user.click(screen.getByRole("link", { name: /Log in/i }));
       await user.type(screen.getByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
       expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
 
-      // Simulate reload with saved dark theme on /login after session expiry
+      // Simulate reload with saved light theme on /login after session expiry
       cleanup();
       clearTokens();
       markSessionExpired("/chat/conv-theme-1");
       const reloadedMount = renderApp(["/login"]);
       expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
       expect(reloadedMount.getPathname()).toBe("/login");
 
-      // Toggle back to light and verify persistence on reload
-      await user.click(screen.getByRole("button", { name: "Switch to light theme" }));
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
-      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+      // Toggle back to dark and verify persistence on reload
+      await user.click(screen.getByRole("button", { name: "Switch to dark theme" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
 
       cleanup();
       clearTokens();
       renderApp(["/register"]);
       expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    });
+
+    it("renders the Nullspace keyhole logo in the header and hides Spike and health badge in both DEV and production", async () => {
+      stubHealthOnlyFetch();
+      vi.stubEnv("DEV", true);
+      renderApp(["/login"]);
+
+      expect(await screen.findByRole("heading", { name: "Log in" })).toBeInTheDocument();
+      const brandLink = screen.getByRole("link", { name: "Nullspace" });
+      expect(brandLink).toHaveAttribute("href", "/chat");
+      expect(brandLink.querySelector("svg")).toBeInTheDocument();
+      expect(screen.getByText("nullspace")).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Spike" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/^backend:/i)).not.toBeInTheDocument();
+
+      cleanup();
+      vi.stubEnv("DEV", false);
+      renderApp(["/login"]);
+
+      expect(await screen.findByRole("heading", { name: "Log in" })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Nullspace" })).toHaveAttribute("href", "/chat");
+      expect(screen.queryByRole("link", { name: "Spike" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/^backend:/i)).not.toBeInTheDocument();
     });
   });
 
@@ -1940,7 +2286,7 @@ describe("Authentication pages and protected routing", () => {
         wsClient = c;
       });
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
@@ -2038,7 +2384,7 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const mount1 = renderChatSessionApp(["/login"], api);
 
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByLabelText("Keep me signed in"));
       await user.click(screen.getByRole("button", { name: "Log in" }));
@@ -2064,7 +2410,7 @@ describe("Authentication pages and protected routing", () => {
       );
 
       // Navigate to /audit and back to /chat/conv-1
-      await user.click(screen.getByRole("link", { name: "Server audit" }));
+      await user.click(screen.getByRole("link", { name: "Privacy audit" }));
       expect(mount1.getPathname()).toBe("/audit");
       await user.click(screen.getByRole("link", { name: "Chat" }));
       await user.click(await screen.findByText("Charlie"));
@@ -2121,7 +2467,7 @@ describe("Authentication pages and protected routing", () => {
       const { getPathname } = renderChatSessionApp(["/login"], api);
 
       // Keep me signed in is checked by default
-      await user.type(screen.getByLabelText("Username"), "alice");
+      await user.type(await screen.findByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
       await waitFor(() => {

@@ -396,6 +396,7 @@ async def test_audit_sizes_counts_sample_and_erased_messages(
             ),
             Media(
                 id=uuid.uuid4(),
+                conversation_id=conv_id,
                 message_id=m1_id,
                 uploader_id=alice_id,
                 storage_path="media/a1.bin",
@@ -405,6 +406,7 @@ async def test_audit_sizes_counts_sample_and_erased_messages(
             ),
             Media(
                 id=uuid.uuid4(),
+                conversation_id=conv_id,
                 message_id=None,
                 uploader_id=alice_id,
                 storage_path="media/a2.bin",
@@ -414,6 +416,7 @@ async def test_audit_sizes_counts_sample_and_erased_messages(
             ),
             Media(
                 id=uuid.uuid4(),
+                conversation_id=conv_id,
                 message_id=None,
                 uploader_id=bob_id,
                 storage_path="media/b1.bin",

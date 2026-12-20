@@ -87,6 +87,8 @@ function makeMessagingValue(
     retryLoadMessages: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "cm-1" }),
     retryMessage: vi.fn(),
+    markPeerVerified: vi.fn().mockResolvedValue(undefined),
+    continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "cm-1" }),
     setDraft: vi.fn(),
     markConversationRead: vi.fn(),
     ...overrides,
@@ -555,7 +557,7 @@ describe("ChatPage", () => {
       });
 
       expect(await screen.findByText("Earlier history")).toBeInTheDocument();
-      expect(screen.getByText("Connected")).toBeInTheDocument();
+      expect(document.querySelector(".chat-status-pill")).not.toBeInTheDocument();
 
       const textarea = screen.getByLabelText("Message Bob Builder");
       await user.type(textarea, "Hello live chat!{Enter}");
@@ -630,7 +632,11 @@ describe("ChatPage", () => {
     const alerts = screen.getAllByRole("alert");
     const combined = alerts.map((el) => el.textContent ?? "").join("\n");
     expect(combined).toMatch(/already has encryption keys on another browser/i);
-    expect(combined).toMatch(/Bob Builder's encryption key changed/i);
+    expect(combined).toMatch(/Bob Builder.*their encryption key changed/i);
+    expect(screen.getByRole("link", { name: /Key changed/i })).toHaveAttribute(
+      "href",
+      `/chat/${CONV_BOB}/verify`,
+    );
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
@@ -735,5 +741,53 @@ describe("ChatPage", () => {
 
     document.documentElement.removeAttribute("data-theme");
     localStorage.removeItem(THEME_STORAGE_KEY);
+  });
+
+  it("hides connection pill when authenticated and shows friendly pills otherwise", () => {
+    const spy = vi.spyOn(useMessagingModule, "useMessaging");
+    const statuses: Array<{
+      status: MessagingContextValue["connectionStatus"];
+      expected: string | null;
+      cls?: string;
+    }> = [
+      { status: "authenticated", expected: null },
+      { status: "connecting", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "authenticating", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "reconnecting", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "disconnected", expected: "Reconnecting\u2026", cls: "chat-status-warn" },
+      { status: "auth_failed", expected: "Please log in again", cls: "chat-status-error" },
+    ];
+
+    let rerenderFn: ((ui: React.ReactElement) => void) | null = null;
+    for (const entry of statuses) {
+      spy.mockReturnValue(
+        makeMessagingValue({
+          connectionStatus: entry.status,
+        }),
+      );
+      const tree = (
+        <MemoryRouter initialEntries={[`/chat/${CONV_BOB}`]}>
+          <Routes>
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/chat/:conversationId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>
+      );
+      if (!rerenderFn) {
+        rerenderFn = render(tree).rerender;
+      } else {
+        rerenderFn(tree);
+      }
+
+      const pill = document.querySelector(".chat-status-pill");
+      if (entry.expected === null) {
+        expect(pill).not.toBeInTheDocument();
+      } else {
+        expect(pill).toBeInTheDocument();
+        expect(pill).toHaveAttribute("role", "status");
+        expect(pill).toHaveTextContent(entry.expected);
+        expect(pill).toHaveClass(entry.cls!);
+      }
+    }
   });
 });
