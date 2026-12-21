@@ -14,9 +14,10 @@ import {
   type DraftStore,
   type StorageLike,
 } from "../lib/draftStore";
-import { normalizeTimestamp } from "../lib/history";
+import { normalizeTimestamp, type ServerHistoryMessage } from "../lib/history";
 import {
   MAX_BODY_BYTES,
+  deliveredFrame,
   encodeClientFrame,
   type ClientFrame,
   type ServerFrame,
@@ -45,6 +46,10 @@ export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
 export const DEFAULT_ACK_TIMEOUT_MS = 10_000;
 export const DEFAULT_HISTORY_PAGE_SIZE = CHAT_API_DEFAULT_PAGE_SIZE;
 export const DEFAULT_MAX_SYNC_PAGES = 10;
+export const RECEIPT_BURST_LIMIT = 5;
+export const RECEIPT_PACE_MS = 500;
+export const RECEIPT_MAX_RETRIES = 3;
+export const RECEIPT_RETRY_BASE_MS = 1_000;
 export { UNREAD_STORAGE_PREFIX };
 
 const textEncoder = new TextEncoder();
@@ -81,6 +86,11 @@ export interface EncryptedTransportOptions {
   initialSessionReady?: boolean;
   initialKeysStatus?: KeysStatus;
   broadcastChannelFactory?: (name: string) => BroadcastChannelLike | null;
+  sendFrame?: (frame: ClientFrame) => void | Promise<void>;
+  receiptBurstLimit?: number;
+  receiptPaceMs?: number;
+  receiptMaxRetries?: number;
+  receiptRetryBaseMs?: number;
 }
 
 export interface EncryptedTransport extends MessagingTransport {
@@ -223,6 +233,11 @@ export function createEncryptedTransport(
     initialSessionReady = false,
     initialKeysStatus = "idle",
     broadcastChannelFactory = defaultBroadcastChannelFactory,
+    sendFrame,
+    receiptBurstLimit = RECEIPT_BURST_LIMIT,
+    receiptPaceMs = RECEIPT_PACE_MS,
+    receiptMaxRetries = RECEIPT_MAX_RETRIES,
+    receiptRetryBaseMs = RECEIPT_RETRY_BASE_MS,
   } = options;
 
   const resolvedStorage =
@@ -249,6 +264,16 @@ export function createEncryptedTransport(
   const pendingFrames: ServerFrame[] = [];
   const continuingIdentityMsgIds = new Set<string>();
   const retriedIdentityMsgIds = new Set<string>();
+  const sentDeliveredIds = new Set<string>();
+  const broadcastedDeliveredIds = new Set<string>();
+  const sentDeliveredConversations = new Map<string, string>();
+  const receiptSendTokens = new Map<string, number>();
+  const receiptRetryAttempts = new Map<string, number>();
+  const receiptRetryTimers = new Map<string, unknown>();
+  const queuedDeliveredIds = new Map<string, string>();
+  const deliveredQueue: Array<{ messageId: string; conversationId: string }> = [];
+  const pendingDelivered = new Map<string, string>();
+  const suppressUpdateHydrate = new Set<string>();
 
   let disposed = false;
   let loggedOut = false;
@@ -259,6 +284,10 @@ export function createEncryptedTransport(
   let sessionReady = initialSessionReady;
   let keysStatus: KeysStatus = initialKeysStatus;
   let frameChain: Promise<void> = Promise.resolve();
+  let burstUsed = 0;
+  let paceTimerId: unknown = null;
+  let receiptEpoch = 0;
+  let nextReceiptSendToken = 0;
 
   let resolveSessionReady!: () => void;
   const sessionReadyPromise = initialSessionReady
@@ -607,6 +636,7 @@ export function createEncryptedTransport(
       text,
       decodeFailed,
       createdAt: record.createdAt,
+      deliveredAt: record.deliveredAt,
       status: record.status,
       errorCode: reason?.errorCode,
       errorMessage: reason?.errorMessage,
@@ -684,10 +714,21 @@ export function createEncryptedTransport(
   if (channel) {
     channel.onmessage = (event: MessageEvent) => {
       if (disposed) return;
-      const data = event?.data as { type?: unknown; conversationId?: unknown } | null;
+      const data = event?.data as {
+        type?: unknown;
+        conversationId?: unknown;
+        messageId?: unknown;
+      } | null;
       if (!data || typeof data !== "object") return;
       if (data.type === "conv_updated" && typeof data.conversationId === "string") {
         void hydrateTimeline(data.conversationId);
+      } else if (data.type === "delivered_sent" && typeof data.messageId === "string") {
+        sentDeliveredIds.add(data.messageId);
+        removeQueuedDelivered(data.messageId);
+      } else if (data.type === "delivered_retry" && typeof data.messageId === "string") {
+        if (!sentDeliveredConversations.has(data.messageId)) {
+          sentDeliveredIds.delete(data.messageId);
+        }
       }
     };
   }
@@ -698,6 +739,338 @@ export function createEncryptedTransport(
       channel.postMessage({ type: "conv_updated", conversationId });
     } catch {
       // Ignore closed or unsupported channel errors.
+    }
+  }
+
+  function notifyDeliveredSent(messageId: string): void {
+    if (disposed || !channel) return;
+    try {
+      channel.postMessage({ type: "delivered_sent", messageId });
+      broadcastedDeliveredIds.add(messageId);
+    } catch {
+      // Ignore closed or unsupported channel errors.
+    }
+  }
+
+  function notifyDeliveredRetry(messageId: string): void {
+    if (disposed || !channel) return;
+    try {
+      channel.postMessage({ type: "delivered_retry", messageId });
+    } catch {
+      // Ignore closed or unsupported channel errors.
+    }
+  }
+
+  function removeQueuedDelivered(messageId: string): void {
+    if (!queuedDeliveredIds.delete(messageId)) {
+      return;
+    }
+    const idx = deliveredQueue.findIndex((item) => item.messageId === messageId);
+    if (idx !== -1) {
+      deliveredQueue.splice(idx, 1);
+    }
+  }
+
+  function clearReceiptPaceTimer(): void {
+    if (paceTimerId !== null) {
+      timer.clearTimeout(paceTimerId);
+      paceTimerId = null;
+    }
+  }
+
+  function clearReceiptRetryTimer(messageId: string): void {
+    const timerId = receiptRetryTimers.get(messageId);
+    if (timerId !== undefined) {
+      timer.clearTimeout(timerId);
+      receiptRetryTimers.delete(messageId);
+    }
+  }
+
+  function resetReceiptTracking(): void {
+    receiptEpoch += 1;
+    clearReceiptPaceTimer();
+    for (const timerId of receiptRetryTimers.values()) {
+      timer.clearTimeout(timerId);
+    }
+    receiptRetryTimers.clear();
+    receiptRetryAttempts.clear();
+    sentDeliveredConversations.clear();
+    receiptSendTokens.clear();
+    broadcastedDeliveredIds.clear();
+    burstUsed = 0;
+    sentDeliveredIds.clear();
+    queuedDeliveredIds.clear();
+    deliveredQueue.length = 0;
+  }
+
+  function dequeueNextReceipt(): { messageId: string; conversationId: string } | null {
+    if (deliveredQueue.length === 0) {
+      return null;
+    }
+    const activeId = snapshot.activeConversationId;
+    let pickIdx = 0;
+    if (activeId) {
+      const openChatIdx = deliveredQueue.findIndex((item) => item.conversationId === activeId);
+      if (openChatIdx !== -1) {
+        pickIdx = openChatIdx;
+      }
+    }
+    const [picked] = deliveredQueue.splice(pickIdx, 1);
+    queuedDeliveredIds.delete(picked.messageId);
+    return picked;
+  }
+
+  async function dispatchClientFrameImpl(
+    frame: ClientFrame,
+    send: (frame: ClientFrame) => void | Promise<void>,
+  ): Promise<void> {
+    if (disposed) {
+      throw new Error("Messaging transport is closed.");
+    }
+    const wireBytes = textEncoder.encode(encodeClientFrame(frame)).byteLength;
+    if (wireBytes > MAX_WIRE_FRAME_BYTES) {
+      throw new Error(`Message size exceeds maximum ${MAX_WIRE_FRAME_BYTES} bytes.`);
+    }
+    if (frame.type === "MESSAGE") {
+      armAckTimeout(frame.conversation_id, frame.client_msg_id);
+      try {
+        await send(frame);
+      } catch (err) {
+        clearPendingAck(frame.client_msg_id);
+        throw err;
+      }
+      return;
+    }
+    await send(frame);
+  }
+
+  function sendReceiptFrame(item: { messageId: string; conversationId: string }): void {
+    if (disposed || !sendFrame || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    if (sentDeliveredIds.has(item.messageId)) {
+      return;
+    }
+    let frame: ClientFrame;
+    try {
+      frame = deliveredFrame(item.messageId);
+    } catch {
+      return;
+    }
+    const sendEpoch = receiptEpoch;
+    const sendToken = ++nextReceiptSendToken;
+    sentDeliveredIds.add(item.messageId);
+    sentDeliveredConversations.set(item.messageId, item.conversationId);
+    receiptSendTokens.set(item.messageId, sendToken);
+    void dispatchClientFrameImpl(frame, sendFrame)
+      .then(() => {
+        if (
+          !disposed &&
+          sendEpoch === receiptEpoch &&
+          receiptSendTokens.get(item.messageId) === sendToken
+        ) {
+          notifyDeliveredSent(item.messageId);
+        }
+      })
+      .catch(() => {
+        // Failed send must not be treated as delivered; keep eligible for retry/sync.
+        if (
+          sendEpoch === receiptEpoch &&
+          receiptSendTokens.get(item.messageId) === sendToken
+        ) {
+          receiptSendTokens.delete(item.messageId);
+          sentDeliveredConversations.delete(item.messageId);
+          sentDeliveredIds.delete(item.messageId);
+        }
+      });
+  }
+
+  function handleRateLimitedReceipt(messageId: string, conversationId: string): void {
+    clearReceiptRetryTimer(messageId);
+    receiptSendTokens.delete(messageId);
+    sentDeliveredConversations.delete(messageId);
+    sentDeliveredIds.delete(messageId);
+    if (broadcastedDeliveredIds.delete(messageId)) {
+      notifyDeliveredRetry(messageId);
+    }
+
+    const attempts = receiptRetryAttempts.get(messageId) ?? 0;
+    if (
+      disposed ||
+      snapshot.connectionStatus !== "authenticated" ||
+      attempts >= receiptMaxRetries
+    ) {
+      return;
+    }
+
+    receiptRetryAttempts.set(messageId, attempts + 1);
+    const delayMs = receiptRetryBaseMs * 2 ** attempts;
+    const retryEpoch = receiptEpoch;
+    const timerId = timer.setTimeout(() => {
+      receiptRetryTimers.delete(messageId);
+      if (
+        disposed ||
+        retryEpoch !== receiptEpoch ||
+        snapshot.connectionStatus !== "authenticated" ||
+        sentDeliveredIds.has(messageId) ||
+        queuedDeliveredIds.has(messageId)
+      ) {
+        return;
+      }
+      deliveredQueue.push({ messageId, conversationId });
+      queuedDeliveredIds.set(messageId, conversationId);
+      pumpReceiptQueue();
+    }, delayMs);
+    receiptRetryTimers.set(messageId, timerId);
+  }
+
+  function onReceiptPaceTick(): void {
+    paceTimerId = null;
+    if (disposed || !sendFrame || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    while (deliveredQueue.length > 0) {
+      const next = dequeueNextReceipt();
+      if (!next) break;
+      if (sentDeliveredIds.has(next.messageId)) continue;
+      sendReceiptFrame(next);
+      scheduleReceiptPaceTimer();
+      return;
+    }
+    burstUsed = 0;
+  }
+
+  function scheduleReceiptPaceTimer(): void {
+    if (paceTimerId !== null || disposed) {
+      return;
+    }
+    paceTimerId = timer.setTimeout(onReceiptPaceTick, receiptPaceMs);
+  }
+
+  function pumpReceiptQueue(): void {
+    if (disposed || !sendFrame || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    while (deliveredQueue.length > 0 && burstUsed < receiptBurstLimit) {
+      const next = dequeueNextReceipt();
+      if (!next) break;
+      if (sentDeliveredIds.has(next.messageId)) continue;
+      burstUsed += 1;
+      sendReceiptFrame(next);
+    }
+    if (deliveredQueue.length > 0 || burstUsed > 0) {
+      scheduleReceiptPaceTimer();
+    }
+  }
+
+  async function isMessageDurablyStored(messageId: string): Promise<boolean> {
+    try {
+      const versions = await session.messageStore.getVersions(messageId);
+      if (versions.some((v) => v.versionNo === 1)) {
+        return true;
+      }
+      const [failedEnv, record] = await Promise.all([
+        session.messageStore.getFailedEnvelope(messageId),
+        session.messageStore.getMessage(messageId),
+      ]);
+      return Boolean(failedEnv && record);
+    } catch {
+      return false;
+    }
+  }
+
+  async function enqueueReceiptIfEligible(
+    conversationId: string,
+    messageId: string,
+    senderId: string,
+    serverMeta?: { serverDeliveredAt?: string | null; serverStatus?: string },
+  ): Promise<boolean> {
+    if (disposed || !sendFrame) return false;
+    if (senderId === userId) return false;
+    if (
+      serverMeta?.serverDeliveredAt !== undefined &&
+      serverMeta.serverDeliveredAt !== null
+    ) {
+      return false;
+    }
+    if (serverMeta?.serverStatus === "DELIVERED") {
+      return false;
+    }
+    if (sentDeliveredIds.has(messageId) || queuedDeliveredIds.has(messageId)) {
+      return false;
+    }
+    if (snapshot.connectionStatus !== "authenticated") {
+      return false;
+    }
+    const stored = await isMessageDurablyStored(messageId);
+    if (!stored) {
+      return false;
+    }
+    if (
+      disposed ||
+      snapshot.connectionStatus !== "authenticated" ||
+      sentDeliveredIds.has(messageId) ||
+      queuedDeliveredIds.has(messageId)
+    ) {
+      return false;
+    }
+    deliveredQueue.push({ messageId, conversationId });
+    queuedDeliveredIds.set(messageId, conversationId);
+    return true;
+  }
+
+  async function applyHistoryDeliveryMetadata(
+    messages: ServerHistoryMessage[],
+  ): Promise<void> {
+    for (const m of messages) {
+      if (disposed) return;
+      if (m.senderId === userId && m.deliveredAt !== null) {
+        await session.messageStore.setDeliveredAt(m.id, m.deliveredAt).catch(() => {});
+      }
+    }
+    if (pendingDelivered.size === 0) {
+      return;
+    }
+    for (const [messageId, deliveredAt] of Array.from(pendingDelivered.entries())) {
+      if (disposed) return;
+      let exists = false;
+      try {
+        exists = Boolean(await session.messageStore.getMessage(messageId));
+      } catch {
+        exists = false;
+      }
+      if (exists) {
+        pendingDelivered.delete(messageId);
+        await session.messageStore.setStatus(messageId, "DELIVERED").catch(() => {});
+        await session.messageStore.setDeliveredAt(messageId, deliveredAt).catch(() => {});
+      }
+    }
+  }
+
+  async function queueReceiptsForHistoryMessages(
+    conversationId: string,
+    messages: ServerHistoryMessage[],
+  ): Promise<void> {
+    if (disposed || !sendFrame || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    let queuedAny = false;
+    for (const m of messages) {
+      if (disposed) return;
+      if (m.senderId === userId) continue;
+      if (m.deliveredAt !== null || m.readAt !== null || m.status === "DELIVERED") continue;
+      const isDeleted = m.versions.some((v) => v.action === "DELETE" || v.erasedAt !== null);
+      if (isDeleted) continue;
+      const queued = await enqueueReceiptIfEligible(conversationId, m.id, m.senderId, {
+        serverDeliveredAt: m.deliveredAt,
+        serverStatus: m.status,
+      });
+      if (queued) {
+        queuedAny = true;
+      }
+    }
+    if (queuedAny) {
+      pumpReceiptQueue();
     }
   }
 
@@ -754,6 +1127,9 @@ export function createEncryptedTransport(
           : "Message could not be sent.",
       });
     }
+    if (data.messageId && suppressUpdateHydrate.has(data.messageId)) {
+      return;
+    }
     void (async () => {
       const cid = await findConversationIdForMessage(data.messageId, data.clientMsgId);
       if (cid && !disposed) {
@@ -808,8 +1184,27 @@ export function createEncryptedTransport(
     if (frame.type === "ACK") {
       clearPendingAck(frame.client_msg_id);
       failedSendReasons.delete(frame.client_msg_id);
-      await session.handleServerFrame(frame);
+      const hasBufferedDelivered = pendingDelivered.has(frame.message_id);
+      if (hasBufferedDelivered) {
+        suppressUpdateHydrate.add(frame.message_id);
+      }
+      try {
+        await session.handleServerFrame(frame);
+      } finally {
+        if (hasBufferedDelivered) {
+          suppressUpdateHydrate.delete(frame.message_id);
+        }
+      }
       if (disposed) return;
+      const bufferedDeliveredAt = pendingDelivered.get(frame.message_id);
+      if (bufferedDeliveredAt !== undefined) {
+        pendingDelivered.delete(frame.message_id);
+        await session.messageStore.setStatus(frame.message_id, "DELIVERED").catch(() => {});
+        await session.messageStore
+          .setDeliveredAt(frame.message_id, bufferedDeliveredAt)
+          .catch(() => {});
+        if (disposed) return;
+      }
       const cid = await findConversationIdForMessage(frame.message_id, frame.client_msg_id);
       if (cid) {
         await hydrateTimeline(cid);
@@ -820,6 +1215,13 @@ export function createEncryptedTransport(
     }
 
     if (frame.type === "ERROR") {
+      if (frame.code === "rate_limited" && frame.message_id && !frame.client_msg_id) {
+        const receiptConversationId = sentDeliveredConversations.get(frame.message_id);
+        if (receiptConversationId) {
+          handleRateLimitedReceipt(frame.message_id, receiptConversationId);
+          return;
+        }
+      }
       if (frame.client_msg_id) {
         clearPendingAck(frame.client_msg_id);
         failedSendReasons.set(frame.client_msg_id, {
@@ -838,8 +1240,38 @@ export function createEncryptedTransport(
       return;
     }
 
+    if (frame.type === "DELIVERED") {
+      let existing: MessageRecord | undefined;
+      try {
+        existing = await session.messageStore.getMessage(frame.message_id);
+      } catch {
+        existing = undefined;
+      }
+      if (!existing) {
+        pendingDelivered.set(frame.message_id, frame.delivered_at);
+        return;
+      }
+      suppressUpdateHydrate.add(frame.message_id);
+      try {
+        await session.handleServerFrame(frame);
+      } finally {
+        suppressUpdateHydrate.delete(frame.message_id);
+      }
+      if (disposed) return;
+      await session.messageStore
+        .setDeliveredAt(frame.message_id, frame.delivered_at)
+        .catch(() => {});
+      if (disposed) return;
+      const cid =
+        existing.conversationId ?? (await findConversationIdForMessage(frame.message_id));
+      if (cid) {
+        await hydrateTimeline(cid);
+        notifyOtherTabs(cid);
+      }
+      return;
+    }
+
     if (
-      frame.type === "DELIVERED" ||
       frame.type === "READ" ||
       frame.type === "EDIT" ||
       frame.type === "DELETE" ||
@@ -878,6 +1310,17 @@ export function createEncryptedTransport(
 
     await session.handleServerFrame(frame);
     if (disposed) return;
+
+    if (frame.sender_id !== userId) {
+      const queued = await enqueueReceiptIfEligible(
+        frame.conversation_id,
+        frame.message_id,
+        frame.sender_id,
+      );
+      if (queued) {
+        pumpReceiptQueue();
+      }
+    }
 
     if (!existedInStoreBefore) {
       bumpDisplayLimit(frame.conversation_id, 1);
@@ -956,8 +1399,13 @@ export function createEncryptedTransport(
 
     void refreshPeerTrustState(peerId);
 
+    const fetchedMessages: ServerHistoryMessage[] = [];
     const syncRes = await session.syncConversation(conversationId, peerId, {
-      fetchPage: (cid, opts) => api.fetchMessages(cid, opts),
+      fetchPage: async (cid, opts) => {
+        const page = await api.fetchMessages(cid, opts);
+        fetchedMessages.push(...page);
+        return page;
+      },
       pageSize,
       maxPages: maxSyncPages,
     });
@@ -977,6 +1425,11 @@ export function createEncryptedTransport(
     syncedConversations.add(conversationId);
     historyRefreshNeeded.delete(conversationId);
 
+    await applyHistoryDeliveryMetadata(fetchedMessages);
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) {
+      return;
+    }
+
     await refreshPeerTrustState(peerId);
     await hydrateTimeline(conversationId, {
       isLoadingInitial: false,
@@ -984,6 +1437,11 @@ export function createEncryptedTransport(
       error: null,
     });
 
+    if (disposed || initialRequestSeq.get(conversationId) !== seq) {
+      return;
+    }
+
+    await queueReceiptsForHistoryMessages(conversationId, fetchedMessages);
     if (disposed || initialRequestSeq.get(conversationId) !== seq) {
       return;
     }
@@ -1106,6 +1564,8 @@ export function createEncryptedTransport(
     pendingOptimistic.clear();
     failedSendReasons.clear();
     pendingFrames.length = 0;
+    pendingDelivered.clear();
+    resetReceiptTracking();
     listeners.clear();
     unsubMessage();
     unsubUpdate();
@@ -1191,32 +1651,23 @@ export function createEncryptedTransport(
       keysStatus = nextKeysStatus;
     },
 
-    async dispatchClientFrame(
-      frame: ClientFrame,
-      send: (frame: ClientFrame) => void | Promise<void>,
-    ): Promise<void> {
-      if (disposed) {
-        throw new Error("Messaging transport is closed.");
-      }
-      const wireBytes = textEncoder.encode(encodeClientFrame(frame)).byteLength;
-      if (wireBytes > MAX_WIRE_FRAME_BYTES) {
-        throw new Error(`Message size exceeds maximum ${MAX_WIRE_FRAME_BYTES} bytes.`);
-      }
-      if (frame.type === "MESSAGE") {
-        armAckTimeout(frame.conversation_id, frame.client_msg_id);
-        try {
-          await send(frame);
-        } catch (err) {
-          clearPendingAck(frame.client_msg_id);
-          throw err;
-        }
-        return;
-      }
-      await send(frame);
-    },
+    dispatchClientFrame: dispatchClientFrameImpl,
 
     handleServerFrame(frame: ServerFrame): void {
       if (disposed) return;
+      if (
+        sessionReady &&
+        frame.type === "ERROR" &&
+        frame.code === "rate_limited" &&
+        frame.message_id &&
+        !frame.client_msg_id
+      ) {
+        const receiptConversationId = sentDeliveredConversations.get(frame.message_id);
+        if (receiptConversationId) {
+          handleRateLimitedReceipt(frame.message_id, receiptConversationId);
+          return;
+        }
+      }
       if (!sessionReady) {
         pendingFrames.push(frame);
         return;
@@ -1232,6 +1683,7 @@ export function createEncryptedTransport(
       }
 
       if (nextStatus !== "authenticated") {
+        resetReceiptTracking();
         for (const [clientMsgId, pending] of Array.from(pendingAcks.entries())) {
           clearPendingAck(clientMsgId);
           markPendingBubbleFailed(
@@ -1374,6 +1826,8 @@ export function createEncryptedTransport(
         if (page.length > 0) {
           await session.messenger.reconcileHistory(peerId, page);
           if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
+          await applyHistoryDeliveryMetadata(page);
+          if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
           let oldest = page[0];
           for (const m of page) {
             if (
@@ -1396,6 +1850,9 @@ export function createEncryptedTransport(
         }
 
         await hydrateTimeline(conversationId, { isLoadingOlder: false, error: null });
+        if (page.length > 0 && !disposed && olderRequestSeq.get(conversationId) === seq) {
+          await queueReceiptsForHistoryMessages(conversationId, page);
+        }
       } catch (err) {
         if (disposed || olderRequestSeq.get(conversationId) !== seq) return;
         const latest = getTimeline(conversationId);

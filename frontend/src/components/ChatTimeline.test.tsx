@@ -254,6 +254,23 @@ describe("ChatTimeline", () => {
                 createdAt: makeOwnTime(14),
               }),
               makeMsg({
+                localKey: "m-delivered",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Delivered one",
+                status: "DELIVERED",
+                deliveredAt: new Date(2026, 11, 16, 10, 18, 0).toISOString(),
+                createdAt: makeOwnTime(17),
+              }),
+              makeMsg({
+                localKey: "m-read",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Read one",
+                status: "READ",
+                createdAt: makeOwnTime(19),
+              }),
+              makeMsg({
                 localKey: "m-fail",
                 id: null,
                 clientMsgId: "cm-fail",
@@ -284,9 +301,29 @@ describe("ChatTimeline", () => {
       <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
     );
 
-    expect(screen.getByText("Sending...")).toBeInTheDocument();
-    expect(screen.getByText("Sent")).toBeInTheDocument();
-    expect(screen.getByText("Queued")).toBeInTheDocument();
+    const sendingTick = screen.getByRole("img", { name: "Sending" });
+    expect(sendingTick).toHaveAttribute("data-delivery-status", "SENDING");
+    expect(sendingTick).toHaveAttribute("data-tick-count", "0");
+
+    const sentTick = screen.getByRole("img", { name: "Sent" });
+    expect(sentTick).toHaveAttribute("data-delivery-status", "SENT");
+    expect(sentTick).toHaveAttribute("data-tick-count", "1");
+    expect(sentTick).toHaveAttribute("title", "Sent");
+
+    const queuedTick = screen.getByRole("img", { name: "Queued" });
+    expect(queuedTick).toHaveAttribute("data-delivery-status", "QUEUED");
+    expect(queuedTick).toHaveAttribute("data-tick-count", "1");
+    expect(queuedTick).toHaveAttribute("title", "Queued");
+
+    const deliveredTick = screen.getByRole("img", { name: /^Delivered at / });
+    expect(deliveredTick).toHaveAttribute("data-delivery-status", "DELIVERED");
+    expect(deliveredTick).toHaveAttribute("data-tick-count", "2");
+    expect(deliveredTick.getAttribute("title")).toMatch(/^Delivered at /);
+
+    const readTick = screen.getByRole("img", { name: "Read" });
+    expect(readTick).toHaveAttribute("data-delivery-status", "READ");
+    expect(readTick).toHaveAttribute("data-tick-count", "2");
+
     expect(screen.getByText("Failed")).toBeInTheDocument();
     expect(screen.getByText(/wait a few seconds/i)).toBeInTheDocument();
     expect(screen.getByText("Message can't be displayed")).toBeInTheDocument();
@@ -692,5 +729,57 @@ describe("ChatTimeline", () => {
     expect(continueWithNewKey).toHaveBeenCalledTimes(1);
     expect(continueWithNewKey).toHaveBeenCalledWith(CONV_ID, "cm-id-change");
     expect(retryMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows delivery status tick on every outgoing message bubble including grouped messages", () => {
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+    const t0 = new Date(2026, 11, 16, 10, 0, 0).toISOString();
+    const t1 = new Date(2026, 11, 16, 10, 1, 0).toISOString();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "own-1",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "First grouped",
+                status: "SENT",
+                createdAt: t0,
+              }),
+              makeMsg({
+                localKey: "own-2",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Second grouped",
+                status: "DELIVERED",
+                createdAt: t1,
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { container } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const row1 = container.querySelector('[data-message-key="own-1"]');
+    const row2 = container.querySelector('[data-message-key="own-2"]');
+    expect(row1?.querySelector('[data-delivery-status="SENT"]')).toHaveAttribute(
+      "data-tick-count",
+      "1",
+    );
+    expect(row2?.querySelector('[data-delivery-status="DELIVERED"]')).toHaveAttribute(
+      "data-tick-count",
+      "2",
+    );
   });
 });

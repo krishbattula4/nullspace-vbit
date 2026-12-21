@@ -755,4 +755,52 @@ describe("MessageStore (TASK P3.7: local message store)", () => {
     await store.markDecryptFailed(msgId, false);
     expect((await store.getMessage(msgId))?.decryptFailed).toBe(false);
   });
+
+  it("setDeliveredAt stores deliveredAt once without overwriting an existing value", async () => {
+    const store = createStore("delivered-at");
+    const msgId = "msg-delivered-at";
+
+    await store.putMessage({
+      id: msgId,
+      conversationId: "conv-d",
+      senderId: "alice",
+      createdAt: "2026-03-01T17:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+
+    expect(await store.setDeliveredAt("missing-id", "2026-03-01T17:00:05.000Z")).toBe(false);
+    expect(await store.setDeliveredAt(msgId, "2026-03-01T17:00:05.000Z")).toBe(true);
+    expect((await store.getMessage(msgId))?.deliveredAt).toBe("2026-03-01T17:00:05.000Z");
+
+    expect(await store.setDeliveredAt(msgId, "2026-03-01T17:00:09.000Z")).toBe(false);
+    expect((await store.getMessage(msgId))?.deliveredAt).toBe("2026-03-01T17:00:05.000Z");
+  });
+
+  it("confirmSent does not downgrade a higher tempMsg status when real record does not exist yet", async () => {
+    const store = createStore("confirm-sent-rank");
+    const clientMsgId = "client-rank-1";
+    const serverMsgId = "server-rank-1";
+
+    await store.putMessage({
+      id: clientMsgId,
+      clientMsgId,
+      conversationId: "conv-rank",
+      senderId: "alice",
+      createdAt: "2026-03-01T17:00:00.000Z",
+      status: "DELIVERED",
+      deliveredAt: "2026-03-01T17:00:02.000Z",
+      currentVersion: 1,
+    });
+
+    await store.confirmSent(clientMsgId, {
+      messageId: serverMsgId,
+      status: "SENT",
+      createdAt: "2026-03-01T17:00:01.000Z",
+    });
+
+    const confirmed = await store.getMessage(serverMsgId);
+    expect(confirmed?.status).toBe("DELIVERED");
+    expect(confirmed?.deliveredAt).toBe("2026-03-01T17:00:02.000Z");
+  });
 });

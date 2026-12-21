@@ -234,6 +234,7 @@ export function MessagingProvider({
         draftStorage: draftStorageRef.current,
         storageKind: effectiveStorageKind,
         ackTimeoutMs: ackTimeoutMsRef.current,
+        sendFrame: rawSendFrame,
       });
       transport = encryptedTransport;
     }

@@ -43,6 +43,7 @@ export interface MessageRecord {
   deletedBy?: string;
   retractedAt?: string;
   retractedBy?: string;
+  deliveredAt?: string;
   decryptFailed?: boolean;
   decryptErrorCode?: DecryptErrorCode;
   importedAt?: string;
@@ -354,6 +355,27 @@ export class MessageStore {
     return msg.status;
   }
 
+  async setDeliveredAt(id: string, deliveredAt: string): Promise<boolean> {
+    if (!deliveredAt) {
+      return false;
+    }
+    const db = await this.getDb();
+    const tx = db.transaction("messages", "readwrite");
+    const msg = await tx.store.get(id);
+    if (!msg) {
+      await tx.done;
+      return false;
+    }
+    if (msg.deliveredAt) {
+      await tx.done;
+      return false;
+    }
+    msg.deliveredAt = deliveredAt;
+    await tx.store.put(msg);
+    await tx.done;
+    return true;
+  }
+
   async confirmSent(
     clientMsgId: string,
     confirmation: {
@@ -415,6 +437,9 @@ export class MessageStore {
         existingRealMsg.retractedAt = tempMsg.retractedAt;
         existingRealMsg.retractedBy = tempMsg.retractedBy;
       }
+      if (tempMsg.deliveredAt && !existingRealMsg.deliveredAt) {
+        existingRealMsg.deliveredAt = tempMsg.deliveredAt;
+      }
       if (
         tempMsg.decryptFailed !== undefined &&
         existingRealMsg.decryptFailed === undefined
@@ -430,12 +455,17 @@ export class MessageStore {
 
       await msgStore.put(existingRealMsg);
     } else {
+      const incomingStatus = status ?? tempMsg.status;
+      const finalStatus =
+        STATUS_RANK[incomingStatus] >= STATUS_RANK[tempMsg.status]
+          ? incomingStatus
+          : tempMsg.status;
       const newMsg: MessageRecord = {
         ...tempMsg,
         id: messageId,
         clientMsgId: tempMsg.clientMsgId ?? clientMsgId,
         createdAt: createdAt ?? tempMsg.createdAt,
-        status: status ?? tempMsg.status,
+        status: finalStatus,
       };
       await msgStore.put(newMsg);
     }

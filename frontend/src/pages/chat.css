@@ -514,8 +514,32 @@
   color: var(--muted);
 }
 
+.timeline-status-ticks {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 14px;
+  flex: 0 0 18px;
+  color: var(--muted);
+  line-height: 0;
+}
+
 .timeline-status-sending {
-  font-style: italic;
+  color: var(--muted);
+  opacity: 0.75;
+}
+
+.timeline-status-sent {
+  color: var(--muted);
+}
+
+.timeline-status-delivered {
+  color: var(--text);
+}
+
+.timeline-status-read {
+  color: var(--green);
 }
 
 .timeline-status-failed {

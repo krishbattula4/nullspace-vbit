@@ -52,6 +52,7 @@ type CipherEnvelope = {
 
 2. **`DELIVERED`**: Recipient confirms receipt of message ciphertext.
    - Fields: `message_id`
+   - Semantics: Delivered means the ciphertext has been successfully stored on this device. It does not mean the message was successfully decrypted or read.
    ```json
    {
      "v": 1,
@@ -146,6 +147,7 @@ type CipherEnvelope = {
 
 3. **`DELIVERED`**: Delivery notification relayed to the sender.
    - Fields: `message_id`, `delivered_at`
+   - Semantics: Delivered means the ciphertext has been successfully stored on this device. It does not mean the message was successfully decrypted or read.
    ```json
    {
      "v": 1,

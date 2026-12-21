@@ -18,6 +18,10 @@ import { monotonicIso } from "../test/monotonicClock";
 import {
   createEncryptedTransport,
   DEFAULT_ACK_TIMEOUT_MS,
+  RECEIPT_BURST_LIMIT,
+  RECEIPT_MAX_RETRIES,
+  RECEIPT_PACE_MS,
+  RECEIPT_RETRY_BASE_MS,
   UNDISPLAYABLE_MESSAGE_TEXT,
   type BroadcastChannelLike,
   type ConversationApiRecord,
@@ -154,6 +158,10 @@ describe("createEncryptedTransport", () => {
     maxSyncPages?: number;
     initialSessionReady?: boolean;
     broadcastChannelFactory?: (name: string) => BroadcastChannelLike | null;
+    receiptBurstLimit?: number;
+    receiptPaceMs?: number;
+    receiptMaxRetries?: number;
+    receiptRetryBaseMs?: number;
   }) {
     const rawSend = opts.sendFrame ?? (() => {});
     const holder: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
@@ -178,6 +186,11 @@ describe("createEncryptedTransport", () => {
       initialSessionReady: opts.initialSessionReady ?? true,
       initialKeysStatus: opts.initialSessionReady === false ? "publishing" : "ok",
       broadcastChannelFactory: opts.broadcastChannelFactory,
+      sendFrame: rawSend,
+      receiptBurstLimit: opts.receiptBurstLimit,
+      receiptPaceMs: opts.receiptPaceMs,
+      receiptMaxRetries: opts.receiptMaxRetries,
+      receiptRetryBaseMs: opts.receiptRetryBaseMs,
     });
     holder.transport = transport;
     transportsToDispose.push(transport);
@@ -421,14 +434,14 @@ describe("createEncryptedTransport", () => {
       .timelines[CONV_1].messages.find((x) => x.clientMsgId === sendRes.clientMsgId);
     expect(failedBubble?.errorCode).toBe("bundle_not_found");
     expect(failedBubble?.errorMessage).toMatch(/hasn't set up encryption keys/i);
-    expect(sentFrames).toHaveLength(0);
+    expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(0);
 
     // Once Bob logs in and publishes keys, Retry encrypts and sends
     await createPublishedPeer(bobNeverLoggedIn);
     const retryRes = transport.retryMessage(CONV_1, sendRes.clientMsgId);
     expect(retryRes).toEqual({ ok: true, clientMsgId: sendRes.clientMsgId });
     await vi.waitFor(() => {
-      expect(sentFrames).toHaveLength(1);
+      expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
     });
   });
 
@@ -1371,5 +1384,1506 @@ describe("createEncryptedTransport", () => {
     const loopRes = await sendTransport.continueWithNewKey(CONV_1, blocked2.clientMsgId);
     expect(loopRes.ok).toBe(false);
     expect(acceptSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("P2.7: sends DELIVERED after live store, after decrypt failure with saved ciphertext, never on storage failure, and never again on later retryDecrypt", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+    const sentFrames: ClientFrame[] = [];
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    // 1. Live decrypted incoming message -> sends DELIVERED
+    const liveOk = await encryptFromPeer(bob.sessions, bobId, aliceId, "Hello receipt", {
+      id: MSG_1,
+      createdAt: "2026-12-10T10:00:01.000000Z",
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_1,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: liveOk.ctype,
+      body: liveOk.frameBody,
+      created_at: liveOk.historyItem.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(
+        sentFrames.some((f) => f.type === "DELIVERED" && f.message_id === MSG_1),
+      ).toBe(true);
+    });
+
+    // 2. Saved ciphertext with decrypt failure -> sends DELIVERED; later retryDecrypt does NOT resend
+    const badBody = btoa("not-a-valid-ciphertext");
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_2,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: 1,
+      body: badBody,
+      created_at: "2026-12-10T10:00:02.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(
+        sentFrames.filter((f) => f.type === "DELIVERED" && f.message_id === MSG_2),
+      ).toHaveLength(1);
+    });
+
+    // Replace failed envelope with real ciphertext and retryDecrypt -> emits "message" but NO second receipt
+    const validLater = await encryptFromPeer(bob.sessions, bobId, aliceId, "Recovered text", {
+      id: MSG_2,
+      createdAt: "2026-12-10T10:00:02.000000Z",
+    });
+    await session.messageStore.saveFailedEnvelope({
+      messageId: MSG_2,
+      conversationId: CONV_1,
+      senderId: bobId,
+      ctype: validLater.ctype,
+      body: validLater.frameBody,
+      receivedAt: "2026-12-10T10:00:02.000000Z",
+      attempts: 1,
+      lastErrorCode: "unknown",
+    });
+    const retryRes = await session.messenger.retryDecrypt(MSG_2);
+    expect(retryRes).toEqual({ status: "ok" });
+    await Promise.resolve();
+    expect(
+      sentFrames.filter((f) => f.type === "DELIVERED" && f.message_id === MSG_2),
+    ).toHaveLength(1);
+
+    // 3. Storage failure -> MUST NOT send DELIVERED
+    const saveFailSpy = vi
+      .spyOn(session.messageStore, "saveFailedEnvelope")
+      .mockRejectedValueOnce(new DOMException("Quota exceeded", "QuotaExceededError"));
+    const putSpy = vi
+      .spyOn(session.messageStore, "putMessage")
+      .mockRejectedValueOnce(new DOMException("Quota exceeded", "QuotaExceededError"));
+
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_3,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: 1,
+      body: btoa("will-fail-storage"),
+      created_at: "2026-12-10T10:00:03.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(saveFailSpy).toHaveBeenCalled();
+    });
+    expect(putSpy).not.toHaveBeenCalled();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      sentFrames.some((f) => f.type === "DELIVERED" && f.message_id === MSG_3),
+    ).toBe(false);
+  });
+
+  it("P2.7: history sync & reconnect send receipts only for undelivered peer messages, never own or already-delivered, and retry failed sends", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+
+    let failDeliveredOnce = true;
+    const sentFrames: ClientFrame[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED" && failDeliveredOnce) {
+          failDeliveredOnce = false;
+          throw new Error("Transient send error");
+        }
+        sentFrames.push(frame);
+      },
+    });
+    await session.publishKeys();
+
+    const peerUndelivered = await encryptFromPeer(bob.sessions, bobId, aliceId, "Need receipt", {
+      id: MSG_1,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:00:01.000000Z",
+    });
+    const peerAlreadyDelivered = await encryptFromPeer(
+      bob.sessions,
+      bobId,
+      aliceId,
+      "Already delivered",
+      {
+        id: MSG_2,
+        deliveredAt: "2026-12-10T10:00:05.000000Z",
+        status: "DELIVERED",
+        createdAt: "2026-12-10T10:00:02.000000Z",
+      },
+    );
+    const ownHistoryMsg: ServerHistoryMessage = {
+      id: MSG_3,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      clientMsgId: crypto.randomUUID(),
+      status: "SENT",
+      currentVersion: 1,
+      createdAt: "2026-12-10T10:00:03.000000Z",
+      deliveredAt: null,
+      readAt: null,
+      versions: [
+        {
+          id: crypto.randomUUID(),
+          messageId: MSG_3,
+          versionNo: 1,
+          ctype: 1,
+          ciphertext: btoa("own-opaque-ciphertext"),
+          action: "CREATE",
+          actorId: aliceId,
+          createdAt: "2026-12-10T10:00:03.000000Z",
+          erasedAt: null,
+        },
+      ],
+    };
+
+    api.fetchMessages.mockResolvedValue([
+      ownHistoryMsg,
+      peerAlreadyDelivered.historyItem,
+      peerUndelivered.historyItem,
+    ]);
+
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    // Open chat -> initial history sync attempts MSG_1 (fails), skips MSG_2 (deliveredAt set) and MSG_3 (own)
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(3);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sentFrames.filter((f) => f.type === "DELIVERED")).toHaveLength(0);
+
+    // Disconnect and reconnect -> tracking cleared, failed MSG_1 is still deliveredAt: null, so receipt sends now!
+    transport.handleConnectionStatus("reconnecting");
+    transport.handleConnectionStatus("authenticated");
+
+    await vi.waitFor(() => {
+      const deliveredIds = sentFrames
+        .filter((f): f is Extract<ClientFrame, { type: "DELIVERED" }> => f.type === "DELIVERED")
+        .map((f) => f.message_id);
+      expect(deliveredIds).toEqual([MSG_1]);
+    });
+
+    // Ensure own MSG_3 and already-delivered MSG_2 never triggered receipts
+    expect(sentFrames.some((f) => f.type === "DELIVERED" && f.message_id === MSG_2)).toBe(false);
+    expect(sentFrames.some((f) => f.type === "DELIVERED" && f.message_id === MSG_3)).toBe(false);
+  });
+
+  it("P2.7: bursts up to 5 receipts immediately, paces remaining at 500ms, and prioritizes open chat", async () => {
+    const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
+    const manualTimer: EncryptedTransportTimer = {
+      setTimeout(fn, ms) {
+        const entry = { fn, ms, cancelled: false };
+        scheduled.push(entry);
+        return entry;
+      },
+      clearTimeout(id) {
+        (id as { cancelled: boolean }).cancelled = true;
+      },
+    };
+    const runNextTimer = () => {
+      const idx = scheduled.findIndex((t) => !t.cancelled);
+      if (idx === -1) return false;
+      const [entry] = scheduled.splice(idx, 1);
+      entry.fn();
+      return true;
+    };
+
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+    api.listConversations.mockResolvedValue([
+      makeConversation(CONV_1, bobId, "bob", "Bob", "2026-12-10T10:00:00.000000Z"),
+      makeConversation(CONV_2, bobId, "bob2", "Bob 2", "2026-12-10T09:00:00.000000Z"),
+    ]);
+
+    const bgIds = Array.from({ length: 7 }, (_, i) => `00000000-0000-4000-8000-00000000010${i}`);
+    const openId = `00000000-0000-4000-8000-000000000201`;
+
+    const deliveredOrder: string[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      timer: manualTimer,
+      receiptBurstLimit: RECEIPT_BURST_LIMIT,
+      receiptPaceMs: RECEIPT_PACE_MS,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") {
+          deliveredOrder.push(frame.message_id);
+        }
+      },
+    });
+    await session.publishKeys();
+
+    const bgItems: ServerHistoryMessage[] = [];
+    for (let i = 0; i < bgIds.length; i++) {
+      const m = await encryptFromPeer(bob.sessions, bobId, aliceId, `BG ${i}`, {
+        id: bgIds[i],
+        conversationId: CONV_2,
+        deliveredAt: null,
+        status: "SENT",
+        createdAt: `2026-12-10T09:00:0${i}.000000Z`,
+      });
+      bgItems.push(m.historyItem);
+    }
+    const openMsg = await encryptFromPeer(bob.sessions, bobId, aliceId, "Open msg", {
+      id: openId,
+      conversationId: CONV_1,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:00:00.000000Z",
+    });
+
+    api.fetchMessages.mockImplementation(async (cid) => {
+      if (cid === CONV_2) return bgItems;
+      return [];
+    });
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(2);
+    });
+
+    // Open CONV_2 to burst 5 immediately and leave 2 queued (paced at 500ms)
+    transport.setActiveConversation(CONV_2);
+    await vi.waitFor(() => {
+      expect(deliveredOrder).toHaveLength(5);
+    });
+    expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_PACE_MS)).toBe(true);
+
+    // Switch active conversation to CONV_1 and receive a live message -> jumps ahead of queued BG items
+    transport.setActiveConversation(CONV_1);
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: openId,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: openMsg.ctype,
+      body: openMsg.frameBody,
+      created_at: openMsg.historyItem.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages.some((m) => m.id === openId)).toBe(
+        true,
+      );
+    });
+    // Still capped at 5 before the 500ms timer ticks
+    expect(deliveredOrder).toHaveLength(5);
+
+    // First 500ms tick sends the OPEN chat receipt first!
+    expect(runNextTimer()).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredOrder).toHaveLength(6);
+    });
+    expect(deliveredOrder[5]).toBe(openId);
+
+    // Next two 500ms ticks drain the remaining 2 background receipts
+    expect(runNextTimer()).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredOrder).toHaveLength(7);
+    });
+    expect(runNextTimer()).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredOrder).toHaveLength(8);
+    });
+  });
+
+  it("P2.7: handles DELIVERED before ACK, preserves deliveredAt, and never downgrades on late ACK or history", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+    const sentMessages: ClientMessageFrame[] = [];
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        if (frame.type === "MESSAGE") sentMessages.push(frame);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    const sent = transport.sendMessage(CONV_1, "Race condition test");
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    await vi.waitFor(() => {
+      expect(sentMessages).toHaveLength(1);
+    });
+
+    // DELIVERED arrives BEFORE ACK
+    const deliveredAt = "2026-12-10T10:10:05.000000Z";
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELIVERED",
+      message_id: MSG_1,
+      delivered_at: deliveredAt,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Now ACK arrives with status SENT -> buffered DELIVERED is applied BEFORE timeline update!
+    transport.handleServerFrame({
+      v: 1,
+      type: "ACK",
+      client_msg_id: sent.clientMsgId,
+      message_id: MSG_1,
+      status: "SENT",
+      created_at: "2026-12-10T10:10:00.000000Z",
+    });
+
+    await vi.waitFor(() => {
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === MSG_1);
+      expect(m?.status).toBe("DELIVERED");
+      expect(m?.deliveredAt).toBe(deliveredAt);
+    });
+
+    // Late ACK with QUEUED must NOT downgrade DELIVERED
+    transport.handleServerFrame({
+      v: 1,
+      type: "ACK",
+      client_msg_id: sent.clientMsgId,
+      message_id: MSG_1,
+      status: "QUEUED",
+      created_at: "2026-12-10T10:10:00.000000Z",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(
+      transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === MSG_1)?.status,
+    ).toBe("DELIVERED");
+
+    // Stale history returning status SENT must NOT downgrade DELIVERED
+    api.fetchMessages.mockResolvedValue([
+      {
+        id: MSG_1,
+        conversationId: CONV_1,
+        senderId: aliceId,
+        clientMsgId: sent.clientMsgId,
+        status: "SENT",
+        currentVersion: 1,
+        createdAt: "2026-12-10T10:10:00.000000Z",
+        deliveredAt: null,
+        readAt: null,
+        versions: [
+          {
+            id: crypto.randomUUID(),
+            messageId: MSG_1,
+            versionNo: 1,
+            ctype: 1,
+            ciphertext: sentMessages[0].body,
+            action: "CREATE",
+            actorId: aliceId,
+            createdAt: "2026-12-10T10:10:00.000000Z",
+            erasedAt: null,
+          },
+        ],
+      },
+    ]);
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(api.fetchMessages).toHaveBeenCalled();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterHistory = transport
+      .getSnapshot()
+      .timelines[CONV_1]?.messages.find((x) => x.id === MSG_1);
+    expect(afterHistory?.status).toBe("DELIVERED");
+    expect(afterHistory?.deliveredAt).toBe(deliveredAt);
+  });
+
+  it("P2.7: retries rate_limited DELIVERED receipts with bounded backoff, suppresses delivered_sent, and ignores other ERROR frames", async () => {
+    const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
+    const manualTimer: EncryptedTransportTimer = {
+      setTimeout(fn, ms) {
+        const entry = { fn, ms, cancelled: false };
+        scheduled.push(entry);
+        return entry;
+      },
+      clearTimeout(id) {
+        (id as { cancelled: boolean }).cancelled = true;
+      },
+    };
+    const runTimerWithDelay = (ms: number) => {
+      const idx = scheduled.findIndex((t) => !t.cancelled && t.ms === ms);
+      if (idx === -1) return false;
+      const [entry] = scheduled.splice(idx, 1);
+      entry.fn();
+      return true;
+    };
+
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+
+    const broadcasted: unknown[] = [];
+    const bcFactory = (): BroadcastChannelLike => ({
+      onmessage: null,
+      postMessage(msg: unknown) {
+        broadcasted.push(msg);
+      },
+      close() {},
+    });
+
+    const deliveredAttempts: string[] = [];
+    const holder: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
+    let rateLimitRemaining = 2;
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      timer: manualTimer,
+      broadcastChannelFactory: bcFactory,
+      receiptMaxRetries: RECEIPT_MAX_RETRIES,
+      receiptRetryBaseMs: RECEIPT_RETRY_BASE_MS,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") {
+          deliveredAttempts.push(frame.message_id);
+          if (frame.message_id === MSG_1 && rateLimitRemaining > 0) {
+            rateLimitRemaining -= 1;
+            holder.transport?.handleServerFrame({
+              v: 1,
+              type: "ERROR",
+              code: "rate_limited",
+              message_id: frame.message_id,
+            });
+          }
+        }
+      },
+    });
+    holder.transport = transport;
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    const msg1 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Rate limited twice", {
+      id: MSG_1,
+      createdAt: "2026-12-10T10:20:01.000000Z",
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_1,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: msg1.ctype,
+      body: msg1.frameBody,
+      created_at: msg1.historyItem.createdAt,
+    });
+
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // Rejected receipt must NOT broadcast delivered_sent and must schedule 1x base backoff (1000ms)
+    expect(
+      broadcasted.some(
+        (m) =>
+          (m as { type?: string; messageId?: string }).type === "delivered_sent" &&
+          (m as { messageId?: string }).messageId === MSG_1,
+      ),
+    ).toBe(false);
+    expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS)).toBe(true);
+
+    // First retry (1000ms) also rate_limited -> schedules 2x base backoff (2000ms)
+    expect(runTimerWithDelay(RECEIPT_RETRY_BASE_MS)).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(
+      broadcasted.some(
+        (m) =>
+          (m as { type?: string; messageId?: string }).type === "delivered_sent" &&
+          (m as { messageId?: string }).messageId === MSG_1,
+      ),
+    ).toBe(false);
+    expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS * 2)).toBe(true);
+
+    // Second retry (2000ms) succeeds and broadcasts delivered_sent
+    expect(runTimerWithDelay(RECEIPT_RETRY_BASE_MS * 2)).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(3);
+    });
+    await vi.waitFor(() => {
+      expect(
+        broadcasted.some(
+          (m) =>
+            (m as { type?: string; messageId?: string }).type === "delivered_sent" &&
+            (m as { messageId?: string }).messageId === MSG_1,
+        ),
+      ).toBe(true);
+    });
+
+    // Bounded retry: exhausting receiptMaxRetries stops scheduling automatic retries
+    const alwaysRateLimitedId = MSG_2;
+    const alwaysLimited = createSessionAndTransport({
+      userId: newUserId(),
+      api: createApiMock(bobId),
+      timer: manualTimer,
+      receiptMaxRetries: 2,
+      receiptRetryBaseMs: 500,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") {
+          deliveredAttempts.push(frame.message_id);
+          limitedHolder.transport?.handleServerFrame({
+            v: 1,
+            type: "ERROR",
+            code: "rate_limited",
+            message_id: frame.message_id,
+          });
+        }
+      },
+    });
+    const limitedHolder: { transport?: ReturnType<typeof createEncryptedTransport> } = {
+      transport: alwaysLimited.transport,
+    };
+    const alice2Id = alwaysLimited.session.userId;
+    await alwaysLimited.session.publishKeys();
+    const msg2ForAlice2 = await encryptFromPeer(
+      bob.sessions,
+      bobId,
+      alice2Id,
+      "Always rate limited 2",
+      {
+        id: alwaysRateLimitedId,
+        createdAt: "2026-12-10T10:20:02.000000Z",
+      },
+    );
+    alwaysLimited.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(alwaysLimited.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+    scheduled.length = 0;
+    alwaysLimited.transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: alwaysRateLimitedId,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: msg2ForAlice2.ctype,
+      body: msg2ForAlice2.frameBody,
+      created_at: msg2ForAlice2.historyItem.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(runTimerWithDelay(500)).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(runTimerWithDelay(1000)).toBe(true);
+    await vi.waitFor(() => {
+      expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(3);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // No 3rd retry timer should exist (1 initial + 2 retries max)
+    expect(scheduled.some((t) => !t.cancelled && t.ms === 2000)).toBe(false);
+
+    // Ordinary non-receipt ERROR frames must NOT trigger receipt retry
+    const actionRejectedSpy = vi.fn();
+    session.messenger.on("actionRejected", actionRejectedSpy);
+    scheduled.length = 0;
+    // 1. rate_limited for an unknown/non-receipt message_id (e.g. EDIT)
+    transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      message_id: MSG_3,
+    });
+    // 2. non-rate_limited ERROR for a message that previously sent a receipt
+    transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "forbidden",
+      message_id: MSG_1,
+    });
+    // 3. rate_limited with client_msg_id (ordinary MESSAGE send error)
+    transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      client_msg_id: crypto.randomUUID(),
+      message_id: MSG_1,
+    });
+    await vi.waitFor(() => {
+      expect(actionRejectedSpy).toHaveBeenCalledTimes(3);
+    });
+    expect(scheduled.some((t) => !t.cancelled)).toBe(false);
+    expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(3);
+  });
+
+  it("P2.7: loadOlderMessages queues receipts only after persistence, skips invalid targets, preserves deliveredAt, and reconciles pendingDelivered", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+    const sentFrames: ClientFrame[] = [];
+    let trackingOlderOrder = false;
+    let deliveredDuringReconcile = 0;
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      pageSize: 2,
+      maxSyncPages: 1,
+      sendFrame: (frame) => {
+        if (trackingOlderOrder && frame.type === "DELIVERED") {
+          deliveredDuringReconcile += 1;
+        }
+        sentFrames.push(frame);
+      },
+    });
+    await session.publishKeys();
+
+    const newestMsg = await encryptFromPeer(bob.sessions, bobId, aliceId, "Newest", {
+      id: "00000000-0000-4000-8000-000000000010",
+      deliveredAt: "2026-12-10T10:05:05.000000Z",
+      status: "DELIVERED",
+      createdAt: "2026-12-10T10:05:00.000000Z",
+    });
+    const newest2Msg = await encryptFromPeer(bob.sessions, bobId, aliceId, "Newest 2", {
+      id: "00000000-0000-4000-8000-000000000011",
+      deliveredAt: "2026-12-10T10:06:05.000000Z",
+      status: "DELIVERED",
+      createdAt: "2026-12-10T10:06:00.000000Z",
+    });
+
+    const olderNeedReceiptId = "00000000-0000-4000-8000-000000000001";
+    const olderAlreadyDeliveredId = "00000000-0000-4000-8000-000000000002";
+    const olderReadId = "00000000-0000-4000-8000-000000000003";
+    const olderDeletedId = "00000000-0000-4000-8000-000000000004";
+    const olderOwnWithDeliveredAtId = "00000000-0000-4000-8000-000000000005";
+    const olderOwnPendingDeliveredId = "00000000-0000-4000-8000-000000000006";
+
+    const olderNeedReceipt = await encryptFromPeer(bob.sessions, bobId, aliceId, "Need receipt", {
+      id: olderNeedReceiptId,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:01:00.000000Z",
+    });
+    const olderAlreadyDelivered = await encryptFromPeer(
+      bob.sessions,
+      bobId,
+      aliceId,
+      "Already delivered",
+      {
+        id: olderAlreadyDeliveredId,
+        deliveredAt: "2026-12-10T10:02:05.000000Z",
+        status: "DELIVERED",
+        createdAt: "2026-12-10T10:02:00.000000Z",
+      },
+    );
+    const olderRead = await encryptFromPeer(bob.sessions, bobId, aliceId, "Already read", {
+      id: olderReadId,
+      deliveredAt: null,
+      readAt: "2026-12-10T10:03:05.000000Z",
+      status: "SENT",
+      createdAt: "2026-12-10T10:03:00.000000Z",
+    });
+    const olderDeleted: ServerHistoryMessage = {
+      id: olderDeletedId,
+      conversationId: CONV_1,
+      senderId: bobId,
+      clientMsgId: null,
+      status: "SENT",
+      currentVersion: 2,
+      createdAt: "2026-12-10T10:03:30.000000Z",
+      deliveredAt: null,
+      readAt: null,
+      versions: [
+        {
+          id: crypto.randomUUID(),
+          messageId: olderDeletedId,
+          versionNo: 1,
+          ctype: 1,
+          ciphertext: "",
+          action: "CREATE",
+          actorId: bobId,
+          createdAt: "2026-12-10T10:03:30.000000Z",
+          erasedAt: "2026-12-10T10:03:35.000000Z",
+        },
+        {
+          id: crypto.randomUUID(),
+          messageId: olderDeletedId,
+          versionNo: 2,
+          ctype: 1,
+          ciphertext: "",
+          action: "DELETE",
+          actorId: bobId,
+          createdAt: "2026-12-10T10:03:35.000000Z",
+          erasedAt: null,
+        },
+      ],
+    };
+    const ownDeliveredAt = "2026-12-10T10:04:05.000000Z";
+    const olderOwnWithDeliveredAt: ServerHistoryMessage = {
+      id: olderOwnWithDeliveredAtId,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      clientMsgId: crypto.randomUUID(),
+      status: "DELIVERED",
+      currentVersion: 1,
+      createdAt: "2026-12-10T10:04:00.000000Z",
+      deliveredAt: ownDeliveredAt,
+      readAt: null,
+      versions: [
+        {
+          id: crypto.randomUUID(),
+          messageId: olderOwnWithDeliveredAtId,
+          versionNo: 1,
+          ctype: 1,
+          ciphertext: btoa("own-old-1"),
+          action: "CREATE",
+          actorId: aliceId,
+          createdAt: "2026-12-10T10:04:00.000000Z",
+          erasedAt: null,
+        },
+      ],
+    };
+    const pendingDeliveredAt = "2026-12-10T10:04:35.000000Z";
+    const olderOwnPendingDelivered: ServerHistoryMessage = {
+      id: olderOwnPendingDeliveredId,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      clientMsgId: crypto.randomUUID(),
+      status: "SENT",
+      currentVersion: 1,
+      createdAt: "2026-12-10T10:04:30.000000Z",
+      deliveredAt: null,
+      readAt: null,
+      versions: [
+        {
+          id: crypto.randomUUID(),
+          messageId: olderOwnPendingDeliveredId,
+          versionNo: 1,
+          ctype: 1,
+          ciphertext: btoa("own-old-2"),
+          action: "CREATE",
+          actorId: aliceId,
+          createdAt: "2026-12-10T10:04:30.000000Z",
+          erasedAt: null,
+        },
+      ],
+    };
+
+    const olderPage = [
+      olderNeedReceipt.historyItem,
+      olderAlreadyDelivered.historyItem,
+      olderRead.historyItem,
+      olderDeleted,
+      olderOwnWithDeliveredAt,
+      olderOwnPendingDelivered,
+    ];
+
+    let reconcileOrder: string[] = [];
+    const origReconcile = session.messenger.reconcileHistory.bind(session.messenger);
+    vi.spyOn(session.messenger, "reconcileHistory").mockImplementation(async (peerId, msgs) => {
+      reconcileOrder.push("reconcile_start");
+      const res = await origReconcile(peerId, msgs);
+      reconcileOrder.push("reconcile_done");
+      trackingOlderOrder = false;
+      return res;
+    });
+
+    api.fetchMessages.mockImplementation(async (_cid, opts) => {
+      if (!opts?.before) {
+        return [newestMsg.historyItem, newest2Msg.historyItem];
+      }
+      return olderPage;
+    });
+
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    // Buffer a DELIVERED frame for olderOwnPendingDeliveredId BEFORE loadOlderMessages fetches it
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELIVERED",
+      message_id: olderOwnPendingDeliveredId,
+      delivered_at: pendingDeliveredAt,
+    });
+
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(2);
+    });
+    expect(sentFrames.filter((f) => f.type === "DELIVERED")).toHaveLength(0);
+
+    // Track that DELIVERED is never sent before reconcile_done
+    reconcileOrder = [];
+    trackingOlderOrder = true;
+    deliveredDuringReconcile = 0;
+
+    await transport.loadOlderMessages(CONV_1);
+    expect(reconcileOrder).toEqual(["reconcile_start", "reconcile_done"]);
+    expect(deliveredDuringReconcile).toBe(0);
+
+    await vi.waitFor(() => {
+      const deliveredIds = sentFrames
+        .filter((f): f is Extract<ClientFrame, { type: "DELIVERED" }> => f.type === "DELIVERED")
+        .map((f) => f.message_id);
+      expect(deliveredIds).toEqual([olderNeedReceiptId]);
+    });
+
+    // Verify skipped messages never triggered receipts
+    const deliveredIds = sentFrames
+      .filter((f): f is Extract<ClientFrame, { type: "DELIVERED" }> => f.type === "DELIVERED")
+      .map((f) => f.message_id);
+    expect(deliveredIds).not.toContain(olderAlreadyDeliveredId);
+    expect(deliveredIds).not.toContain(olderReadId);
+    expect(deliveredIds).not.toContain(olderDeletedId);
+    expect(deliveredIds).not.toContain(olderOwnWithDeliveredAtId);
+    expect(deliveredIds).not.toContain(olderOwnPendingDeliveredId);
+
+    // Verify deliveredAt metadata preserved and pendingDelivered reconciled
+    const ownMeta = await session.messageStore.getMessage(olderOwnWithDeliveredAtId);
+    expect(ownMeta?.deliveredAt).toBe(ownDeliveredAt);
+    expect(ownMeta?.status).toBe("DELIVERED");
+
+    const pendingMeta = await session.messageStore.getMessage(olderOwnPendingDeliveredId);
+    expect(pendingMeta?.deliveredAt).toBe(pendingDeliveredAt);
+    expect(pendingMeta?.status).toBe("DELIVERED");
+
+    // Storage failure during older-history persistence MUST NOT send a receipt
+    const storageFailId = "00000000-0000-4000-8000-000000000099";
+    const aliceFailId = newUserId();
+    const failApi = createApiMock(bobId);
+    const failSent: ClientFrame[] = [];
+    const failPair = createSessionAndTransport({
+      userId: aliceFailId,
+      api: failApi,
+      pageSize: 1,
+      maxSyncPages: 1,
+      sendFrame: (frame) => {
+        failSent.push(frame);
+      },
+    });
+    await failPair.session.publishKeys();
+    const failNewest = await encryptFromPeer(bob.sessions, bobId, aliceFailId, "Top", {
+      id: "00000000-0000-4000-8000-000000000098",
+      deliveredAt: "2026-12-10T10:10:05.000000Z",
+      status: "DELIVERED",
+      createdAt: "2026-12-10T10:10:00.000000Z",
+    });
+    const failOlder = await encryptFromPeer(bob.sessions, bobId, aliceFailId, "Older fails", {
+      id: storageFailId,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:09:00.000000Z",
+    });
+    failApi.fetchMessages.mockImplementation(async (_cid, opts) => {
+      if (!opts?.before) return [failNewest.historyItem];
+      return [failOlder.historyItem];
+    });
+    failPair.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(failPair.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+    failPair.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(failPair.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+    vi.spyOn(failPair.session.messageStore, "putMessage").mockRejectedValue(
+      new DOMException("Quota exceeded", "QuotaExceededError"),
+    );
+    vi.spyOn(failPair.session.messageStore, "saveFailedEnvelope").mockRejectedValue(
+      new DOMException("Quota exceeded", "QuotaExceededError"),
+    );
+    await failPair.transport.loadOlderMessages(CONV_1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      failSent.some((f) => f.type === "DELIVERED" && f.message_id === storageFailId),
+    ).toBe(false);
+  });
+
+  it("P2.7: BroadcastChannel delivered_sent suppresses duplicate sends across tabs and failed sends do not broadcast", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+
+    const channels = new Set<BroadcastChannelLike>();
+    const broadcasts: Array<{ from: string; data: unknown }> = [];
+    const makeBcFactory = (label: string) => (): BroadcastChannelLike => {
+      const ch: BroadcastChannelLike = {
+        onmessage: null,
+        postMessage(data: unknown) {
+          broadcasts.push({ from: label, data });
+          for (const peerCh of channels) {
+            if (peerCh !== ch && peerCh.onmessage) {
+              peerCh.onmessage({ data } as MessageEvent);
+            }
+          }
+        },
+        close() {
+          channels.delete(ch);
+        },
+      };
+      channels.add(ch);
+      return ch;
+    };
+
+    const tabASent: ClientFrame[] = [];
+    const tabBSent: ClientFrame[] = [];
+    let failTabAOnce = true;
+
+    const tabA = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      broadcastChannelFactory: makeBcFactory("A"),
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED" && failTabAOnce) {
+          failTabAOnce = false;
+          throw new Error("Socket write failed");
+        }
+        tabASent.push(frame);
+      },
+    });
+    const tabB = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      broadcastChannelFactory: makeBcFactory("B"),
+      sendFrame: (frame) => {
+        tabBSent.push(frame);
+      },
+    });
+
+    await tabA.session.publishKeys();
+    tabA.transport.handleConnectionStatus("authenticated");
+    tabB.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().conversations).toHaveLength(1);
+      expect(tabB.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    // 1. Tab A attempts MSG_1 and fails -> must NOT broadcast delivered_sent, stays eligible for retry
+    const msg1 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Fail then retry", {
+      id: MSG_1,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:30:01.000000Z",
+    });
+    api.fetchMessages.mockResolvedValue([msg1.historyItem]);
+    tabA.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabASent.filter((f) => f.type === "DELIVERED")).toHaveLength(0);
+    expect(
+      broadcasts.some(
+        (b) =>
+          b.from === "A" &&
+          (b.data as { type?: string; messageId?: string }).type === "delivered_sent" &&
+          (b.data as { messageId?: string }).messageId === MSG_1,
+      ),
+    ).toBe(false);
+
+    // Reconnect Tab A -> retries MSG_1, succeeds, and broadcasts delivered_sent
+    tabA.transport.handleConnectionStatus("reconnecting");
+    tabA.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(tabASent.some((f) => f.type === "DELIVERED" && f.message_id === MSG_1)).toBe(true);
+    });
+    await vi.waitFor(() => {
+      expect(
+        broadcasts.some(
+          (b) =>
+            b.from === "A" &&
+            (b.data as { type?: string; messageId?: string }).type === "delivered_sent" &&
+            (b.data as { messageId?: string }).messageId === MSG_1,
+        ),
+      ).toBe(true);
+    });
+
+    // 2. Tab B opens the same conversation -> suppresses duplicate DELIVERED for MSG_1!
+    tabB.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(tabB.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabBSent.some((f) => f.type === "DELIVERED" && f.message_id === MSG_1)).toBe(false);
+  });
+
+  it("P2.7: clears pending 500ms receipt pace timer on disconnect and dispose", async () => {
+    const createManualTimer = () => {
+      const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
+      const timer: EncryptedTransportTimer = {
+        setTimeout(fn, ms) {
+          const entry = { fn, ms, cancelled: false };
+          scheduled.push(entry);
+          return entry;
+        },
+        clearTimeout(id) {
+          (id as { cancelled: boolean }).cancelled = true;
+        },
+      };
+      return { timer, scheduled };
+    };
+
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+
+    // Case 1: disconnect cancels the active 500ms pace timer
+    const alice1Id = newUserId();
+    const t1 = createManualTimer();
+    const api1 = createApiMock(bobId);
+    const pair1 = createSessionAndTransport({
+      userId: alice1Id,
+      api: api1,
+      timer: t1.timer,
+      receiptBurstLimit: 5,
+      receiptPaceMs: 500,
+    });
+    await pair1.session.publishKeys();
+    const items1: ServerHistoryMessage[] = [];
+    for (let i = 0; i < 6; i++) {
+      const m = await encryptFromPeer(bob.sessions, bobId, alice1Id, `DC ${i}`, {
+        id: `00000000-0000-4000-8000-00000000030${i}`,
+        deliveredAt: null,
+        status: "SENT",
+        createdAt: `2026-12-10T10:40:0${i}.000000Z`,
+      });
+      items1.push(m.historyItem);
+    }
+    api1.fetchMessages.mockResolvedValue(items1);
+    pair1.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(pair1.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+    pair1.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(t1.scheduled.some((entry) => !entry.cancelled && entry.ms === 500)).toBe(true);
+    });
+    pair1.transport.handleConnectionStatus("disconnected");
+    expect(t1.scheduled.filter((entry) => entry.ms === 500).every((entry) => entry.cancelled)).toBe(
+      true,
+    );
+
+    // Case 2: dispose cancels the active 500ms pace timer
+    const alice2Id = newUserId();
+    const t2 = createManualTimer();
+    const api2 = createApiMock(bobId);
+    const pair2 = createSessionAndTransport({
+      userId: alice2Id,
+      api: api2,
+      timer: t2.timer,
+      receiptBurstLimit: 5,
+      receiptPaceMs: 500,
+    });
+    await pair2.session.publishKeys();
+    const items2: ServerHistoryMessage[] = [];
+    for (let i = 0; i < 6; i++) {
+      const m = await encryptFromPeer(bob.sessions, bobId, alice2Id, `DP ${i}`, {
+        id: `00000000-0000-4000-8000-00000000040${i}`,
+        deliveredAt: null,
+        status: "SENT",
+        createdAt: `2026-12-10T10:41:0${i}.000000Z`,
+      });
+      items2.push(m.historyItem);
+    }
+    api2.fetchMessages.mockResolvedValue(items2);
+    pair2.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(pair2.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+    pair2.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(t2.scheduled.some((entry) => !entry.cancelled && entry.ms === 500)).toBe(true);
+    });
+    pair2.transport.dispose();
+    expect(t2.scheduled.filter((entry) => entry.ms === 500).every((entry) => entry.cancelled)).toBe(
+      true,
+    );
+  });
+
+  it("P2.7: broadcasts delivered_retry on delayed rate_limited without duplicate storms across multiple tabs", async () => {
+    const createManualTimer = () => {
+      const scheduled: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
+      const timer: EncryptedTransportTimer = {
+        setTimeout(fn, ms) {
+          const entry = { fn, ms, cancelled: false };
+          scheduled.push(entry);
+          return entry;
+        },
+        clearTimeout(id) {
+          (id as { cancelled: boolean }).cancelled = true;
+        },
+      };
+      const runWithDelay = (ms: number) => {
+        const idx = scheduled.findIndex((t) => !t.cancelled && t.ms === ms);
+        if (idx === -1) return false;
+        const [entry] = scheduled.splice(idx, 1);
+        entry.fn();
+        return true;
+      };
+      return { timer, scheduled, runWithDelay };
+    };
+
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+
+    const channels = new Set<BroadcastChannelLike>();
+    const broadcasts: Array<{ from: string; data: { type?: string; messageId?: string } }> = [];
+    const makeBcFactory = (label: string) => (): BroadcastChannelLike => {
+      const ch: BroadcastChannelLike = {
+        onmessage: null,
+        postMessage(data: unknown) {
+          broadcasts.push({ from: label, data: data as { type?: string; messageId?: string } });
+          for (const peerCh of channels) {
+            if (peerCh !== ch && peerCh.onmessage) {
+              peerCh.onmessage({ data } as MessageEvent);
+            }
+          }
+        },
+        close() {
+          channels.delete(ch);
+        },
+      };
+      channels.add(ch);
+      return ch;
+    };
+
+    const timerA = createManualTimer();
+    const timerB = createManualTimer();
+    const tabASent: string[] = [];
+    const tabBSent: string[] = [];
+    const tabCSent: string[] = [];
+
+    const tabA = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      timer: timerA.timer,
+      broadcastChannelFactory: makeBcFactory("A"),
+      receiptRetryBaseMs: 1000,
+      receiptMaxRetries: 3,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") tabASent.push(frame.message_id);
+      },
+    });
+    const tabB = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      timer: timerB.timer,
+      broadcastChannelFactory: makeBcFactory("B"),
+      receiptBurstLimit: 5,
+      receiptPaceMs: 500,
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") tabBSent.push(frame.message_id);
+      },
+    });
+    const tabC = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      broadcastChannelFactory: makeBcFactory("C"),
+      sendFrame: (frame) => {
+        if (frame.type === "DELIVERED") tabCSent.push(frame.message_id);
+      },
+    });
+
+    await tabA.session.publishKeys();
+    tabA.transport.handleConnectionStatus("authenticated");
+    tabB.transport.handleConnectionStatus("authenticated");
+    tabC.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().conversations).toHaveLength(1);
+      expect(tabB.transport.getSnapshot().conversations).toHaveLength(1);
+      expect(tabC.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    // Build 6 undelivered messages: Tab B bursts 5 and queues MSG_6 behind its 500ms pace timer
+    const msgIds = Array.from({ length: 6 }, (_, i) => `00000000-0000-4000-8000-00000000050${i}`);
+    const targetId = msgIds[5];
+    const items: ServerHistoryMessage[] = [];
+    for (let i = 0; i < msgIds.length; i++) {
+      const m = await encryptFromPeer(bob.sessions, bobId, aliceId, `MultiTab ${i}`, {
+        id: msgIds[i],
+        deliveredAt: null,
+        status: "SENT",
+        createdAt: `2026-12-10T10:50:0${i}.000000Z`,
+      });
+      items.push(m.historyItem);
+    }
+
+    // Tab B loads all 6: bursts 0..4, queues targetId (index 5) behind 500ms pace timer
+    api.fetchMessages.mockResolvedValue(items);
+    tabB.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(tabBSent).toHaveLength(5);
+    });
+    expect(tabBSent).not.toContain(targetId);
+
+    // Tab A sends targetId live and broadcasts delivered_sent; Tab B removes it from its queue
+    const targetEncrypted = items[5];
+    tabA.transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: targetId,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: targetEncrypted.versions[0].ctype,
+      body: targetEncrypted.versions[0].ciphertext,
+      created_at: targetEncrypted.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(tabASent).toContain(targetId);
+    });
+    await vi.waitFor(() => {
+      expect(
+        broadcasts.some(
+          (b) =>
+            b.from === "A" &&
+            b.data.type === "delivered_sent" &&
+            b.data.messageId === targetId,
+        ),
+      ).toBe(true);
+    });
+
+    // Backend asynchronously returns ERROR rate_limited to Tab A AFTER delivered_sent was broadcast
+    tabA.transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      message_id: targetId,
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        broadcasts.some(
+          (b) =>
+            b.from === "A" &&
+            b.data.type === "delivered_retry" &&
+            b.data.messageId === targetId,
+        ),
+      ).toBe(true);
+    });
+
+    // Neither Tab B (even after its 500ms pace tick!) nor Tab C immediately sends a duplicate
+    timerB.runWithDelay(500);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabBSent).not.toContain(targetId);
+    expect(tabCSent).not.toContain(targetId);
+    expect(tabASent.filter((id) => id === targetId)).toHaveLength(1);
+
+    // Tab A's bounded 1000ms backoff retry fires, succeeds, and broadcasts delivered_sent again
+    expect(timerA.runWithDelay(1000)).toBe(true);
+    await vi.waitFor(() => {
+      expect(tabASent.filter((id) => id === targetId)).toHaveLength(2);
+    });
+    await vi.waitFor(() => {
+      expect(
+        broadcasts.filter(
+          (b) =>
+            b.from === "A" &&
+            b.data.type === "delivered_sent" &&
+            b.data.messageId === targetId,
+        ),
+      ).toHaveLength(2);
+    });
+
+    // Tab C receives a live replay after the recovered delivered_sent -> suppresses duplicate
+    tabC.transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: targetId,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: targetEncrypted.versions[0].ctype,
+      body: targetEncrypted.versions[0].ciphertext,
+      created_at: targetEncrypted.createdAt,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(tabCSent).not.toContain(targetId);
+
+    // If Tab A is rate-limited again and broadcasts delivered_retry, Tab C removes targetId from
+    // sentDeliveredIds (still NO immediate send!)
+    tabA.transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      message_id: targetId,
+    });
+    await vi.waitFor(() => {
+      expect(
+        broadcasts.filter(
+          (b) =>
+            b.from === "A" &&
+            b.data.type === "delivered_retry" &&
+            b.data.messageId === targetId,
+        ),
+      ).toHaveLength(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabCSent).not.toContain(targetId);
+
+    // Without reconnecting Tab C, opening CONV_1 (server still shows deliveredAt: null)
+    // confirms targetId is eligible again on Tab C
+    api.fetchMessages.mockResolvedValue([targetEncrypted]);
+    tabC.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(tabCSent).toContain(targetId);
+    });
+  });
+
+  it("P2.7: sibling tab with its own in-flight send ignores delivered_retry for that message", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId);
+
+    const channels = new Set<BroadcastChannelLike>();
+    const makeBcFactory = () => (): BroadcastChannelLike => {
+      const ch: BroadcastChannelLike = {
+        onmessage: null,
+        postMessage(data: unknown) {
+          for (const peerCh of channels) {
+            if (peerCh !== ch && peerCh.onmessage) {
+              peerCh.onmessage({ data } as MessageEvent);
+            }
+          }
+        },
+        close() {
+          channels.delete(ch);
+        },
+      };
+      channels.add(ch);
+      return ch;
+    };
+
+    const tabASent: string[] = [];
+    const tabBSent: string[] = [];
+    let resolveTabA!: () => void;
+    let resolveTabB!: () => void;
+    const tabAInFlight = new Promise<void>((r) => {
+      resolveTabA = r;
+    });
+    const tabBInFlight = new Promise<void>((r) => {
+      resolveTabB = r;
+    });
+
+    const tabA = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      broadcastChannelFactory: makeBcFactory(),
+      receiptRetryBaseMs: 5000,
+      sendFrame: async (frame) => {
+        if (frame.type === "DELIVERED") {
+          tabASent.push(frame.message_id);
+          await tabAInFlight;
+        }
+      },
+    });
+    const tabB = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      broadcastChannelFactory: makeBcFactory(),
+      sendFrame: async (frame) => {
+        if (frame.type === "DELIVERED") {
+          tabBSent.push(frame.message_id);
+          await tabBInFlight;
+        }
+      },
+    });
+
+    await tabA.session.publishKeys();
+    tabA.transport.handleConnectionStatus("authenticated");
+    tabB.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().conversations).toHaveLength(1);
+      expect(tabB.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    const msg = await encryptFromPeer(bob.sessions, bobId, aliceId, "Simultaneous", {
+      id: MSG_1,
+      deliveredAt: null,
+      status: "SENT",
+      createdAt: "2026-12-10T10:55:00.000000Z",
+    });
+    const frame = {
+      v: 1 as const,
+      type: "MESSAGE" as const,
+      message_id: MSG_1,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: msg.ctype,
+      body: msg.frameBody,
+      created_at: msg.historyItem.createdAt,
+    };
+
+    // Both tabs start sending simultaneously while neither send has resolved/broadcast yet
+    tabA.transport.handleServerFrame(frame);
+    tabB.transport.handleServerFrame(frame);
+    await vi.waitFor(() => {
+      expect(tabASent).toContain(MSG_1);
+      expect(tabBSent).toContain(MSG_1);
+    });
+    resolveTabA();
+    resolveTabB();
+    await Promise.resolve();
+
+    // Tab A gets rate_limited and broadcasts delivered_retry; Tab B still tracks its own send
+    tabA.transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      message_id: MSG_1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Re-evaluating history on Tab B without reconnect must NOT re-send while its own send is tracked
+    api.fetchMessages.mockResolvedValue([msg.historyItem]);
+    tabB.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(tabB.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabBSent.filter((id) => id === MSG_1)).toHaveLength(1);
   });
 });
