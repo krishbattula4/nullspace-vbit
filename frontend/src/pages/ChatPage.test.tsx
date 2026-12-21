@@ -564,16 +564,18 @@ describe("ChatPage", () => {
 
       await waitFor(
         () => {
-          expect(wsClient.sentFrames).toHaveLength(1);
+          expect(wsClient.sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
         },
         { timeout: 10_000 },
       );
-      const sentFrame = wsClient.sentFrames[0] as ClientMessageFrame;
+      const sentFrame = wsClient.sentFrames.find(
+        (f): f is ClientMessageFrame => f.type === "MESSAGE",
+      )!;
       expect(sentFrame.body).not.toContain("Hello live chat!");
       expect(screen.getByText("Hello live chat!")).toBeInTheDocument();
-      expect(screen.getByText("Sending...")).toBeInTheDocument();
+      expect(screen.getByRole("img", { name: "Sending" })).toBeInTheDocument();
 
-      // Server ACK transitions bubble to Sent
+      // Server ACK transitions bubble to single tick (Sent)
       await act(async () => {
         wsClient.emitFrame({
           v: 1,
@@ -587,8 +589,34 @@ describe("ChatPage", () => {
 
       const logRegion = screen.getByRole("log");
       await waitFor(() => {
-        expect(within(logRegion).getByText("Sent")).toBeInTheDocument();
+        expect(within(logRegion).getByRole("img", { name: "Sent" })).toHaveAttribute(
+          "data-tick-count",
+          "1",
+        );
       });
+
+      // Server DELIVERED transitions bubble to two ticks with timestamp tooltip
+      await act(async () => {
+        wsClient.emitFrame({
+          v: 1,
+          type: "DELIVERED",
+          message_id: "66666666-6666-4666-8666-666666666666",
+          delivered_at: "2026-12-16T10:05:04Z",
+        });
+      });
+
+      await waitFor(() => {
+        const tick = within(logRegion).getByRole("img", { name: /^Delivered at / });
+        expect(tick).toHaveAttribute("data-tick-count", "2");
+        expect(tick.getAttribute("title")).toMatch(/^Delivered at /);
+      });
+
+      // History load for Bob's undelivered message also queued a DELIVERED receipt
+      expect(
+        wsClient.sentFrames.some(
+          (f) => f.type === "DELIVERED" && f.message_id === "44444444-4444-4444-8444-444444444444",
+        ),
+      ).toBe(true);
 
       // Incoming encrypted reply from Bob decrypts and renders in timeline
       const bobReply = await bobSessions.encrypt(

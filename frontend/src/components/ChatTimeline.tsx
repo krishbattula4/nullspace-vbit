@@ -63,21 +63,110 @@ function formatMessageTime(iso: string): string {
   return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-function formatDeliveryStatus(status: MessageDeliveryState): string {
-  switch (status) {
+function getDeliveryLabel(msg: TimelineMessage): string {
+  switch (msg.status) {
     case "SENDING":
-      return "Sending...";
+      return "Sending";
     case "SENT":
       return "Sent";
     case "QUEUED":
       return "Queued";
-    case "DELIVERED":
+    case "DELIVERED": {
+      if (msg.deliveredAt) {
+        const formatted = formatMessageTime(msg.deliveredAt);
+        if (formatted) {
+          return `Delivered at ${formatted}`;
+        }
+      }
       return "Delivered";
+    }
     case "READ":
       return "Read";
     case "FAILED":
       return "Failed";
   }
+}
+
+function DeliveryStatusIndicator({ msg }: { msg: TimelineMessage }) {
+  const status: MessageDeliveryState = msg.status;
+  if (status === "FAILED") {
+    return <span className="timeline-status-failed">Failed</span>;
+  }
+
+  const label = getDeliveryLabel(msg);
+  const tickCount =
+    status === "DELIVERED" || status === "READ"
+      ? 2
+      : status === "SENT" || status === "QUEUED"
+        ? 1
+        : 0;
+  const stateClass =
+    status === "SENDING"
+      ? "timeline-status-sending"
+      : status === "READ"
+        ? "timeline-status-read"
+        : status === "DELIVERED"
+          ? "timeline-status-delivered"
+          : "timeline-status-sent";
+
+  return (
+    <span
+      className={`timeline-status-ticks ${stateClass}`}
+      role="img"
+      aria-label={label}
+      title={label}
+      data-delivery-status={status}
+      data-tick-count={String(tickCount)}
+    >
+      {status === "SENDING" && (
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.6}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5.2V8.2L10.2 9.4" />
+        </svg>
+      )}
+      {tickCount === 1 && (
+        <svg
+          width="18"
+          height="14"
+          viewBox="0 0 18 14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.7}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3.5 7.4L6.8 10.7L13.5 3.6" />
+        </svg>
+      )}
+      {tickCount === 2 && (
+        <svg
+          width="18"
+          height="14"
+          viewBox="0 0 18 14"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.7}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M1.8 7.4L5.1 10.7L11.8 3.6" />
+          <path d="M6.4 7.4L9.7 10.7L16.4 3.6" />
+        </svg>
+      )}
+    </span>
+  );
 }
 
 function resolveFailureText(msg: TimelineMessage): string {
@@ -418,7 +507,8 @@ export function ChatTimeline({
               const isGroupEnd = !groupedWithNext;
               const isFailed = msg.status === "FAILED";
               const isSending = msg.status === "SENDING";
-              const showMeta = isGroupEnd || isSending || isFailed;
+              const showTimestamp = isGroupEnd || isSending || isFailed;
+              const showMeta = msg.isOwn || showTimestamp;
               const timeLabel = formatMessageTime(msg.createdAt);
               const isEntering =
                 sameConv &&
@@ -469,20 +559,8 @@ export function ChatTimeline({
 
                       {showMeta && (
                         <div className="timeline-meta">
-                          {timeLabel && <span>{timeLabel}</span>}
-                          {msg.isOwn && (
-                            <span
-                              className={
-                                isFailed
-                                  ? "timeline-status-failed"
-                                  : isSending
-                                    ? "timeline-status-sending"
-                                    : undefined
-                              }
-                            >
-                              {formatDeliveryStatus(msg.status)}
-                            </span>
-                          )}
+                          {showTimestamp && timeLabel && <span>{timeLabel}</span>}
+                          {msg.isOwn && <DeliveryStatusIndicator msg={msg} />}
                         </div>
                       )}
 

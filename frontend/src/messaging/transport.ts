@@ -46,6 +46,7 @@ export interface TimelineMessage {
   decodeFailed: boolean;
   /** Canonical 6-digit microsecond UTC ISO-8601 timestamp ending in Z. */
   createdAt: string;
+  deliveredAt?: string;
   status: MessageDeliveryState;
   errorCode?: string;
   errorMessage?: string;
