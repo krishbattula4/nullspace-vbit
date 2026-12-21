@@ -208,3 +208,50 @@ then scans every database value and the server log for the plaintext marker. It 
 built yet (delivery and read receipts, edit, delete, retract, offline flush, media).
 
 - `frontend/src/integration/realBackendEdit.itest.ts`: real-backend message editing (`E1`–`E5`, with `E5` marked `it.fails` pending P5.3).
+
+---
+
+## Frontend coverage
+
+Measured with `@vitest/coverage-v8` (`4.1.12`, pinned to match `vitest` `4.1.12`) on **2026-12-19**.
+
+### How to run
+
+```bash
+cd frontend
+npm run coverage
+```
+
+Reports are written to `frontend/coverage/` (git-ignored via `frontend/.gitignore`) using `text-summary`, `text`, `json-summary`, and `html` reporters.
+
+### Before and after (per folder)
+
+| Folder | Metric | Before (baseline) | After | Change |
+|---|---|---:|---:|---:|
+| `src/crypto` | Lines | 88.95% (1923/2162) | 93.02% (2011/2162) | +4.07% |
+| `src/crypto` | Branches | 78.08% (1179/1510) | 85.76% (1295/1510) | +7.68% |
+| `src/crypto` | Functions | 95.24% (220/231) | 95.24% (220/231) | 0.00% |
+| `src/crypto` | Statements | 88.15% (1972/2237) | 92.67% (2073/2237) | +4.52% |
+| `src/store` | Lines | 93.54% (246/263) | 93.92% (247/263) | +0.38% |
+| `src/store` | Branches | 75.18% (106/141) | 75.18% (106/141) | 0.00% |
+| `src/store` | Functions | 96.77% (30/31) | 96.77% (30/31) | 0.00% |
+| `src/store` | Statements | 93.21% (247/265) | 93.58% (248/265) | +0.37% |
+| `src/lib` | Lines | 86.29% (1359/1575) | 87.62% (1380/1575) | +1.33% |
+| `src/lib` | Branches | 79.38% (928/1169) | 80.33% (939/1169) | +0.95% |
+| `src/lib` | Functions | 94.76% (199/210) | 94.76% (199/210) | 0.00% |
+| `src/lib` | Statements | 85.32% (1383/1621) | 86.61% (1404/1621) | +1.29% |
+| **Combined** | **Lines** | **88.20% (3528/4000)** | **90.95% (3638/4000)** | **+2.75%** |
+| **Combined** | **Branches** | **78.47% (2213/2820)** | **82.97% (2340/2820)** | **+4.50%** |
+
+### Enforced thresholds
+
+Configured in `frontend/vite.config.ts` under `test.coverage.thresholds`:
+
+- `src/crypto/**`: **lines >= 85%**, **branches >= 85%** (enforced in CI via `npm run coverage` in `.github/workflows/ci.yml`).
+- `src/store` and `src/lib` are reported without an enforcement threshold (neither currently exceeds 85% branch coverage).
+
+### Deliberately excluded or uncovered
+
+- `src/crypto/spike.ts`: Excluded from coverage because it is a throwaway protocol spike rather than production code.
+- `src/lib/immediateShim.ts` (0%): Browser-only `MessageChannel` polyfill installed only when `globalThis.setImmediate === "undefined"`. Node.js (used by Vitest) always defines `globalThis.setImmediate`, so the shim never runs in unit tests.
+- Defensive runtime guards and browser storage failure branches in `src/crypto/session.ts` (e.g. missing cipher output body / unsupported cipher type from libsignal), `src/crypto/IndexedDBSignalStore.ts`, `src/crypto/secureMessaging.ts`, and `src/lib/AuthContext.tsx`. No `/* v8 ignore */` comments were added.
