@@ -21,5 +21,22 @@ export default defineConfig({
     // 5 second default is too close on a slow CI runner and caused random failures.
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    coverage: {
+      provider: "v8",
+      reporter: ["text-summary", "text", "json-summary", "html"],
+      reportsDirectory: "./coverage",
+      include: ["src/crypto/**", "src/store/**", "src/lib/**"],
+      exclude: [
+        "**/*.test.*",
+        "**/*.d.ts",
+        "src/crypto/spike.ts",
+      ],
+      thresholds: {
+        "src/crypto/**": {
+          lines: 85,
+          branches: 85,
+        },
+      },
+    },
   },
 });
