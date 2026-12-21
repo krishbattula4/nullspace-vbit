@@ -3,15 +3,16 @@
 Handles conversation validation, message persistence, recipient delivery,
 and sender acknowledgment.
 """
+import asyncio
 import base64
 import binascii
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import WebSocket
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
@@ -22,10 +23,12 @@ from app.models.message import Message, MessageStatus
 from app.models.message_version import MessageVersion, VersionAction
 from app.ws.envelope import (
     MAX_BODY_BYTES,
+    ClientDeliveredFrame,
     ClientEditFrame,
     ClientMessageFrame,
     EnvelopeError,
     ack_frame,
+    delivered_frame,
     edit_frame,
     error_frame,
     message_frame,
@@ -36,6 +39,15 @@ from app.ws.registry import registry
 log = logging.getLogger("nullspace.ws.router")
 
 MAX_EDIT_RETRIES: int = 3
+# Dedicated per-user receipt bucket independent of ws_message so receipt bursts
+# do not consume MESSAGE/EDIT allowance. Clients should retry rate_limited receipts
+# with backoff so messages do not remain QUEUED or SENT.
+DELIVERED_RATE_LIMIT_COUNT: int = 300
+DELIVERED_RATE_LIMIT_WINDOW: int = 10
+_MESSAGES_IDEMPOTENCY_CONSTRAINT = "uq_messages_sender_id_client_msg_id"
+_SQLITE_MESSAGES_IDEMPOTENCY_MSG = (
+    "UNIQUE constraint failed: messages.sender_id, messages.client_msg_id"
+)
 
 
 def _format_iso_z(dt: datetime) -> str:
@@ -66,6 +78,20 @@ def _is_ws_rate_limited(sender_id: uuid.UUID) -> bool:
     return not allowed
 
 
+def _is_ws_receipt_rate_limited(caller_id: uuid.UUID) -> bool:
+    """Enforce per-user WebSocket delivery receipt sliding-window rate limit."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return False
+    allowed, _ = limiter.hit(
+        "ws_receipt",
+        str(caller_id),
+        DELIVERED_RATE_LIMIT_COUNT,
+        DELIVERED_RATE_LIMIT_WINDOW,
+    )
+    return not allowed
+
+
 def _get_recipient_id(conversation: Conversation, sender_id: uuid.UUID) -> uuid.UUID:
     """Return the other participant UUID in a two-party conversation."""
     return (
@@ -73,6 +99,53 @@ def _get_recipient_id(conversation: Conversation, sender_id: uuid.UUID) -> uuid.
         if sender_id == conversation.user_a_id
         else conversation.user_a_id
     )
+
+
+def _normalize_ack_status(status: MessageStatus | str) -> Literal["SENT", "QUEUED"]:
+    """Normalize persisted message status to an ACK-valid routing status.
+
+    ACK frames only accept SENT or QUEUED. Stored QUEUED maps to QUEUED;
+    every other stored status (SENT, DELIVERED, future READ, etc.) maps to SENT.
+    """
+    status_val = status.value if isinstance(status, MessageStatus) else str(status)
+    return "QUEUED" if status_val == MessageStatus.QUEUED.value else "SENT"
+
+
+def _build_existing_message_ack(client_msg_id: str, existing_msg: Message) -> dict[str, Any]:
+    """Build an ACK frame from an already-persisted message without mutating it."""
+    return ack_frame(
+        client_msg_id=client_msg_id,
+        message_id=str(existing_msg.id),
+        status=_normalize_ack_status(existing_msg.status),
+        created_at=_format_iso_z(existing_msg.created_at),
+    )
+
+
+def _is_message_uniqueness_conflict(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError is caused by (sender_id, client_msg_id) uniqueness."""
+    orig = exc.orig
+    if orig is None:
+        return False
+
+    # Check underlying driver exception first (asyncpg sets constraint_name on orig.__cause__)
+    cause = getattr(orig, "__cause__", None)
+    candidates = [cause, orig] if cause is not None else [orig]
+    has_sqlstate_metadata = False
+    for candidate in candidates:
+        sqlstate = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        constraint_name = getattr(candidate, "constraint_name", None)
+        if sqlstate is not None or constraint_name is not None:
+            has_sqlstate_metadata = True
+        if constraint_name is not None:
+            return (
+                sqlstate == "23505"
+                and constraint_name == _MESSAGES_IDEMPOTENCY_CONSTRAINT
+            )
+    if has_sqlstate_metadata:
+        return False
+
+    # SQLite reports exact message without sqlstate/constraint_name attributes.
+    return str(orig).strip() == _SQLITE_MESSAGES_IDEMPOTENCY_MSG
 
 
 def _is_version_uniqueness_conflict(exc: IntegrityError) -> bool:
@@ -179,17 +252,7 @@ async def handle_message_frame(
         existing_msg = res_existing.scalar_one_or_none()
 
         if existing_msg is not None:
-            status_val = (
-                existing_msg.status.value
-                if isinstance(existing_msg.status, MessageStatus)
-                else str(existing_msg.status)
-            )
-            ack = ack_frame(
-                client_msg_id=frame.client_msg_id,
-                message_id=str(existing_msg.id),
-                status=status_val,
-                created_at=_format_iso_z(existing_msg.created_at),
-            )
+            ack = _build_existing_message_ack(frame.client_msg_id, existing_msg)
             await websocket.send_json(ack)
             return
 
@@ -231,53 +294,204 @@ async def handle_message_frame(
         try:
             await session.commit()
             await session.refresh(msg)
-        except IntegrityError:
+        except IntegrityError as exc:
             await session.rollback()
+            if not _is_message_uniqueness_conflict(exc):
+                raise
             # Handle concurrent duplicate creation race
             res_existing = await session.execute(stmt_existing)
             existing_msg = res_existing.scalar_one_or_none()
             if existing_msg is not None:
-                status_val = (
-                    existing_msg.status.value
-                    if isinstance(existing_msg.status, MessageStatus)
-                    else str(existing_msg.status)
-                )
-                ack = ack_frame(
-                    client_msg_id=frame.client_msg_id,
-                    message_id=str(existing_msg.id),
-                    status=status_val,
-                    created_at=_format_iso_z(existing_msg.created_at),
-                )
+                ack = _build_existing_message_ack(frame.client_msg_id, existing_msg)
                 await websocket.send_json(ack)
                 return
             raise
 
+        # Capture immutable values before network I/O or any potential rollback.
+        persisted_msg_id = str(msg.id)
+        persisted_conv_id = str(conversation.id)
+        persisted_created_at = _format_iso_z(msg.created_at)
+        expected_initial_status = msg.status
+
         # D. Deliver to recipient
         out_frame = message_frame(
-            message_id=str(msg.id),
-            conversation_id=str(conversation.id),
+            message_id=persisted_msg_id,
+            conversation_id=persisted_conv_id,
             sender_id=str(sender_id),
             version_no=1,
             ctype=frame.ctype,
             body=frame.body,
-            created_at=_format_iso_z(msg.created_at),
+            created_at=persisted_created_at,
         )
 
         sent_count = await registry.send_to_user(recipient_id, out_frame)
         delivery_status = "SENT" if sent_count > 0 else "QUEUED"
+        ack_status = delivery_status
 
-        if msg.status != MessageStatus(delivery_status):
-            msg.status = MessageStatus(delivery_status)
-            await session.commit()
+        target_status = MessageStatus(delivery_status)
+        if expected_initial_status != target_status:
+            # Conditional transition only between SENT <-> QUEUED while undelivered and
+            # unread; never overwrite a concurrently committed DELIVERED or READ state.
+            source_status = (
+                MessageStatus.SENT
+                if target_status == MessageStatus.QUEUED
+                else MessageStatus.QUEUED
+            )
+            fallback_stmt = (
+                update(Message)
+                .where(
+                    Message.id == msg_id,
+                    Message.status == source_status,
+                    Message.delivered_at.is_(None),
+                    Message.read_at.is_(None),
+                )
+                .values(status=target_status)
+                .execution_options(synchronize_session=False)
+            )
+            upd_res = await session.execute(fallback_stmt)
+            if upd_res.rowcount == 1:
+                await session.commit()
+            else:
+                await session.rollback()
+                current_status = (
+                    await session.execute(select(Message.status).where(Message.id == msg_id))
+                ).scalar_one_or_none()
+                if current_status is not None:
+                    ack_status = _normalize_ack_status(current_status)
 
         # E. Acknowledge the sender (originating socket only)
         ack = ack_frame(
             client_msg_id=frame.client_msg_id,
-            message_id=str(msg.id),
-            status=delivery_status,
-            created_at=_format_iso_z(msg.created_at),
+            message_id=persisted_msg_id,
+            status=ack_status,
+            created_at=persisted_created_at,
         )
         await websocket.send_json(ack)
+
+
+async def handle_delivered_frame(
+    caller_id: uuid.UUID,
+    websocket: WebSocket,
+    frame: ClientDeliveredFrame,
+) -> None:
+    """Handle incoming client DELIVERED acknowledgement frame.
+
+    1. Validates canonical lowercase message_id UUID and per-user ws_receipt rate limit.
+    2. Authorizes strictly the recipient derived from Message.sender_id and Conversation.
+       Strangers and unknown messages receive identical ERROR message_not_found; the sender
+       receives ERROR forbidden.
+    3. Atomically transitions an eligible SENT/QUEUED message (delivered_at IS NULL and
+       read_at IS NULL) to DELIVERED with a UTC delivered_at timestamp. Repeated receipts,
+       already-read messages, and inconsistent historical rows are idempotent no-ops.
+    4. Commits and closes the DB session before pushing delivered_frame to all active
+       sockets belonging to the original sender (no success frame is sent to the recipient).
+    """
+    try:
+        canonical_msg_id = validate_uuid_str(frame.message_id, "message_id")
+        msg_id = uuid.UUID(canonical_msg_id)
+    except EnvelopeError:
+        err = EnvelopeError("invalid_frame", "Invalid UUID")
+        await websocket.send_json(error_frame(err))
+        return
+
+    if _is_ws_receipt_rate_limited(caller_id):
+        err = EnvelopeError("rate_limited")
+        await websocket.send_json(error_frame(err, message_id=canonical_msg_id))
+        return
+
+    err_to_send: EnvelopeError | None = None
+    sender_id: uuid.UUID | None = None
+    out_frame: dict[str, Any] | None = None
+
+    async with get_session_factory()() as session:
+        try:
+            target_stmt = (
+                select(Message, Conversation)
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .where(Message.id == msg_id)
+            )
+            row = (await session.execute(target_stmt)).one_or_none()
+
+            if row is None:
+                err_to_send = EnvelopeError("message_not_found")
+            else:
+                msg, conversation = row
+                participants = (conversation.user_a_id, conversation.user_b_id)
+                if caller_id not in participants:
+                    # Hide message existence from non-participants.
+                    err_to_send = EnvelopeError("message_not_found")
+                elif msg.sender_id not in participants:
+                    # Inconsistent sender/conversation membership: fail closed safely.
+                    log.error(
+                        "message sender not in conversation participants: "
+                        "message_id=%s conversation_id=%s",
+                        msg_id,
+                        conversation.id,
+                    )
+                    err_to_send = EnvelopeError("message_not_found")
+                elif caller_id == msg.sender_id:
+                    err_to_send = EnvelopeError(
+                        "forbidden",
+                        "only the recipient may confirm delivery",
+                    )
+                elif caller_id != _get_recipient_id(conversation, msg.sender_id):
+                    err_to_send = EnvelopeError("message_not_found")
+                else:
+                    status_val = (
+                        msg.status.value
+                        if isinstance(msg.status, MessageStatus)
+                        else str(msg.status)
+                    )
+                    is_eligible = (
+                        status_val in (MessageStatus.SENT.value, MessageStatus.QUEUED.value)
+                        and msg.delivered_at is None
+                        and msg.read_at is None
+                    )
+                    if is_eligible:
+                        msg_sender_id = msg.sender_id
+                        now = datetime.now(UTC)
+                        upd = (
+                            update(Message)
+                            .where(
+                                Message.id == msg_id,
+                                Message.conversation_id == conversation.id,
+                                Message.sender_id == msg_sender_id,
+                                Message.status.in_((MessageStatus.SENT, MessageStatus.QUEUED)),
+                                Message.delivered_at.is_(None),
+                                Message.read_at.is_(None),
+                            )
+                            .values(status=MessageStatus.DELIVERED, delivered_at=now)
+                            .execution_options(synchronize_session=False)
+                        )
+                        res = await session.execute(upd)
+                        if res.rowcount == 1:
+                            await session.commit()
+                            # Capture immutable values before closing session; no refresh.
+                            sender_id = msg_sender_id
+                            out_frame = delivered_frame(
+                                message_id=canonical_msg_id,
+                                delivered_at=_format_iso_z(now),
+                            )
+                        else:
+                            await session.rollback()
+        except asyncio.CancelledError:
+            if session.in_transaction():
+                try:
+                    await session.rollback()
+                except Exception:
+                    pass
+            raise
+        except Exception:
+            if session.in_transaction():
+                await session.rollback()
+            raise
+
+    if err_to_send is not None:
+        await websocket.send_json(error_frame(err_to_send, message_id=canonical_msg_id))
+        return
+
+    if sender_id is not None and out_frame is not None:
+        await registry.send_to_user(sender_id, out_frame)
 
 
 async def handle_edit_frame(
