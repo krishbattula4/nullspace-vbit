@@ -2886,4 +2886,232 @@ describe("createEncryptedTransport", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabBSent.filter((id) => id === MSG_1)).toHaveLength(1);
   });
+
+  it("P3.13: persists specific send failure reason across reload and logout/login, clears on retry success, and leaves old reasonless rows generic", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const secretText = "Top secret payload never stored in error fields";
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+
+    // 1. Fail a send with bundle_not_found (Bob has no keys published yet).
+    const first = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await first.session.publishKeys();
+    first.transport.handleConnectionStatus("authenticated");
+    await first.transport.refreshConversations();
+    first.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(first.transport.getSnapshot().timelines[CONV_1]?.isLoadingInitial).toBe(false);
+    });
+
+    const sendRes = first.transport.sendMessage(CONV_1, secretText);
+    expect(sendRes.ok).toBe(true);
+    if (!sendRes.ok) return;
+
+    await vi.waitFor(async () => {
+      const stored = await first.session.messageStore.getByClientMsgId(sendRes.clientMsgId);
+      expect(stored?.status).toBe("FAILED");
+      expect(stored?.sendErrorCode).toBe("bundle_not_found");
+      expect(stored?.sendErrorMessage).toMatch(/hasn't set up encryption keys/i);
+    });
+
+    // Ensure failure reason fields never store message plaintext.
+    const storedAfterFail = await first.session.messageStore.getByClientMsgId(sendRes.clientMsgId);
+    expect(storedAfterFail?.sendErrorCode).not.toContain(secretText);
+    expect(storedAfterFail?.sendErrorMessage).not.toContain(secretText);
+
+    // Also store a legacy FAILED row without reason fields (simulating a pre-P3.13 v2 row).
+    const legacyId = "legacy-failed-no-reason";
+    await first.session.messageStore.putMessage({
+      id: legacyId,
+      clientMsgId: legacyId,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      status: "FAILED",
+      currentVersion: 1,
+    });
+    await first.session.messageStore.addVersion({
+      messageId: legacyId,
+      versionNo: 1,
+      plaintext: "Legacy message",
+      action: "CREATE",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    });
+
+    // Simulate page reload: dispose transport & close session, open brand-new instances over same fake-indexeddb.
+    first.transport.dispose();
+    first.session.close();
+
+    const reloaded = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await reloaded.session.publishKeys();
+    reloaded.transport.handleConnectionStatus("authenticated");
+    await reloaded.transport.refreshConversations();
+    reloaded.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      const msgs = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages ?? [];
+      expect(msgs.find((m) => m.clientMsgId === sendRes.clientMsgId)).toBeDefined();
+      expect(msgs.find((m) => m.clientMsgId === legacyId)).toBeDefined();
+    });
+
+    const afterReloadFailed = reloaded.transport
+      .getSnapshot()
+      .timelines[CONV_1].messages.find((m) => m.clientMsgId === sendRes.clientMsgId);
+    expect(afterReloadFailed?.status).toBe("FAILED");
+    expect(afterReloadFailed?.errorCode).toBe("bundle_not_found");
+    expect(afterReloadFailed?.errorMessage).toMatch(/hasn't set up encryption keys/i);
+
+    const afterReloadLegacy = reloaded.transport
+      .getSnapshot()
+      .timelines[CONV_1].messages.find((m) => m.clientMsgId === legacyId);
+    expect(afterReloadLegacy?.status).toBe("FAILED");
+    expect(afterReloadLegacy?.errorCode).toBeUndefined();
+    expect(afterReloadLegacy?.errorMessage).toBeUndefined();
+
+    // 2. Simulate logout then login: clear session storage, dispose, close, open brand-new instances.
+    clearUserSessionStorage(aliceId);
+    reloaded.transport.dispose();
+    reloaded.session.close();
+
+    const relogged = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await relogged.session.publishKeys();
+    relogged.transport.handleConnectionStatus("authenticated");
+    await relogged.transport.refreshConversations();
+    relogged.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      const msgs = relogged.transport.getSnapshot().timelines[CONV_1]?.messages ?? [];
+      expect(msgs.find((m) => m.clientMsgId === sendRes.clientMsgId)).toBeDefined();
+    });
+
+    const afterLoginFailed = relogged.transport
+      .getSnapshot()
+      .timelines[CONV_1].messages.find((m) => m.clientMsgId === sendRes.clientMsgId);
+    expect(afterLoginFailed?.status).toBe("FAILED");
+    expect(afterLoginFailed?.errorCode).toBe("bundle_not_found");
+    expect(afterLoginFailed?.errorMessage).toMatch(/hasn't set up encryption keys/i);
+
+    // 3. Bob publishes keys; Retry succeeds -> reason cleared in UI and IndexedDB, status advances to SENT then DELIVERED.
+    await createPublishedPeer(bobId);
+    const retryRes = relogged.transport.retryMessage(CONV_1, sendRes.clientMsgId);
+    expect(retryRes).toEqual({ ok: true, clientMsgId: sendRes.clientMsgId });
+
+    await vi.waitFor(() => {
+      expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+    });
+
+    relogged.transport.handleServerFrame({
+      v: 1,
+      type: "ACK",
+      client_msg_id: sendRes.clientMsgId,
+      message_id: MSG_1,
+      status: "SENT",
+      created_at: "2026-12-01T10:10:00.000Z",
+    });
+    await vi.waitFor(async () => {
+      const msg = relogged.transport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((m) => m.clientMsgId === sendRes.clientMsgId);
+      expect(msg?.status).toBe("SENT");
+      expect(msg?.errorCode).toBeUndefined();
+      expect(msg?.errorMessage).toBeUndefined();
+      const stored = await relogged.session.messageStore.getMessage(MSG_1);
+      expect(stored?.status).toBe("SENT");
+      expect(stored?.sendErrorCode).toBeUndefined();
+      expect(stored?.sendErrorMessage).toBeUndefined();
+    });
+
+    relogged.transport.handleServerFrame({
+      v: 1,
+      type: "DELIVERED",
+      message_id: MSG_1,
+      delivered_at: "2026-12-01T10:10:05.000Z",
+    });
+    await vi.waitFor(async () => {
+      const stored = await relogged.session.messageStore.getMessage(MSG_1);
+      expect(stored?.status).toBe("DELIVERED");
+      expect(stored?.sendErrorCode).toBeUndefined();
+      expect(stored?.sendErrorMessage).toBeUndefined();
+    });
+  });
+
+  it("P3.13: persists server ERROR frame failure reason across reload", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+
+    const first = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await first.session.publishKeys();
+    first.transport.handleConnectionStatus("authenticated");
+    await first.transport.refreshConversations();
+    first.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(first.transport.getSnapshot().timelines[CONV_1]?.isLoadingInitial).toBe(false);
+    });
+
+    const sendRes = first.transport.sendMessage(CONV_1, "Hello Bob");
+    expect(sendRes.ok).toBe(true);
+    if (!sendRes.ok) return;
+
+    await vi.waitFor(() => {
+      expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+    });
+
+    first.transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      detail: "slow down",
+      client_msg_id: sendRes.clientMsgId,
+    });
+
+    await vi.waitFor(async () => {
+      const stored = await first.session.messageStore.getByClientMsgId(sendRes.clientMsgId);
+      expect(stored?.status).toBe("FAILED");
+      expect(stored?.sendErrorCode).toBe("rate_limited");
+      expect(stored?.sendErrorMessage).toMatch(/sending messages too quickly/i);
+    });
+
+    first.transport.dispose();
+    first.session.close();
+
+    const reloaded = createSessionAndTransport({ userId: aliceId, api });
+    await reloaded.session.publishKeys();
+    reloaded.transport.handleConnectionStatus("authenticated");
+    await reloaded.transport.refreshConversations();
+    reloaded.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      const msg = reloaded.transport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((m) => m.clientMsgId === sendRes.clientMsgId);
+      expect(msg?.status).toBe("FAILED");
+      expect(msg?.errorCode).toBe("rate_limited");
+      expect(msg?.errorMessage).toMatch(/sending messages too quickly/i);
+    });
+  });
 });

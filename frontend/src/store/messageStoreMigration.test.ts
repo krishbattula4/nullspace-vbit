@@ -220,4 +220,116 @@ describe("MessageStore Schema Migration & FailedEnvelope CRUD", () => {
     const finalRemaining = await store.listFailedEnvelopes();
     expect(finalRemaining.map((e) => e.messageId)).toEqual(["msg-002"]);
   });
+
+  it("o. Migration v2 -> v3: keeps existing messages, versions, meta, and failedEnvelopes without data loss; old FAILED row has no reason fields", async () => {
+    const userId = createUserId();
+    const dbName = `nullspace-messages-${userId}`;
+
+    const v2Db = await openDB(dbName, 2, {
+      upgrade(database) {
+        const msgStore = database.createObjectStore("messages", {
+          keyPath: "id",
+        });
+        msgStore.createIndex("byConversationTime", [
+          "conversationId",
+          "createdAt",
+          "id",
+        ]);
+        msgStore.createIndex("byClientMsgId", "clientMsgId", {
+          unique: true,
+        });
+
+        const verStore = database.createObjectStore("versions", {
+          keyPath: ["messageId", "versionNo"],
+        });
+        verStore.createIndex("byMessage", "messageId");
+
+        database.createObjectStore("meta", {
+          keyPath: "conversationId",
+        });
+
+        const failedStore = database.createObjectStore("failedEnvelopes", {
+          keyPath: "messageId",
+        });
+        failedStore.createIndex("bySenderId", "senderId");
+        failedStore.createIndex("byConversationId", "conversationId");
+        failedStore.createIndex("byReceivedAt", "receivedAt");
+      },
+    });
+
+    const conversationId = crypto.randomUUID();
+    const sentId = crypto.randomUUID();
+    const failedId = crypto.randomUUID();
+    const oldSent: MessageRecord = {
+      id: sentId,
+      conversationId,
+      senderId: userId,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    };
+    const oldFailed: MessageRecord = {
+      id: failedId,
+      conversationId,
+      senderId: userId,
+      clientMsgId: failedId,
+      createdAt: "2026-12-01T10:05:00.000Z",
+      status: "FAILED",
+      currentVersion: 1,
+    };
+    const ver: VersionRecord = {
+      messageId: failedId,
+      versionNo: 1,
+      plaintext: "legacy failed text",
+      action: "CREATE",
+      createdAt: "2026-12-01T10:05:00.000Z",
+    };
+    const meta: ConversationMetaRecord = {
+      conversationId,
+      oldest: { createdAt: "2026-12-01T10:00:00.000Z", id: sentId },
+      historyComplete: false,
+    };
+    const failedEnv: FailedEnvelopeRecord = {
+      messageId: crypto.randomUUID(),
+      conversationId,
+      senderId: crypto.randomUUID(),
+      ctype: 1,
+      body: "AQIDBA==",
+      receivedAt: "2026-12-01T10:06:00.000Z",
+      attempts: 1,
+      lastErrorCode: "bad_mac",
+    };
+
+    await v2Db.put("messages", oldSent);
+    await v2Db.put("messages", oldFailed);
+    await v2Db.put("versions", ver);
+    await v2Db.put("meta", meta);
+    await v2Db.put("failedEnvelopes", failedEnv);
+    v2Db.close();
+
+    const store = getStore(userId);
+    const loadedSent = await store.getMessage(sentId);
+    const loadedFailed = await store.getMessage(failedId);
+    expect(loadedSent).toEqual(oldSent);
+    expect(loadedFailed).toEqual(oldFailed);
+    expect(loadedFailed?.sendErrorCode).toBeUndefined();
+    expect(loadedFailed?.sendErrorMessage).toBeUndefined();
+    expect(await store.getVersions(failedId)).toEqual([ver]);
+    expect(await store.getHistoryState(conversationId)).toEqual(meta);
+    expect(await store.getFailedEnvelope(failedEnv.messageId)).toEqual(failedEnv);
+
+    // Persisting a reason on the migrated FAILED row works immediately on v3.
+    await store.setSendFailure(failedId, {
+      errorCode: "bundle_not_found",
+      errorMessage: "No keys yet.",
+    });
+    const updated = await store.getMessage(failedId);
+    expect(updated?.sendErrorCode).toBe("bundle_not_found");
+    expect(updated?.sendErrorMessage).toBe("No keys yet.");
+
+    // Verify DB version actually bumped to 3.
+    const checkDb = await openDB(dbName);
+    expect(checkDb.version).toBe(3);
+    checkDb.close();
+  });
 });
