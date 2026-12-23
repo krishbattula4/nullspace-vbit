@@ -393,7 +393,9 @@ export function createEncryptedTransport(
     errorMessage: string,
   ): void {
     failedSendReasons.set(clientMsgId, { errorCode, errorMessage });
-    void session.messageStore.setStatus(clientMsgId, "FAILED").catch(() => {});
+    void session.messageStore
+      .setSendFailure(clientMsgId, { errorCode, errorMessage })
+      .catch(() => {});
     updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => {
       if (msg.id !== null || msg.status !== "SENDING") {
         return msg;
@@ -616,9 +618,17 @@ export function createEncryptedTransport(
       }
     }
 
-    const reason =
+    const inMemoryReason =
       record.status === "FAILED"
         ? failedSendReasons.get(clientMsgId ?? record.id)
+        : undefined;
+    const errorCode =
+      record.status === "FAILED"
+        ? (inMemoryReason?.errorCode ?? record.sendErrorCode)
+        : undefined;
+    const errorMessage =
+      record.status === "FAILED"
+        ? (inMemoryReason?.errorMessage ?? record.sendErrorMessage)
         : undefined;
 
     if (isConfirmed && clientMsgId) {
@@ -638,8 +648,8 @@ export function createEncryptedTransport(
       createdAt: record.createdAt,
       deliveredAt: record.deliveredAt,
       status: record.status,
-      errorCode: reason?.errorCode,
-      errorMessage: reason?.errorMessage,
+      errorCode,
+      errorMessage,
     };
   }
 
@@ -1120,12 +1130,18 @@ export function createEncryptedTransport(
   const unsubUpdate = session.messenger.on("update", (data) => {
     if (disposed || !data) return;
     if (data.status === "FAILED" && data.clientMsgId && !failedSendReasons.has(data.clientMsgId)) {
-      failedSendReasons.set(data.clientMsgId, {
+      const reason = {
         errorCode: data.code ?? "send_failed",
         errorMessage: data.code
           ? formatServerErrorMessage(data.code, data.detail)
           : "Message could not be sent.",
-      });
+      };
+      failedSendReasons.set(data.clientMsgId, reason);
+      if (data.code) {
+        void session.messageStore
+          .setSendFailure(data.clientMsgId, reason)
+          .catch(() => {});
+      }
     }
     if (data.messageId && suppressUpdateHydrate.has(data.messageId)) {
       return;
@@ -1224,10 +1240,14 @@ export function createEncryptedTransport(
       }
       if (frame.client_msg_id) {
         clearPendingAck(frame.client_msg_id);
-        failedSendReasons.set(frame.client_msg_id, {
+        const reason = {
           errorCode: frame.code,
           errorMessage: formatServerErrorMessage(frame.code, frame.detail),
-        });
+        };
+        failedSendReasons.set(frame.client_msg_id, reason);
+        await session.messageStore
+          .setSendFailure(frame.client_msg_id, reason)
+          .catch(() => {});
       }
       await session.handleServerFrame(frame);
       if (disposed) return;

@@ -803,4 +803,142 @@ describe("MessageStore (TASK P3.7: local message store)", () => {
     expect(confirmed?.status).toBe("DELIVERED");
     expect(confirmed?.deliveredAt).toBe("2026-03-01T17:00:02.000Z");
   });
+
+  it("P3.13: setSendFailure persists reason on SENDING/FAILED only, ignores SENT/DELIVERED, and status transitions clear it", async () => {
+    const store = createStore("send-failure-reason");
+
+    // 1. SENDING -> FAILED with reason
+    await store.putMessage({
+      id: "cm-1",
+      clientMsgId: "cm-1",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:00:00.000Z",
+      status: "SENDING",
+      currentVersion: 1,
+    });
+    expect(
+      await store.setSendFailure("cm-1", {
+        errorCode: "bundle_not_found",
+        errorMessage: "No encryption keys yet.",
+      }),
+    ).toBe("FAILED");
+    const failed1 = await store.getMessage("cm-1");
+    expect(failed1?.status).toBe("FAILED");
+    expect(failed1?.sendErrorCode).toBe("bundle_not_found");
+    expect(failed1?.sendErrorMessage).toBe("No encryption keys yet.");
+
+    // Updating an already-FAILED row replaces the reason (e.g., race where specific reason arrives after setStatus("FAILED"))
+    await store.setSendFailure("cm-1", {
+      errorCode: "ack_timeout",
+      errorMessage: "Message timed out waiting for confirmation.",
+    });
+    const failed1Updated = await store.getMessage("cm-1");
+    expect(failed1Updated?.sendErrorCode).toBe("ack_timeout");
+    expect(failed1Updated?.sendErrorMessage).toBe("Message timed out waiting for confirmation.");
+
+    // confirmSent promoting FAILED temp row to SENT clears both reason fields
+    await store.confirmSent("cm-1", {
+      messageId: "srv-1",
+      status: "SENT",
+      createdAt: "2026-03-01T18:00:01.000Z",
+    });
+    const confirmed1 = await store.getMessage("srv-1");
+    expect(confirmed1?.status).toBe("SENT");
+    expect(confirmed1?.sendErrorCode).toBeUndefined();
+    expect(confirmed1?.sendErrorMessage).toBeUndefined();
+
+    // setSendFailure refuses to overwrite SENT / DELIVERED rows
+    expect(
+      await store.setSendFailure("srv-1", {
+        errorCode: "send_failed",
+        errorMessage: "Should not attach.",
+      }),
+    ).toBe("SENT");
+    expect((await store.getMessage("srv-1"))?.sendErrorCode).toBeUndefined();
+    expect((await store.getMessage("srv-1"))?.sendErrorMessage).toBeUndefined();
+
+    // 2. setStatus clears stale reason fields when advancing to SENT or DELIVERED
+    await store.putMessage({
+      id: "srv-2",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:01:00.000Z",
+      status: "SENDING",
+      currentVersion: 1,
+      sendErrorCode: "bundle_fetch_failed",
+      sendErrorMessage: "Stale error",
+    });
+    expect(await store.setStatus("srv-2", "SENT")).toBe("SENT");
+    expect((await store.getMessage("srv-2"))?.sendErrorCode).toBeUndefined();
+    expect((await store.getMessage("srv-2"))?.sendErrorMessage).toBeUndefined();
+
+    await store.putMessage({
+      id: "srv-3",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:02:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+      sendErrorCode: "send_failed",
+      sendErrorMessage: "Stale error",
+    });
+    expect(await store.setStatus("srv-3", "DELIVERED")).toBe("DELIVERED");
+    expect((await store.getMessage("srv-3"))?.sendErrorCode).toBeUndefined();
+    expect((await store.getMessage("srv-3"))?.sendErrorMessage).toBeUndefined();
+
+    // Same-status call also clears any stale reason on a non-FAILED row
+    await store.putMessage({
+      id: "srv-4",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:03:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+      sendErrorCode: "send_failed",
+      sendErrorMessage: "Stale error",
+    });
+    expect(await store.setStatus("srv-4", "SENT")).toBe("SENT");
+    expect((await store.getMessage("srv-4"))?.sendErrorCode).toBeUndefined();
+    expect((await store.getMessage("srv-4"))?.sendErrorMessage).toBeUndefined();
+
+    // confirmSent merging temp row into existing real row clears any stale reason
+    await store.putMessage({
+      id: "cm-merge",
+      clientMsgId: "cm-merge",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:04:00.000Z",
+      status: "FAILED",
+      currentVersion: 1,
+      sendErrorCode: "ack_timeout",
+      sendErrorMessage: "Timed out",
+    });
+    await store.putMessage({
+      id: "srv-merge",
+      conversationId: "conv-err",
+      senderId: "alice",
+      createdAt: "2026-03-01T18:04:01.000Z",
+      status: "SENT",
+      currentVersion: 1,
+      sendErrorCode: "send_failed",
+      sendErrorMessage: "Old stale error",
+    });
+    await store.confirmSent("cm-merge", {
+      messageId: "srv-merge",
+      status: "SENT",
+    });
+    const merged = await store.getMessage("srv-merge");
+    expect(merged?.status).toBe("SENT");
+    expect(merged?.sendErrorCode).toBeUndefined();
+    expect(merged?.sendErrorMessage).toBeUndefined();
+
+    // Unknown id returns undefined without throwing
+    expect(
+      await store.setSendFailure("missing-id", {
+        errorCode: "send_failed",
+        errorMessage: "Missing",
+      }),
+    ).toBeUndefined();
+  });
 });

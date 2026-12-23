@@ -337,10 +337,13 @@ export class SecureMessenger {
         throw new MessageActionError("not_found", "Original message payload is unavailable");
       }
 
-      await this.messages.putMessage({
+      const retryingMsg: MessageRecord = {
         ...msg,
         status: "SENDING",
-      });
+      };
+      delete retryingMsg.sendErrorCode;
+      delete retryingMsg.sendErrorMessage;
+      await this.messages.putMessage(retryingMsg);
       this.emit("update", { clientMsgId, status: "SENDING" });
 
       let envelope: { type: 1 | 3; body: string };

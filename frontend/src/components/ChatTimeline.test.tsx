@@ -365,6 +365,41 @@ describe("ChatTimeline", () => {
     expect(screen.getByRole("button", { name: "Retry sending message" })).toBeDisabled();
   });
 
+  it("renders generic failure text and Retry for legacy FAILED rows without a stored reason", () => {
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        connectionStatus: "authenticated",
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "m-legacy-fail",
+                id: null,
+                clientMsgId: "cm-legacy-fail",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Old failed message",
+                status: "FAILED",
+                errorCode: undefined,
+                errorMessage: undefined,
+                createdAt: "2026-12-16T09:22:00.000Z",
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    render(<ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Message could not be sent.");
+    expect(screen.getByRole("button", { name: "Retry sending message" })).toBeEnabled();
+  });
+
   it("paginates older messages and preserves scroll position across prepend", async () => {
     const user = userEvent.setup();
     const loadOlderMessages = vi.fn().mockResolvedValue(undefined);

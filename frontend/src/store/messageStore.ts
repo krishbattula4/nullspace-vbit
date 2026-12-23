@@ -46,6 +46,8 @@ export interface MessageRecord {
   deliveredAt?: string;
   decryptFailed?: boolean;
   decryptErrorCode?: DecryptErrorCode;
+  sendErrorCode?: string;
+  sendErrorMessage?: string;
   importedAt?: string;
 }
 
@@ -130,7 +132,7 @@ export class MessageStore {
     }
 
     const dbName = this.dbName;
-    const db = await openDB<MessageDBSchema>(dbName, 2, {
+    const db = await openDB<MessageDBSchema>(dbName, 3, {
       upgrade(database, oldVersion) {
         if (oldVersion < 1) {
           if (!database.objectStoreNames.contains("messages")) {
@@ -167,6 +169,11 @@ export class MessageStore {
             failedStore.createIndex("byConversationId", "conversationId");
             failedStore.createIndex("byReceivedAt", "receivedAt");
           }
+        }
+        if (oldVersion < 3) {
+          // Schema v3 adds optional sendErrorCode / sendErrorMessage fields on
+          // MessageRecord objects in the `messages` store. Existing rows stay
+          // intact and simply omit both fields (UI falls back to generic text).
         }
       },
       blocking() {
@@ -330,6 +337,14 @@ export class MessageStore {
 
     const current = msg.status;
     if (current === status) {
+      if (
+        status !== "FAILED" &&
+        (msg.sendErrorCode !== undefined || msg.sendErrorMessage !== undefined)
+      ) {
+        delete msg.sendErrorCode;
+        delete msg.sendErrorMessage;
+        await tx.store.put(msg);
+      }
       await tx.done;
       return current;
     }
@@ -349,8 +364,52 @@ export class MessageStore {
 
     if (shouldUpdate) {
       msg.status = status;
+      if (status !== "FAILED") {
+        delete msg.sendErrorCode;
+        delete msg.sendErrorMessage;
+      }
+      await tx.store.put(msg);
+    } else if (
+      msg.status !== "FAILED" &&
+      (msg.sendErrorCode !== undefined || msg.sendErrorMessage !== undefined)
+    ) {
+      delete msg.sendErrorCode;
+      delete msg.sendErrorMessage;
       await tx.store.put(msg);
     }
+    await tx.done;
+    return msg.status;
+  }
+
+  async setSendFailure(
+    id: string,
+    reason: { errorCode?: string; errorMessage?: string },
+  ): Promise<MessageStatus | undefined> {
+    const db = await this.getDb();
+    const tx = db.transaction("messages", "readwrite");
+    const msg = await tx.store.get(id);
+    if (!msg) {
+      await tx.done;
+      return undefined;
+    }
+
+    if (msg.status === "SENDING") {
+      msg.status = "FAILED";
+    } else if (msg.status !== "FAILED") {
+      await tx.done;
+      return msg.status;
+    }
+
+    if (reason.errorCode !== undefined && reason.errorCode.length > 0) {
+      msg.sendErrorCode = reason.errorCode;
+    }
+    if (
+      reason.errorMessage !== undefined &&
+      reason.errorMessage.trim().length > 0
+    ) {
+      msg.sendErrorMessage = reason.errorMessage;
+    }
+    await tx.store.put(msg);
     await tx.done;
     return msg.status;
   }
@@ -397,8 +456,18 @@ export class MessageStore {
       if (existingRealMsg && status) {
         const currentRank = STATUS_RANK[existingRealMsg.status];
         const newRank = STATUS_RANK[status];
-        if (newRank > currentRank) {
-          existingRealMsg.status = status;
+        const hasStaleReason =
+          status !== "FAILED" &&
+          (existingRealMsg.sendErrorCode !== undefined ||
+            existingRealMsg.sendErrorMessage !== undefined);
+        if (newRank > currentRank || hasStaleReason) {
+          if (newRank > currentRank) {
+            existingRealMsg.status = status;
+          }
+          if (existingRealMsg.status !== "FAILED") {
+            delete existingRealMsg.sendErrorCode;
+            delete existingRealMsg.sendErrorMessage;
+          }
           await msgStore.put(existingRealMsg);
         }
       }
@@ -453,6 +522,11 @@ export class MessageStore {
         existingRealMsg.decryptErrorCode = tempMsg.decryptErrorCode;
       }
 
+      if (existingRealMsg.status !== "FAILED") {
+        delete existingRealMsg.sendErrorCode;
+        delete existingRealMsg.sendErrorMessage;
+      }
+
       await msgStore.put(existingRealMsg);
     } else {
       const incomingStatus = status ?? tempMsg.status;
@@ -467,6 +541,10 @@ export class MessageStore {
         createdAt: createdAt ?? tempMsg.createdAt,
         status: finalStatus,
       };
+      if (finalStatus !== "FAILED") {
+        delete newMsg.sendErrorCode;
+        delete newMsg.sendErrorMessage;
+      }
       await msgStore.put(newMsg);
     }
 
