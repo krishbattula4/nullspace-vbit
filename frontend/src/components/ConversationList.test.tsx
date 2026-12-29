@@ -178,8 +178,31 @@ describe("ConversationList", () => {
       </MemoryRouter>,
     );
     expect(
-      screen.getByText("No conversations yet. Search for a username above to start a chat."),
+      screen.getByText("Ask your friend for their username, or share yours."),
     ).toBeInTheDocument();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: "conv-1",
+            peer: BOB,
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-01T00:00:00.000000Z",
+            unreadCount: 0,
+          },
+        ],
+      }),
+    );
+    rerender(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <LocationProbe />
+        <ConversationList />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.queryByText("Ask your friend for their username, or share yours."),
+    ).not.toBeInTheDocument();
   });
 
   it("filters existing conversations immediately and enforces 2..32 char debounced (250ms) user search", async () => {

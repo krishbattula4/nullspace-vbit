@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Navigate, Outlet, useLocation } from "react-router-dom";
+import { Navigate, Outlet, useLocation, useOutletContext } from "react-router-dom";
 import { getRefreshToken } from "./lib/auth";
 import { useAuth } from "./lib/AuthContext";
 import { SLOW_LOADING_MESSAGE, useSlowLoadingMessage } from "./lib/useSlowLoadingMessage";
@@ -7,6 +7,7 @@ import { SLOW_LOADING_MESSAGE, useSlowLoadingMessage } from "./lib/useSlowLoadin
 export function ProtectedRoute({ children }: { children?: ReactNode }) {
   const { isAuthenticated, isLoading, isOffline, authEndReason } = useAuth();
   const location = useLocation();
+  const outletContext = useOutletContext();
   const slowMessage = useSlowLoadingMessage(isLoading);
 
   if (isLoading) {
@@ -39,5 +40,5 @@ export function ProtectedRoute({ children }: { children?: ReactNode }) {
     );
   }
 
-  return <>{children ?? <Outlet />}</>;
+  return <>{children ?? <Outlet context={outletContext} />}</>;
 }

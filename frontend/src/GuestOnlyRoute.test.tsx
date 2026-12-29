@@ -10,6 +10,7 @@ import { clearTokens, REFRESH_TOKEN_STORAGE_KEY } from "./lib/auth";
 import {
   clearSessionRedirectState,
   markSessionExpired,
+  readStoredReturnDestination,
   SESSION_EXPIRED_MESSAGE,
 } from "./lib/authRedirect";
 import { MessagingProvider } from "./messaging/MessagingProvider";
@@ -143,8 +144,21 @@ function stubAuthFetch() {
         expires_in: 900,
       });
     }
+    if (url.endsWith("/auth/register")) {
+      return jsonResponse(TEST_USER, 201);
+    }
     if (url.endsWith("/auth/me")) {
       return jsonResponse(TEST_USER);
+    }
+    if (url.includes("/users/search")) {
+      return jsonResponse([
+        {
+          user_id: "22222222-2222-4222-8222-222222222222",
+          username: "bob_123",
+          display_name: "Bob Builder",
+          created_at: "2026-12-19T06:30:55Z",
+        },
+      ]);
     }
     if (url.endsWith("/me/audit")) {
       return jsonResponse(MINIMAL_AUDIT);
@@ -343,6 +357,89 @@ describe("GuestOnlyRoute", () => {
         expect(second.getLocation()).toBe("/chat");
       });
       expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+    });
+
+    it("5. invite after login lands on /invite/bob_123 and clears stored return destination", async () => {
+      stubAuthFetch();
+      const user = userEvent.setup();
+      const { getLocation } = renderRealRouter(["/invite/bob_123"]);
+
+      const usernameInput = await screen.findByLabelText("Username");
+      expect(getLocation()).toBe("/login");
+
+      await user.type(usernameInput, "alice");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+
+      await waitFor(() => {
+        expect(getLocation()).toBe("/invite/bob_123");
+      });
+      expect(
+        await screen.findByRole("heading", { name: "Start a chat with @bob_123?" }),
+      ).toBeInTheDocument();
+      expect(readStoredReturnDestination()).toBeNull();
+    });
+
+    it("6. invite survives Login -> Create your account -> Register -> reload -> Register", async () => {
+      stubAuthFetch();
+      const user = userEvent.setup();
+      const first = renderRealRouter(["/invite/bob_123"]);
+
+      await screen.findByLabelText("Username");
+      expect(first.getLocation()).toBe("/login");
+
+      await user.click(screen.getByRole("link", { name: /Create your account/i }));
+      await waitFor(() => {
+        expect(first.getLocation()).toBe("/register");
+      });
+      expect(readStoredReturnDestination()).toBe("/invite/bob_123");
+
+      // Simulate full page reload on /register (no router state, only sessionStorage).
+      cleanup();
+      const reloaded = renderRealRouter(["/register"]);
+      const regUsername = await screen.findByLabelText("Username");
+      await user.type(regUsername, "alice_new");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Create account" }));
+
+      await waitFor(() => {
+        expect(reloaded.getLocation()).toBe("/invite/bob_123");
+      });
+      expect(
+        await screen.findByRole("heading", { name: "Start a chat with @bob_123?" }),
+      ).toBeInTheDocument();
+      expect(readStoredReturnDestination()).toBeNull();
+    });
+
+    it("7. hostile return value (?next=//evil.com) is ignored after login and register", async () => {
+      stubAuthFetch();
+      const user = userEvent.setup();
+
+      const first = renderRealRouter(["/login?next=//evil.com"]);
+      await user.type(await screen.findByLabelText("Username"), "alice");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => {
+        expect(first.getLocation()).toBe("/chat");
+      });
+
+      cleanup();
+      clearTokens();
+      clearSessionRedirectState();
+      const second = renderRealRouter(["/login?next=//evil.com"]);
+      await screen.findByLabelText("Username");
+      await user.click(screen.getByRole("link", { name: /Create your account/i }));
+      await waitFor(() => {
+        expect(second.getLocation()).toBe("/register");
+      });
+      await user.type(screen.getByLabelText("Username"), "alice_new");
+      await user.type(screen.getByLabelText("Password"), "Valid-Pass#2026");
+      await user.type(screen.getByLabelText("Confirm password"), "Valid-Pass#2026");
+      await user.click(screen.getByRole("button", { name: "Create account" }));
+      await waitFor(() => {
+        expect(second.getLocation()).toBe("/chat");
+      });
     });
   });
 });

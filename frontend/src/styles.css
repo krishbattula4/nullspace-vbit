@@ -317,6 +317,52 @@ h3 {
   color: var(--topbar-badge-text);
 }
 
+.btn-share-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 12rem;
+  padding: 0 0.85rem;
+  background: transparent;
+  color: var(--topbar-text);
+  border: 1px solid var(--topbar-btn-border);
+  border-radius: 9999px;
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.btn-share-trigger-icon {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.btn-share-trigger-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-share-trigger:hover {
+  background: var(--topbar-btn-hover);
+}
+
+.btn-share-trigger:active {
+  transform: scale(0.98);
+}
+
+.btn-share-trigger:focus-visible {
+  outline: 2px solid var(--topbar-focus);
+  outline-offset: 2px;
+}
+
 .btn-logout,
 .btn-theme-toggle {
   display: inline-flex;
@@ -1225,8 +1271,8 @@ h3 {
   }
 
   .topbar nav {
-    flex-wrap: nowrap;
-    gap: 0.25rem;
+    flex-wrap: wrap;
+    gap: 0.3rem 0.35rem;
     min-width: 0;
   }
 
@@ -1236,13 +1282,14 @@ h3 {
     white-space: nowrap;
   }
 
-  .topbar .user-badge {
-    flex: 0 1 auto;
-    min-width: 0;
+  .topbar .btn-share-trigger {
+    flex: 1 1 10.5rem;
+    min-width: min(100%, 10.5rem);
+    max-width: 100%;
+    padding: 0 0.7rem;
     font-size: 0.82rem;
+    justify-content: flex-start;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .topbar .btn-logout {
@@ -1272,7 +1319,258 @@ h3 {
 }
 
 @media (max-width: 359px) {
-  .topbar .user-badge {
-    display: none;
+  .topbar .btn-share-trigger {
+    max-width: 100%;
+  }
+}
+
+/* Share my ID dialog */
+
+.share-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.58);
+  box-sizing: border-box;
+}
+
+.share-dialog {
+  width: 100%;
+  max-width: 24rem;
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  padding: 1.35rem 1.35rem 1.5rem;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 18px 48px var(--shadow);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.9rem;
+  text-align: center;
+}
+
+.share-dialog-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.share-dialog-title {
+  margin: 0;
+  font-size: 1.25rem;
+  color: var(--heading);
+}
+
+.share-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 1.35rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.share-dialog-close:hover {
+  background: var(--surface-hover);
+}
+
+.share-dialog-close:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.share-dialog-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.share-id-handle {
+  max-width: 100%;
+  padding: 0.35rem 0.85rem;
+  border-radius: 9999px;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  color: var(--heading);
+  font-size: 0.95rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.share-qr-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 224px;
+  height: 224px;
+  padding: 12px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+
+.share-qr-image {
+  display: block;
+  width: 200px;
+  height: 200px;
+}
+
+.share-qr-placeholder {
+  font-size: 0.88rem;
+  color: #5f6266;
+}
+
+.share-qr-error {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.share-link-section {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.65rem;
+}
+
+.share-link-text {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.share-copy-btn {
+  width: 100%;
+  min-height: 44px;
+}
+
+.share-fallback-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  text-align: left;
+}
+
+.share-fallback-label {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.share-fallback-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 0.55rem 0.75rem;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+}
+
+.share-fallback-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.conv-share-btn,
+.chat-welcome-share-btn {
+  min-height: 44px;
+  padding: 0 1.1rem;
+}
+
+/* Invite page */
+
+.invite-card {
+  max-width: 28rem;
+  margin: 2rem auto;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.invite-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.invite-body h1 {
+  margin: 0;
+  font-size: 1.45rem;
+  color: var(--heading);
+}
+
+.invite-body p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.invite-peer-name {
+  font-size: 1rem;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.invite-start-error {
+  width: 100%;
+}
+
+.invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 0.4rem;
+  width: 100%;
+}
+
+.invite-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 1.25rem;
+  text-decoration: none;
+  box-sizing: border-box;
+}
+
+@media (max-width: 480px) {
+  .invite-card {
+    margin: 1rem auto;
+  }
+
+  .invite-actions {
+    flex-direction: column;
+  }
+
+  .invite-action-btn {
+    width: 100%;
   }
 }
