@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { AuthSwitch } from "../components/AuthSwitch";
 import { Logo } from "../components/Logo";
 import { PasswordInput } from "../components/PasswordInput";
 import { AuthError } from "../lib/auth";
+import {
+  clearSessionRedirectState,
+  getExplicitReturnDestination,
+  getReturnDestinationFromLocation,
+  resolvePostLoginDestination,
+  storeReturnDestination,
+} from "../lib/authRedirect";
 import { useAuth } from "../lib/AuthContext";
 import { evaluatePasswordRules, getFirstPasswordError } from "../lib/passwordPolicy";
 
@@ -126,6 +133,15 @@ function ChecklistDotIcon() {
 export function RegisterPage() {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const locationReturnTo = getReturnDestinationFromLocation(location);
+  const returnTo = getExplicitReturnDestination(location);
+
+  useEffect(() => {
+    if (locationReturnTo) {
+      storeReturnDestination(locationReturnTo);
+    }
+  }, [locationReturnTo]);
 
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -211,6 +227,7 @@ export function RegisterPage() {
       return;
     }
 
+    const postRegisterDestination = resolvePostLoginDestination(location);
     setErrors({});
     setIsSubmitting(true);
 
@@ -220,7 +237,8 @@ export function RegisterPage() {
         password,
         display_name: displayName.trim() || undefined,
       });
-      navigate("/chat", { replace: true });
+      clearSessionRedirectState();
+      navigate(postRegisterDestination, { replace: true });
     } catch (err) {
       if (err instanceof AuthError) {
         if (err.status === 409 && err.detail === "username_taken") {
@@ -433,7 +451,12 @@ export function RegisterPage() {
           </button>
         </form>
 
-        <AuthSwitch lead="Already have an account?" label="Log in" to="/login" />
+        <AuthSwitch
+          lead="Already have an account?"
+          label="Log in"
+          to="/login"
+          returnTo={returnTo}
+        />
       </section>
     </div>
   );

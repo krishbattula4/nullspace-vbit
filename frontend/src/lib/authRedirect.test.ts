@@ -9,6 +9,7 @@ import {
   readSessionExpiredFlag,
   readStoredReturnDestination,
   resolvePostLoginDestination,
+  storeReturnDestination,
   validateReturnDestination,
 } from "./authRedirect";
 
@@ -35,6 +36,11 @@ describe("authRedirect", () => {
       expect(validateReturnDestination("/chat/abc/verify?x=1")).toBe("/chat/abc/verify?x=1");
       expect(validateReturnDestination("/audit")).toBe("/audit");
       expect(validateReturnDestination("/backup")).toBe("/backup");
+      expect(validateReturnDestination("/invite/bob")).toBe("/invite/bob");
+      expect(validateReturnDestination("/invite/Alice_123")).toBe("/invite/Alice_123");
+      expect(validateReturnDestination(`/invite/${"a".repeat(32)}`)).toBe(
+        `/invite/${"a".repeat(32)}`,
+      );
     });
 
     it("rejects external, protocol-relative, backslash, traversal, and auth URLs", () => {
@@ -68,6 +74,16 @@ describe("authRedirect", () => {
         "/chat/../verify",
         "/chat/a/b/verify",
         "/chat@evil.com",
+        "/invite",
+        "/invite/",
+        "/invite/ab",
+        `/invite/${"a".repeat(33)}`,
+        "/invite/a/b",
+        "/invite/../x",
+        "/invite/alice/",
+        "/invite/alice-bob",
+        "/invite/%2f/evil",
+        "/invite/alice\n//evil.com",
         "javascript:alert(1)",
         "data:text/html,<script>alert(1)</script>",
         " /chat/conv-123",
@@ -120,6 +136,15 @@ describe("authRedirect", () => {
 
       sessionStorage.setItem(RETURN_TO_STORAGE_KEY, "//evil.com");
       expect(resolvePostLoginDestination({})).toBe(DEFAULT_POST_LOGIN_PATH);
+
+      expect(storeReturnDestination("/invite/bob_123")).toBe("/invite/bob_123");
+      expect(readSessionExpiredFlag()).toBe(true);
+      expect(readStoredReturnDestination()).toBe("/invite/bob_123");
+      expect(storeReturnDestination("//evil.com")).toBeNull();
+      expect(readStoredReturnDestination()).toBe("/invite/bob_123");
+      clearSessionRedirectState();
+      expect(storeReturnDestination("/invite/bob_123")).toBe("/invite/bob_123");
+      expect(readSessionExpiredFlag()).toBe(false);
     });
   });
 });

@@ -7,9 +7,12 @@ import { AuthError } from "../lib/auth";
 import {
   clearSessionRedirectState,
   extractSessionExpiredFromState,
+  getExplicitReturnDestination,
+  getReturnDestinationFromLocation,
   readSessionExpiredFlag,
   resolvePostLoginDestination,
   SESSION_EXPIRED_MESSAGE,
+  storeReturnDestination,
 } from "../lib/authRedirect";
 import { useAuth } from "../lib/AuthContext";
 
@@ -38,6 +41,14 @@ export function LoginPage() {
   const formError = retrySeconds > 0
     ? `Too many attempts. Try again in ${retrySeconds} seconds`
     : errors.form;
+  const locationReturnTo = getReturnDestinationFromLocation(location);
+  const returnTo = getExplicitReturnDestination(location);
+
+  useEffect(() => {
+    if (locationReturnTo) {
+      storeReturnDestination(locationReturnTo);
+    }
+  }, [locationReturnTo]);
 
   useEffect(() => {
     try {
@@ -185,7 +196,12 @@ export function LoginPage() {
         </button>
       </form>
 
-      <AuthSwitch lead="New to Nullspace?" label="Create your account" to="/register" />
+      <AuthSwitch
+        lead="New to Nullspace?"
+        label="Create your account"
+        to="/register"
+        returnTo={returnTo}
+      />
       </section>
     </div>
   );

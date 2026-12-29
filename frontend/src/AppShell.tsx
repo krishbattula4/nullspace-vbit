@@ -1,7 +1,34 @@
+import { useState } from "react";
 import { Link, Outlet, useNavigate } from "react-router-dom";
 import { Logo } from "./components/Logo";
+import { ShareIdDialog } from "./components/ShareIdDialog";
 import { useAuth } from "./lib/AuthContext";
 import { useTheme } from "./lib/ThemeContext";
+
+function ShareQrIcon() {
+  return (
+    <svg
+      className="btn-share-trigger-icon"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <path d="M14 14h3v3h-3z" />
+      <path d="M20 14h1v1" />
+      <path d="M14 20h1v1" />
+      <path d="M18 18h3v3h-3z" />
+    </svg>
+  );
+}
 
 function ThemeIcon({ theme }: { theme: "light" | "dark" }) {
   if (theme === "dark") {
@@ -39,12 +66,18 @@ function ThemeIcon({ theme }: { theme: "light" | "dark" }) {
   );
 }
 
+export interface AppShellOutletContext {
+  openShareId?: () => void;
+}
+
 export function AppShell() {
   const { user, isOffline, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
+  const [isShareOpen, setIsShareOpen] = useState(false);
 
   const handleLogout = async () => {
+    setIsShareOpen(false);
     await logout();
     navigate("/login");
   };
@@ -61,9 +94,17 @@ export function AppShell() {
               <Link to="/chat">Chat</Link>
               <Link to="/backup">Backup</Link>
               <Link to="/audit">Privacy audit</Link>
-              <span className="user-badge" data-testid="authenticated-username">
-                {user.username}
-              </span>
+              <button
+                type="button"
+                className="user-badge btn-share-trigger"
+                aria-label="Share my ID"
+                onClick={() => setIsShareOpen(true)}
+              >
+                <ShareQrIcon />
+                <span className="btn-share-trigger-name" data-testid="authenticated-username">
+                  {user.username}
+                </span>
+              </button>
               <button type="button" className="btn-logout" onClick={handleLogout}>
                 Logout
               </button>
@@ -91,8 +132,19 @@ export function AppShell() {
         </div>
       )}
       <main className="content">
-        <Outlet />
+        <Outlet
+          context={{
+            openShareId: user ? () => setIsShareOpen(true) : undefined,
+          }}
+        />
       </main>
+      {user && (
+        <ShareIdDialog
+          username={user.username}
+          open={isShareOpen}
+          onClose={() => setIsShareOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -1,10 +1,12 @@
 import { Link } from "react-router-dom";
+import { storeReturnDestination, validateReturnDestination } from "../lib/authRedirect";
 import { Logo } from "./Logo";
 
 export interface AuthSwitchProps {
   lead: string;
   label: string;
   to: "/login" | "/register";
+  returnTo?: string | null;
 }
 
 function ArrowRightIcon() {
@@ -30,7 +32,9 @@ function ArrowRightIcon() {
 /**
  * Shared divider and outlined pill link switching between login and registration routes.
  */
-export function AuthSwitch({ lead, label, to }: AuthSwitchProps) {
+export function AuthSwitch({ lead, label, to, returnTo }: AuthSwitchProps) {
+  const safeReturnTo = validateReturnDestination(returnTo);
+
   return (
     <div className="auth-switch">
       <div className="auth-divider" aria-hidden="true">
@@ -38,7 +42,16 @@ export function AuthSwitch({ lead, label, to }: AuthSwitchProps) {
         <Logo size={18} className="auth-divider-logo" />
         <span className="auth-divider-line" />
       </div>
-      <Link to={to} className="auth-door">
+      <Link
+        to={to}
+        state={safeReturnTo ? { from: safeReturnTo } : undefined}
+        onClick={() => {
+          if (safeReturnTo) {
+            storeReturnDestination(safeReturnTo);
+          }
+        }}
+        className="auth-door"
+      >
         <span className="auth-door-lead">{lead}</span>
         <span className="auth-door-action">
           <span className="auth-door-label">{label}</span>

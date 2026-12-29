@@ -5,6 +5,7 @@ export const RETURN_TO_STORAGE_KEY = "nullspace.return-to";
 
 const VALID_ORIGIN = "https://nullspace.local";
 const ENCODED_SLASH_RE = /%(?:2f|5c)/i;
+export const INVITE_USERNAME_RE = /^[A-Za-z0-9_]{3,32}$/;
 
 function hasControlOrBackslash(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -29,8 +30,9 @@ function getSessionStorage(): Storage | null {
 
 /**
  * Validates that a post-login return destination is a safe internal application route
- * (currently `/chat`, `/chat/<conversationId>`, or `/audit`). Rejects external URLs,
- * protocol-relative URLs, backslashes, control characters, and auth routes.
+ * (`/chat`, `/chat/<conversationId>`, `/chat/<conversationId>/verify`, `/audit`,
+ * `/backup`, or `/invite/<username>`). Rejects external URLs, protocol-relative URLs,
+ * backslashes, control characters, and auth routes.
  */
 export function validateReturnDestination(candidate: string | null | undefined): string | null {
   if (typeof candidate !== "string" || candidate.length === 0) {
@@ -92,6 +94,14 @@ export function validateReturnDestination(candidate: string | null | undefined):
       return null;
     }
     if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+      return null;
+    }
+    return `${normalizedPathname}${parsed.search}${parsed.hash}`;
+  }
+
+  if (normalizedPathname.startsWith("/invite/")) {
+    const username = normalizedPathname.slice("/invite/".length);
+    if (!INVITE_USERNAME_RE.test(username)) {
       return null;
     }
     return `${normalizedPathname}${parsed.search}${parsed.hash}`;
@@ -177,6 +187,62 @@ export function clearSessionRedirectState(): void {
   } catch {
     // Ignore storage removal errors.
   }
+}
+
+export function storeReturnDestination(returnTo: string | null | undefined): string | null {
+  const safeReturnTo = validateReturnDestination(returnTo);
+  if (!safeReturnTo) {
+    return null;
+  }
+  const storage = getSessionStorage();
+  if (!storage) {
+    return safeReturnTo;
+  }
+  try {
+    storage.setItem(RETURN_TO_STORAGE_KEY, safeReturnTo);
+  } catch {
+    // Browser storage may be unavailable in restricted contexts.
+  }
+  return safeReturnTo;
+}
+
+export function getReturnDestinationFromLocation(location: {
+  state?: unknown;
+  search?: string;
+}): string | null {
+  const fromState = validateReturnDestination(extractReturnDestinationFromState(location.state));
+  if (fromState) {
+    return fromState;
+  }
+
+  if (typeof location.search === "string" && location.search.length > 0) {
+    const params = new URLSearchParams(location.search);
+    const nextParam = params.get("next") ?? params.get("returnTo");
+    if (nextParam !== null) {
+      return validateReturnDestination(nextParam);
+    }
+  }
+
+  return null;
+}
+
+export function getExplicitReturnDestination(location: {
+  state?: unknown;
+  search?: string;
+}): string | null {
+  const fromLocation = getReturnDestinationFromLocation(location);
+  if (fromLocation) {
+    return fromLocation;
+  }
+
+  if (typeof location.search === "string" && location.search.length > 0) {
+    const params = new URLSearchParams(location.search);
+    if (params.has("next") || params.has("returnTo")) {
+      return null;
+    }
+  }
+
+  return readStoredReturnDestination();
 }
 
 export function resolvePostLoginDestination(location: {

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useOutletContext, useParams } from "react-router-dom";
+import type { AppShellOutletContext } from "../AppShell";
 import type { VerificationState } from "../crypto/verification";
 import { Avatar } from "../components/Avatar";
 import { ChatTimeline } from "../components/ChatTimeline";
@@ -33,6 +34,8 @@ function getConnectionBadge(status: ConnectionStatus): {
 
 export function ChatPage() {
   const { conversationId } = useParams<{ conversationId?: string }>();
+  const outletContext = useOutletContext<AppShellOutletContext | undefined>();
+  const openShareId = outletContext?.openShareId;
   const {
     conversations,
     conversationsLoading,
@@ -144,7 +147,7 @@ export function ChatPage() {
       )}
 
       <div className="chat-sidebar-pane">
-        <ConversationList />
+        <ConversationList onShareId={openShareId} />
       </div>
 
       <div className="chat-main-pane">
@@ -155,6 +158,18 @@ export function ChatPage() {
             <p>
               Choose a conversation from the list or search for a username to start chatting.
             </p>
+            {openShareId &&
+              !conversationsLoading &&
+              !conversationsError &&
+              conversations.length === 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary chat-welcome-share-btn"
+                  onClick={openShareId}
+                >
+                  Share my ID
+                </button>
+              )}
           </div>
         )}
 

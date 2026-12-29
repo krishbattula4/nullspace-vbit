@@ -28,6 +28,8 @@ export interface ConversationListProps {
   onSelectConversation?: (conversationId: string) => void;
   /** Debounce delay in milliseconds for remote user search (defaults to 250ms). */
   debounceMs?: number;
+  /** Optional callback to open the "Share my ID" card from the empty state. */
+  onShareId?: () => void;
 }
 
 function compareConversationsNewestFirst(a: ConversationItem, b: ConversationItem): number {
@@ -73,6 +75,7 @@ export function ConversationList({
   searchUsers = defaultChatApi.searchUsers,
   onSelectConversation,
   debounceMs = USER_SEARCH_DEBOUNCE_MS,
+  onShareId,
 }: ConversationListProps) {
   const {
     conversations,
@@ -303,8 +306,17 @@ export function ConversationList({
         {showEmptyConversations && (
           <div className="conv-state-box">
             <p className="conv-state-text">
-              No conversations yet. Search for a username above to start a chat.
+              Ask your friend for their username, or share yours.
             </p>
+            {onShareId && (
+              <button
+                type="button"
+                className="btn-secondary conv-share-btn"
+                onClick={onShareId}
+              >
+                Share my ID
+              </button>
+            )}
           </div>
         )}
 
