@@ -1,9 +1,21 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from sqlalchemy import text
 
 from app.core.db import get_session_factory
 
 router = APIRouter(tags=["health"])
+
+
+@router.get("/ping")
+async def ping() -> dict:
+    """Lightweight liveness check with no database access (safe for wake-up pings)."""
+    return {"status": "ok"}
+
+
+@router.head("/ping", include_in_schema=False)
+async def ping_head() -> Response:
+    """Lightweight HEAD liveness check with no database access."""
+    return Response(status_code=200)
 
 
 @router.get("/health")

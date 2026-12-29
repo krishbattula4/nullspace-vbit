@@ -142,11 +142,14 @@ describe("theme state and persistence", () => {
     expect(document.documentElement).toHaveAttribute("data-theme", "light");
 
     const indexHtml = readFileSync(resolve(__dirname, "../../index.html"), "utf8");
+    const themeInitJs = readFileSync(resolve(__dirname, "../../public/theme-init.js"), "utf8");
     const stylesCss = readFileSync(resolve(__dirname, "../styles.css"), "utf8");
 
     expect(indexHtml).toContain('data-theme="dark"');
-    expect(indexHtml).toContain(THEME_STORAGE_KEY);
+    expect(indexHtml).toContain('<script src="/theme-init.js"></script>');
     expect(indexHtml).not.toMatch(/prefers-color-scheme/i);
+    expect(themeInitJs).toContain(THEME_STORAGE_KEY);
+    expect(themeInitJs).not.toMatch(/prefers-color-scheme/i);
 
     expect(stylesCss).toContain(':root[data-theme="light"]');
     expect(stylesCss).toContain(':root[data-theme="dark"]');
