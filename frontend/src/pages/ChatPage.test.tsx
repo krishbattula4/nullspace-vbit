@@ -559,9 +559,11 @@ describe("ChatPage", () => {
       const logRegion = screen.getByRole("log");
       const convListRegion = screen.getByRole("region", { name: "Conversation list" });
       expect(await within(logRegion).findByText("Earlier history")).toBeInTheDocument();
-      expect(within(convListRegion).getByText("Earlier history")).toBeInTheDocument();
-      // Header keeps @username even when the list row shows a message preview.
-      expect(document.querySelector(".chat-header-username")).toHaveTextContent("@bob_dev");
+      await waitFor(() => {
+        expect(within(convListRegion).getByText("Earlier history")).toBeInTheDocument();
+        // Header keeps @username even when the list row shows a message preview.
+        expect(document.querySelector(".chat-header-username")).toHaveTextContent("@bob_dev");
+      });
       expect(document.querySelector(".chat-status-pill")).not.toBeInTheDocument();
 
       const textarea = screen.getByLabelText("Message Bob Builder");
@@ -578,7 +580,9 @@ describe("ChatPage", () => {
       )!;
       expect(sentFrame.body).not.toContain("Hello live chat!");
       expect(within(logRegion).getByText("Hello live chat!")).toBeInTheDocument();
-      expect(within(convListRegion).getByText("You: Hello live chat!")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(within(convListRegion).getByText("You: Hello live chat!")).toBeInTheDocument();
+      });
       expect(within(logRegion).getByRole("img", { name: "Sending" })).toBeInTheDocument();
 
       // Server ACK transitions bubble to single tick (Sent)
@@ -642,7 +646,9 @@ describe("ChatPage", () => {
         });
       });
       expect(await within(logRegion).findByText("Got it!")).toBeInTheDocument();
-      expect(within(convListRegion).getByText("Got it!")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(within(convListRegion).getByText("Got it!")).toBeInTheDocument();
+      });
       bobSignal.close();
     } finally {
       if (origHasInstance) {

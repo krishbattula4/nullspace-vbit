@@ -603,13 +603,17 @@ describe("Verification UI (TASK P4.6)", () => {
       expect(acceptSpy).not.toHaveBeenCalled();
       expect(wsClient.sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
 
-      expect(screen.getByRole("link", { name: /Key changed/i })).toHaveClass("verify-status-red");
-      const sidebarDot = document.querySelector(".conv-list .verify-status-dot")!;
-      expect(sidebarDot).toHaveClass("verify-status-red");
-      expect(sidebarDot).toHaveTextContent("Key changed");
-      const bannerEl = document.querySelector(".key-changed-banner")!;
-      expect(bannerEl).toHaveAttribute("role", "alert");
-      expect(bannerEl).toHaveTextContent(/their encryption key changed/i);
+      await waitFor(() => {
+        expect(screen.getByRole("link", { name: /Key changed/i })).toHaveClass(
+          "verify-status-red",
+        );
+        const sidebarDot = document.querySelector(".conv-list .verify-status-dot");
+        expect(sidebarDot).toHaveClass("verify-status-red");
+        expect(sidebarDot).toHaveTextContent("Key changed");
+        const bannerEl = document.querySelector(".key-changed-banner");
+        expect(bannerEl).toHaveAttribute("role", "alert");
+        expect(bannerEl).toHaveTextContent(/their encryption key changed/i);
+      });
 
       // Clicking "Continue with new key" calls acceptNewIdentity once and retries once; state stays KEY_CHANGED.
       await user.click(continueBtn);

@@ -1497,6 +1497,7 @@ describe("createEncryptedTransport", () => {
       expect(saveFailSpy).toHaveBeenCalled();
     });
     expect(putSpy).not.toHaveBeenCalled();
+    // Negative assertion: wait briefly to confirm no DELIVERED frame is emitted after storage failure.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(
       sentFrames.some((f) => f.type === "DELIVERED" && f.message_id === MSG_3),
@@ -1583,6 +1584,7 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(3);
     });
+    // Negative assertion: wait briefly to confirm no DELIVERED frame is sent for ineligible history rows.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(sentFrames.filter((f) => f.type === "DELIVERED")).toHaveLength(0);
 
@@ -1758,6 +1760,7 @@ describe("createEncryptedTransport", () => {
       message_id: MSG_1,
       delivered_at: deliveredAt,
     });
+    // Let the queued frameChain microtask buffer pendingDelivered before sending ACK.
     await new Promise((resolve) => setTimeout(resolve, 15));
 
     // Now ACK arrives with status SENT -> buffered DELIVERED is applied BEFORE timeline update!
@@ -1785,6 +1788,7 @@ describe("createEncryptedTransport", () => {
       status: "QUEUED",
       created_at: "2026-12-10T10:10:00.000000Z",
     });
+    // Negative assertion: wait briefly to confirm a late QUEUED ACK never downgrades DELIVERED.
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(
       transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === MSG_1)?.status,
@@ -1821,6 +1825,7 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(api.fetchMessages).toHaveBeenCalled();
     });
+    // Negative assertion: wait briefly to confirm history sync does not downgrade DELIVERED.
     await new Promise((resolve) => setTimeout(resolve, 20));
     const afterHistory = transport
       .getSnapshot()
@@ -1915,7 +1920,9 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(1);
     });
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS)).toBe(true);
+    });
     // Rejected receipt must NOT broadcast delivered_sent and must schedule 1x base backoff (1000ms)
     expect(
       broadcasted.some(
@@ -1924,14 +1931,15 @@ describe("createEncryptedTransport", () => {
           (m as { messageId?: string }).messageId === MSG_1,
       ),
     ).toBe(false);
-    expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS)).toBe(true);
 
     // First retry (1000ms) also rate_limited -> schedules 2x base backoff (2000ms)
     expect(runTimerWithDelay(RECEIPT_RETRY_BASE_MS)).toBe(true);
     await vi.waitFor(() => {
       expect(deliveredAttempts.filter((id) => id === MSG_1)).toHaveLength(2);
     });
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS * 2)).toBe(true);
+    });
     expect(
       broadcasted.some(
         (m) =>
@@ -1939,7 +1947,6 @@ describe("createEncryptedTransport", () => {
           (m as { messageId?: string }).messageId === MSG_1,
       ),
     ).toBe(false);
-    expect(scheduled.some((t) => !t.cancelled && t.ms === RECEIPT_RETRY_BASE_MS * 2)).toBe(true);
 
     // Second retry (2000ms) succeeds and broadcasts delivered_sent
     expect(runTimerWithDelay(RECEIPT_RETRY_BASE_MS * 2)).toBe(true);
@@ -2010,16 +2017,21 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(1);
     });
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === 500)).toBe(true);
+    });
     expect(runTimerWithDelay(500)).toBe(true);
     await vi.waitFor(() => {
       expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(2);
     });
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === 1000)).toBe(true);
+    });
     expect(runTimerWithDelay(1000)).toBe(true);
     await vi.waitFor(() => {
       expect(deliveredAttempts.filter((id) => id === alwaysRateLimitedId)).toHaveLength(3);
     });
+    // Negative assertion: wait briefly to confirm no 3rd retry timer (2000ms) is scheduled.
     await new Promise((resolve) => setTimeout(resolve, 15));
     // No 3rd retry timer should exist (1 initial + 2 retries max)
     expect(scheduled.some((t) => !t.cancelled && t.ms === 2000)).toBe(false);
@@ -2337,6 +2349,7 @@ describe("createEncryptedTransport", () => {
       new DOMException("Quota exceeded", "QuotaExceededError"),
     );
     await failPair.transport.loadOlderMessages(CONV_1);
+    // Negative assertion: wait briefly to confirm no DELIVERED frame is sent when saveFailedEnvelope rejects.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(
       failSent.some((f) => f.type === "DELIVERED" && f.message_id === storageFailId),
@@ -2415,6 +2428,7 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(tabA.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
     });
+    // Negative assertion: wait briefly to confirm failed DELIVERED write sends 0 frames and does not broadcast.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabASent.filter((f) => f.type === "DELIVERED")).toHaveLength(0);
     expect(
@@ -2448,6 +2462,7 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(tabB.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
     });
+    // Negative assertion: wait briefly to confirm Tab B suppresses duplicate DELIVERED after delivered_sent.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabBSent.some((f) => f.type === "DELIVERED" && f.message_id === MSG_1)).toBe(false);
   });
@@ -2710,6 +2725,7 @@ describe("createEncryptedTransport", () => {
 
     // Neither Tab B (even after its 500ms pace tick!) nor Tab C immediately sends a duplicate
     timerB.runWithDelay(500);
+    // Negative assertion: wait briefly to confirm neither Tab B nor Tab C sends a duplicate receipt.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabBSent).not.toContain(targetId);
     expect(tabCSent).not.toContain(targetId);
@@ -2743,6 +2759,7 @@ describe("createEncryptedTransport", () => {
       body: targetEncrypted.versions[0].ciphertext,
       created_at: targetEncrypted.createdAt,
     });
+    // Negative assertion: wait briefly to confirm Tab C does not send a duplicate after live MESSAGE.
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(tabCSent).not.toContain(targetId);
 
@@ -2764,6 +2781,7 @@ describe("createEncryptedTransport", () => {
         ),
       ).toHaveLength(2);
     });
+    // Negative assertion: wait briefly to confirm Tab C does not immediately send after delivered_retry.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabCSent).not.toContain(targetId);
 
@@ -2880,6 +2898,7 @@ describe("createEncryptedTransport", () => {
       code: "rate_limited",
       message_id: MSG_1,
     });
+    // Negative assertion: let rate_limited handling settle before re-evaluating history on Tab B.
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     // Re-evaluating history on Tab B without reconnect must NOT re-send while its own send is tracked
@@ -2888,6 +2907,7 @@ describe("createEncryptedTransport", () => {
     await vi.waitFor(() => {
       expect(tabB.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
     });
+    // Negative assertion: wait briefly to confirm Tab B does not re-send a duplicate DELIVERED receipt.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(tabBSent.filter((id) => id === MSG_1)).toHaveLength(1);
   });

@@ -297,8 +297,10 @@ describe("AuditPage", () => {
     const copyBtn = await screen.findByRole("button", { name: "Copy sample" });
     await user.click(copyBtn);
 
-    expect(writeText).toHaveBeenCalledWith(SAMPLE_HEX);
-    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(SAMPLE_HEX);
+    });
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
   });
 
   it("shows local device plaintext comparison when useMessaging has a matching TEXT message", async () => {

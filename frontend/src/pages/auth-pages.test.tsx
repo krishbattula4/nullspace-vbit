@@ -768,7 +768,7 @@ describe("Authentication pages and protected routing", () => {
       expect(await screen.findByText("Offline, reconnecting")).toBeInTheDocument();
       expect(getPathname()).toBe("/chat");
       expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("refresh-429");
-      await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 1100)); });
+      // Let findByRole wait through the 1s Retry-After delay (asyncUtilTimeout is 5000 ms in jsdom).
       expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
       expect(getPathname()).toBe("/chat");
       expect(refreshAttempts).toBe(2);
@@ -882,7 +882,7 @@ describe("Authentication pages and protected routing", () => {
       renderApp(["/chat"]);
       expect(await screen.findByText("Offline, reconnecting")).toBeInTheDocument();
       expect(localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)).toBe("offline-refresh");
-      await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 1100)); });
+      // Let findByRole wait through the 1s automatic retry delay (asyncUtilTimeout is 5000 ms in jsdom).
       expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
       expect(refreshAttempts).toBe(2);
     });
