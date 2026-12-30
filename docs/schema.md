@@ -63,7 +63,7 @@ erDiagram
         Uuid sender_id FK
         Uuid client_msg_id "idempotency key"
         Integer current_version "default 1"
-        Enum status "SENT | QUEUED | DELIVERED"
+        Enum status "SENT | QUEUED | DELIVERED | READ"
         DateTime created_at
         DateTime delivered_at "nullable"
         DateTime read_at "nullable"
@@ -119,6 +119,7 @@ erDiagram
 | `fk_messages_conversation_id_conversations` | `messages` | Foreign Key | `conversation_id -> conversations.id` | Cascades deletion when conversation is removed. |
 | `fk_messages_sender_id_users` | `messages` | Foreign Key | `sender_id -> users.user_id` | Sender reference. |
 | `uq_messages_sender_id_client_msg_id` | `messages` | Unique | `(sender_id, client_msg_id)` | Client-generated message UUID ensures idempotent transmission and retries. |
+| `ck_messages_message_status` | `messages` | Check | `status IN ('SENT', 'QUEUED', 'DELIVERED', 'READ')` | Persisted message lifecycle state; `READ` added in P5.1. |
 | `pk_message_versions` | `message_versions` | Primary Key | `id` | Unique version identifier. |
 | `fk_message_versions_message_id_messages` | `message_versions` | Foreign Key | `message_id -> messages.id` | Cascades deletion when parent message is removed. |
 | `fk_message_versions_actor_id_users` | `message_versions` | Foreign Key | `actor_id -> users.user_id` | Actor who performed the create/edit/delete/retract action. |
@@ -155,6 +156,8 @@ Every direct conversation between two users is governed by `user_a_id < user_b_i
 Nullspace models message lifecycle transitions across four explicit actions (`CREATE`, `EDIT`, `DELETE`, `RETRACT`):
 - **Delete Before Read (`DELETE`)**: If the sender deletes a message before the recipient has marked it as read (`read_at IS NULL`), the ciphertext is permanently purged and replaced with empty bytes (`b""`), `erased_at` is set to the current timestamp, and the action is recorded as `DELETE`. The server stores no remaining message data.
 - **Retract After Read (`RETRACT`)**: If the sender retracts a message after it has already been delivered and read (`read_at IS NOT NULL`), the server keeps the ciphertext so that both participants can still open the retracted message; retraction means taken back but still visible, unlike DELETE before read, which purges it.
+- **Read Timestamp Invariant (P5.1)**: `status = 'READ'` is persisted with a non-null UTC `read_at` and non-null `delivered_at` (populated only if previously `NULL`; existing `delivered_at` is preserved). New `READ` transitions guarantee `read_at >= delivered_at` even under concurrent `DELIVERED` receipts. `read_at` is never overwritten once set, and `unread_count` counts incoming messages where `read_at IS NULL`.
+- **Migration & Downgrade Safety (P5.1, revision `c4a8e2f91d05`)**: Coordinate schema migrations with application deployment. On PostgreSQL, downgrade acquires `ACCESS EXCLUSIVE` lock before checking for `READ` rows and fails closed without DDL if any exist. On SQLite, batch table recreation disables `PRAGMA foreign_keys` outside the transaction, validates `PRAGMA foreign_key_check`, and restores enforcement; because SQLite DDL rebuilds are not fully atomic across process crashes or power loss, back up SQLite databases before migrating and never silently `alembic stamp` past an interrupted migration. Offline `--sql` generation is supported on PostgreSQL (downgrade emits an executable `LOCK TABLE` + PL/pgSQL `READ`-row guard) and explicitly rejected on SQLite because batch table reflection requires a live connection.
 
 ### 4. Why `identity_key` Lives on `users`
 The Curve25519 identity key (`0x05` prefix, 33 bytes raw) is stored directly on `users`:
