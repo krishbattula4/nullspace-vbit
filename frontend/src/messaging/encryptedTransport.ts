@@ -25,12 +25,14 @@ import {
 } from "../lib/protocol";
 import { loadUnreadMapForUser, persistUnreadMapForUser, type StoredUnreadEntry } from "../lib/unreadStore";
 import { MAX_WIRE_FRAME_BYTES } from "../lib/wsClient";
-import type { MessageRecord } from "../store/messageStore";
+import type { MessageRecord, VersionRecord } from "../store/messageStore";
 import type { MessagingSession } from "./session";
 import {
   EMPTY_TIMELINE_STATE,
+  UNDISPLAYABLE_MESSAGE_TEXT,
   type ConnectionStatus,
   type ConversationItem,
+  type ConversationPreview,
   type ConversationTimelineState,
   type MessagingApi,
   type MessagingTransport,
@@ -42,7 +44,9 @@ import type { KeysStatus } from "./useMessaging";
 
 export type { ConversationApiRecord };
 
-export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
+export { UNDISPLAYABLE_MESSAGE_TEXT };
+export const MAX_PREVIEW_CHARS = 160;
+export const PREVIEW_CLOCK_SKEW_MS = 5_000;
 export const DEFAULT_ACK_TIMEOUT_MS = 10_000;
 export const DEFAULT_HISTORY_PAGE_SIZE = CHAT_API_DEFAULT_PAGE_SIZE;
 export const DEFAULT_MAX_SYNC_PAGES = 10;
@@ -211,6 +215,126 @@ function maxTimestamp(...timestamps: Array<string | null | undefined>): string |
 }
 
 /**
+ * Collapses line breaks and whitespace runs into a single line of plain text
+ * and truncates by Unicode code points with "..." when exceeding `MAX_PREVIEW_CHARS`.
+ */
+export function formatPreviewText(raw: string): string {
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  const codePoints = Array.from(singleLine);
+  if (codePoints.length > MAX_PREVIEW_CHARS) {
+    return `${codePoints.slice(0, MAX_PREVIEW_CHARS).join("").trimEnd()}...`;
+  }
+  return singleLine;
+}
+
+function parseIsoMs(ts: string): number | null {
+  const ms = Date.parse(ts);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function isUnconfirmedOwnRecord(userId: string, record: MessageRecord): boolean {
+  if (record.senderId !== userId) {
+    return false;
+  }
+  if (record.status === "SENDING" || record.status === "FAILED") {
+    return true;
+  }
+  return record.clientMsgId !== undefined && record.id === record.clientMsgId;
+}
+
+function recordToPreview(
+  userId: string,
+  record: MessageRecord,
+  latestVersion?: VersionRecord,
+): ConversationPreview {
+  const isOwn = record.senderId === userId;
+  const createdAt = record.createdAt;
+  if (record.deletedAt) {
+    return { kind: "deleted", text: "", isOwn, createdAt };
+  }
+  if (record.retractedAt) {
+    return { kind: "retracted", text: "", isOwn, createdAt };
+  }
+  if (record.decryptFailed) {
+    return { kind: "decrypt_failed", text: "", isOwn, createdAt };
+  }
+  if (!latestVersion || !latestVersion.plaintext) {
+    return { kind: "decrypt_failed", text: "", isOwn, createdAt };
+  }
+  try {
+    const payload = decodeMessagePayload(latestVersion.plaintext);
+    if (payload.type === "TEXT") {
+      const formatted = formatPreviewText(payload.text);
+      if (formatted.length === 0) {
+        return { kind: "decrypt_failed", text: "", isOwn, createdAt };
+      }
+      return {
+        kind: "message",
+        text: formatted,
+        isOwn,
+        isFailed: isOwn && record.status === "FAILED",
+        createdAt,
+      };
+    }
+    return { kind: "decrypt_failed", text: "", isOwn, createdAt };
+  } catch {
+    return { kind: "decrypt_failed", text: "", isOwn, createdAt };
+  }
+}
+
+function resolveConversationPreview(
+  convLastMessageAt: string | null,
+  localPreview: ConversationPreview | null,
+  localIsUnconfirmedOwn: boolean,
+  pendingOptimisticPreview: ConversationPreview | null,
+): ConversationPreview | null {
+  if (
+    pendingOptimisticPreview &&
+    (!localPreview ||
+      sortableTimestamp(pendingOptimisticPreview.createdAt) >=
+        sortableTimestamp(localPreview.createdAt))
+  ) {
+    return pendingOptimisticPreview;
+  }
+
+  if (localPreview && localIsUnconfirmedOwn) {
+    return localPreview;
+  }
+
+  if (convLastMessageAt !== null) {
+    if (!localPreview) {
+      return { kind: "pending", text: "", isOwn: false, createdAt: convLastMessageAt };
+    }
+    const serverMs = parseIsoMs(convLastMessageAt);
+    const localMs = parseIsoMs(localPreview.createdAt);
+    if (serverMs !== null && localMs !== null) {
+      if (serverMs - localMs > PREVIEW_CLOCK_SKEW_MS) {
+        return { kind: "pending", text: "", isOwn: false, createdAt: convLastMessageAt };
+      }
+    } else if (sortableTimestamp(convLastMessageAt) > sortableTimestamp(localPreview.createdAt)) {
+      return { kind: "pending", text: "", isOwn: false, createdAt: convLastMessageAt };
+    }
+  }
+
+  return localPreview;
+}
+
+function previewsEqual(
+  a: ConversationPreview | null | undefined,
+  b: ConversationPreview | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind &&
+    a.text === b.text &&
+    a.isOwn === b.isOwn &&
+    Boolean(a.isFailed) === Boolean(b.isFailed) &&
+    a.createdAt === b.createdAt
+  );
+}
+
+/**
  * End-to-end encrypted `MessagingTransport` built on `SecureMessenger`, `MessageStore`,
  * `VerificationStore`, and `syncConversationHistory`.
  */
@@ -256,6 +380,7 @@ export function createEncryptedTransport(
   const pendingOptimistic = new Map<string, Map<string, TimelineMessage>>();
   const displayLimits = new Map<string, number>();
   const hydrateSeq = new Map<string, number>();
+  const previewSeq = new Map<string, number>();
   const initialRequestSeq = new Map<string, number>();
   const olderRequestSeq = new Map<string, number>();
   const syncedConversations = new Set<string>();
@@ -386,6 +511,123 @@ export function createEncryptedTransport(
     }
   }
 
+  function bumpPreviewSeq(conversationId: string): number {
+    const next = (previewSeq.get(conversationId) ?? 0) + 1;
+    previewSeq.set(conversationId, next);
+    return next;
+  }
+
+  function getNewestPendingOptimisticPreview(
+    conversationId: string,
+  ): ConversationPreview | null {
+    const optMap = pendingOptimistic.get(conversationId);
+    if (!optMap || optMap.size === 0) {
+      return null;
+    }
+    let newest: TimelineMessage | null = null;
+    for (const msg of optMap.values()) {
+      if (
+        !newest ||
+        sortableTimestamp(msg.createdAt) >= sortableTimestamp(newest.createdAt)
+      ) {
+        newest = msg;
+      }
+    }
+    if (!newest) {
+      return null;
+    }
+    const formatted = formatPreviewText(newest.text);
+    return {
+      kind: "message",
+      text: formatted,
+      isOwn: true,
+      isFailed: newest.status === "FAILED",
+      createdAt: newest.createdAt,
+    };
+  }
+
+  function syncPreviewForOwnMessage(
+    conversationId: string,
+    message: { text: string; createdAt: string; isFailed: boolean },
+  ): void {
+    if (disposed) return;
+    bumpPreviewSeq(conversationId);
+    const idx = snapshot.conversations.findIndex((c) => c.id === conversationId);
+    if (idx === -1) return;
+    const current = snapshot.conversations[idx];
+    const existing = current.lastMessagePreview;
+    if (
+      existing &&
+      sortableTimestamp(message.createdAt) < sortableTimestamp(existing.createdAt)
+    ) {
+      return;
+    }
+    const preview: ConversationPreview = {
+      kind: "message",
+      text: formatPreviewText(message.text),
+      isOwn: true,
+      isFailed: message.isFailed,
+      createdAt: message.createdAt,
+    };
+    if (previewsEqual(existing, preview)) {
+      return;
+    }
+    const nextConversations = [...snapshot.conversations];
+    nextConversations[idx] = { ...current, lastMessagePreview: preview };
+    updateSnapshot({ conversations: nextConversations });
+  }
+
+  async function refreshPreviewsForConversations(
+    conversationIds: string[],
+  ): Promise<void> {
+    if (disposed || conversationIds.length === 0) return;
+    const seqByConv = new Map<string, number>();
+    for (const cid of conversationIds) {
+      seqByConv.set(cid, bumpPreviewSeq(cid));
+    }
+    let entries: Awaited<ReturnType<typeof session.messageStore.getLatestMessageEntries>>;
+    try {
+      entries = await session.messageStore.getLatestMessageEntries(conversationIds);
+    } catch {
+      return;
+    }
+    if (disposed) return;
+
+    let changed = false;
+    const nextConversations = snapshot.conversations.map((conv) => {
+      const capturedSeq = seqByConv.get(conv.id);
+      if (capturedSeq === undefined || previewSeq.get(conv.id) !== capturedSeq) {
+        return conv;
+      }
+      const entry = entries.get(conv.id);
+      const localPreview = entry
+        ? recordToPreview(userId, entry.message, entry.latestVersion)
+        : null;
+      const localIsUnconfirmedOwn = entry
+        ? isUnconfirmedOwnRecord(userId, entry.message)
+        : false;
+      const nextPreview = resolveConversationPreview(
+        conv.lastMessageAt,
+        localPreview,
+        localIsUnconfirmedOwn,
+        getNewestPendingOptimisticPreview(conv.id),
+      );
+      if (previewsEqual(conv.lastMessagePreview, nextPreview)) {
+        return conv;
+      }
+      changed = true;
+      return { ...conv, lastMessagePreview: nextPreview };
+    });
+
+    if (changed) {
+      updateSnapshot({ conversations: nextConversations });
+    }
+  }
+
+  async function refreshPreviewForConversation(conversationId: string): Promise<void> {
+    await refreshPreviewsForConversations([conversationId]);
+  }
+
   function markPendingBubbleFailed(
     conversationId: string,
     clientMsgId: string,
@@ -396,17 +638,27 @@ export function createEncryptedTransport(
     void session.messageStore
       .setSendFailure(clientMsgId, { errorCode, errorMessage })
       .catch(() => {});
+    let failedMsg: TimelineMessage | null = null;
     updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => {
       if (msg.id !== null || msg.status !== "SENDING") {
         return msg;
       }
-      return {
+      failedMsg = {
         ...msg,
         status: "FAILED",
         errorCode,
         errorMessage,
       };
+      return failedMsg;
     });
+    if (failedMsg !== null) {
+      const target = failedMsg as TimelineMessage;
+      syncPreviewForOwnMessage(conversationId, {
+        text: target.text,
+        createdAt: target.createdAt,
+        isFailed: true,
+      });
+    }
   }
 
   function armAckTimeout(conversationId: string, clientMsgId: string): void {
@@ -662,6 +914,7 @@ export function createEncryptedTransport(
     if (disposed) return;
     const seq = (hydrateSeq.get(conversationId) ?? 0) + 1;
     hydrateSeq.set(conversationId, seq);
+    const capturedPreviewSeq = bumpPreviewSeq(conversationId);
 
     const limit = getDisplayLimit(conversationId);
     let storedRecords: MessageRecord[];
@@ -710,13 +963,92 @@ export function createEncryptedTransport(
     const current = getTimeline(conversationId);
     const hasMoreRemote = historyState ? !historyState.historyComplete : false;
 
-    setTimeline(conversationId, {
-      messages: mapped,
-      isLoadingInitial: overrides?.isLoadingInitial ?? current.isLoadingInitial,
-      isLoadingOlder: overrides?.isLoadingOlder ?? current.isLoadingOlder,
-      hasMoreOlder: hasMoreLocal || hasMoreRemote,
-      error: overrides?.error !== undefined ? overrides.error : current.error,
-    });
+    const latestRecord = visibleRecords[0];
+    let nextPreview: ConversationPreview | null | undefined;
+    if (previewSeq.get(conversationId) === capturedPreviewSeq) {
+      let localPreview: ConversationPreview | null = null;
+      let localIsUnconfirmedOwn = false;
+      if (latestRecord) {
+        localIsUnconfirmedOwn = isUnconfirmedOwnRecord(userId, latestRecord);
+        const isOwn = latestRecord.senderId === userId;
+        if (latestRecord.deletedAt) {
+          localPreview = { kind: "deleted", text: "", isOwn, createdAt: latestRecord.createdAt };
+        } else if (latestRecord.retractedAt) {
+          localPreview = { kind: "retracted", text: "", isOwn, createdAt: latestRecord.createdAt };
+        } else if (latestRecord.decryptFailed) {
+          localPreview = {
+            kind: "decrypt_failed",
+            text: "",
+            isOwn,
+            createdAt: latestRecord.createdAt,
+          };
+        } else {
+          const latestKey = latestRecord.clientMsgId ?? latestRecord.id;
+          const latestMapped = mapped.find((m) => m.localKey === latestKey);
+          if (!latestMapped || latestMapped.decodeFailed) {
+            localPreview = {
+              kind: "decrypt_failed",
+              text: "",
+              isOwn,
+              createdAt: latestRecord.createdAt,
+            };
+          } else {
+            const formatted = formatPreviewText(latestMapped.text);
+            localPreview =
+              formatted.length > 0
+                ? {
+                    kind: "message",
+                    text: formatted,
+                    isOwn,
+                    isFailed: isOwn && latestRecord.status === "FAILED",
+                    createdAt: latestRecord.createdAt,
+                  }
+                : {
+                    kind: "decrypt_failed",
+                    text: "",
+                    isOwn,
+                    createdAt: latestRecord.createdAt,
+                  };
+          }
+        }
+      }
+      const conv = snapshot.conversations.find((c) => c.id === conversationId);
+      if (conv) {
+        const resolved = resolveConversationPreview(
+          conv.lastMessageAt,
+          localPreview,
+          localIsUnconfirmedOwn,
+          getNewestPendingOptimisticPreview(conversationId),
+        );
+        if (!previewsEqual(conv.lastMessagePreview, resolved)) {
+          nextPreview = resolved;
+        }
+      }
+    }
+
+    const nextTimelines = {
+      ...snapshot.timelines,
+      [conversationId]: {
+        messages: mapped,
+        isLoadingInitial: overrides?.isLoadingInitial ?? current.isLoadingInitial,
+        isLoadingOlder: overrides?.isLoadingOlder ?? current.isLoadingOlder,
+        hasMoreOlder: hasMoreLocal || hasMoreRemote,
+        error: overrides?.error !== undefined ? overrides.error : current.error,
+      },
+    };
+    if (nextPreview !== undefined) {
+      const idx = snapshot.conversations.findIndex((c) => c.id === conversationId);
+      if (idx !== -1) {
+        const nextConversations = [...snapshot.conversations];
+        nextConversations[idx] = {
+          ...nextConversations[idx],
+          lastMessagePreview: nextPreview,
+        };
+        updateSnapshot({ timelines: nextTimelines, conversations: nextConversations });
+        return;
+      }
+    }
+    updateSnapshot({ timelines: nextTimelines });
   }
 
   // Cross-tab BroadcastChannel for updating inactive/sibling tab timelines from MessageStore.
@@ -1124,6 +1456,9 @@ export function createEncryptedTransport(
     if (record.senderId === userId) {
       // Own outgoing message persisted into MessageStore.
       void hydrateTimeline(record.conversationId);
+    } else {
+      // Incoming message decrypted outside processIncomingMessageFrame (e.g. failed envelope retry).
+      void refreshPreviewForConversation(record.conversationId);
     }
   });
 
@@ -1512,6 +1847,7 @@ export function createEncryptedTransport(
             createdAt: rec.createdAt,
             lastMessageAt: maxTimestamp(rec.lastMessageAt, prev?.lastMessageAt, pending?.lastMessageAt),
             unreadCount,
+            lastMessagePreview: prev?.lastMessagePreview ?? null,
           };
         });
         items.sort(compareConversationsNewestFirst);
@@ -1521,7 +1857,10 @@ export function createEncryptedTransport(
           conversationsError: null,
         });
 
-        await refreshAllPeerTrustStates(items.map((item) => item.peer.user_id));
+        await Promise.all([
+          refreshPreviewsForConversations(items.map((item) => item.id)),
+          refreshAllPeerTrustStates(items.map((item) => item.peer.user_id)),
+        ]);
       } catch (err) {
         if (disposed || seq !== conversationsRefreshSeq) return;
         updateSnapshot({
@@ -1585,6 +1924,7 @@ export function createEncryptedTransport(
     failedSendReasons.clear();
     pendingFrames.length = 0;
     pendingDelivered.clear();
+    previewSeq.clear();
     resetReceiptTracking();
     listeners.clear();
     unsubMessage();
@@ -1601,7 +1941,9 @@ export function createEncryptedTransport(
   const unregisterUnreadCleanup = registerUnreadCleanup(userId, () => {
     loggedOut = true;
     unreadMap = {};
-    snapshot = { ...snapshot, drafts: {} };
+    previewSeq.clear();
+    pendingOptimistic.clear();
+    snapshot = { ...snapshot, drafts: {}, conversations: [] };
     if (userId && resolvedStorage) {
       try {
         resolvedStorage.removeItem(getUnreadStorageKey(userId));
@@ -1795,10 +2137,12 @@ export function createEncryptedTransport(
         createdAt: record.createdAt,
         lastMessageAt: maxTimestamp(record.lastMessageAt, prev?.lastMessageAt, pending?.lastMessageAt),
         unreadCount,
+        lastMessagePreview: prev?.lastMessagePreview ?? null,
       };
       const filtered = snapshot.conversations.filter((c) => c.id !== item.id);
       const nextConversations = [item, ...filtered].sort(compareConversationsNewestFirst);
       updateSnapshot({ conversations: nextConversations });
+      void refreshPreviewForConversation(item.id);
       void refreshPeerTrustState(record.peer.user_id);
       return item;
     },
@@ -1950,11 +2294,25 @@ export function createEncryptedTransport(
       optMap.set(clientMsgId, optimistic);
       bumpDisplayLimit(conversationId, 1);
 
+      bumpPreviewSeq(conversationId);
+      const optimisticPreview: ConversationPreview = {
+        kind: "message",
+        text: formatPreviewText(text),
+        isOwn: true,
+        isFailed: false,
+        createdAt: optimistic.createdAt,
+      };
+      const nextConversations = snapshot.conversations.map((conv) =>
+        conv.id === conversationId
+          ? { ...conv, lastMessagePreview: optimisticPreview }
+          : conv,
+      );
       const timeline = getTimeline(conversationId);
       const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
       const nextDrafts = draftStore.clear(conversationId);
       updateSnapshot({
         drafts: nextDrafts,
+        conversations: nextConversations,
         timelines: {
           ...snapshot.timelines,
           [conversationId]: { ...timeline, messages: nextMessages },
@@ -2002,6 +2360,11 @@ export function createEncryptedTransport(
         errorCode: undefined,
         errorMessage: undefined,
       }));
+      syncPreviewForOwnMessage(conversationId, {
+        text: target.text,
+        createdAt: target.createdAt,
+        isFailed: false,
+      });
 
       sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, target.text, true);
       return { ok: true, clientMsgId };
@@ -2087,6 +2450,11 @@ export function createEncryptedTransport(
         errorCode: undefined,
         errorMessage: undefined,
       }));
+      syncPreviewForOwnMessage(conversationId, {
+        text: target.text,
+        createdAt: target.createdAt,
+        isFailed: false,
+      });
 
       try {
         await session.sessions.acceptNewIdentity(peerId);

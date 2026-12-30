@@ -941,4 +941,154 @@ describe("MessageStore (TASK P3.7: local message store)", () => {
       }),
     ).toBeUndefined();
   });
+
+  it("P3.16: getLatestMessageEntries reads newest message + latest version via index cursor and skips versions for deleted/retracted/decryptFailed", async () => {
+    const store = createStore("latest-entries");
+
+    expect((await store.getLatestMessageEntries([])).size).toBe(0);
+    expect((await store.getLatestMessageEntries(["conv-empty"])).size).toBe(0);
+
+    // conv-edited: 2 messages, newest edited to v2
+    await store.putMessage({
+      id: "m-old",
+      conversationId: "conv-edited",
+      senderId: "alice",
+      createdAt: "2026-03-01T10:00:00.000Z",
+      status: "READ",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: "m-old",
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "Older message" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T10:00:00.000Z",
+    });
+    await store.putMessage({
+      id: "m-new",
+      conversationId: "conv-edited",
+      senderId: "bob",
+      createdAt: "2026-03-01T10:05:00.000Z",
+      status: "DELIVERED",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: "m-new",
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "Original" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T10:05:00.000Z",
+    });
+    await store.addVersion({
+      messageId: "m-new",
+      versionNo: 2,
+      plaintext: JSON.stringify({ type: "TEXT", text: "Edited v2" }),
+      action: "EDIT",
+      createdAt: "2026-03-01T10:06:00.000Z",
+    });
+
+    // conv-deleted: newest deleted (must omit latestVersion)
+    await store.putMessage({
+      id: "m-del",
+      conversationId: "conv-deleted",
+      senderId: "alice",
+      createdAt: "2026-03-01T11:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: "m-del",
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "Secret to delete" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T11:00:00.000Z",
+    });
+    await store.markDeleted("m-del", { at: "2026-03-01T11:01:00.000Z", by: "alice" });
+
+    // conv-retracted: newest retracted (must omit latestVersion even though plaintext remains in IDB)
+    await store.putMessage({
+      id: "m-ret",
+      conversationId: "conv-retracted",
+      senderId: "bob",
+      createdAt: "2026-03-01T12:00:00.000Z",
+      status: "DELIVERED",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: "m-ret",
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "Secret to retract" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T12:00:00.000Z",
+    });
+    await store.markRetracted("m-ret", { at: "2026-03-01T12:01:00.000Z", by: "bob" });
+
+    // conv-decrypt-fail: decryptFailed true (must omit latestVersion)
+    await store.putMessage({
+      id: "m-fail",
+      conversationId: "conv-decrypt-fail",
+      senderId: "bob",
+      createdAt: "2026-03-01T13:00:00.000Z",
+      status: "DELIVERED",
+      currentVersion: 0,
+      decryptFailed: true,
+      decryptErrorCode: "bad_mac",
+    });
+
+    const entries = await store.getLatestMessageEntries([
+      "conv-edited",
+      "conv-deleted",
+      "conv-retracted",
+      "conv-decrypt-fail",
+      "conv-empty",
+    ]);
+
+    expect(entries.size).toBe(4);
+    expect(entries.get("conv-edited")?.message.id).toBe("m-new");
+    expect(entries.get("conv-edited")?.latestVersion?.versionNo).toBe(2);
+    expect(entries.get("conv-edited")?.latestVersion?.plaintext).toContain("Edited v2");
+
+    expect(entries.get("conv-deleted")?.message.deletedAt).toBeDefined();
+    expect(entries.get("conv-deleted")?.latestVersion).toBeUndefined();
+
+    expect(entries.get("conv-retracted")?.message.retractedAt).toBeDefined();
+    expect(entries.get("conv-retracted")?.latestVersion).toBeUndefined();
+
+    expect(entries.get("conv-decrypt-fail")?.message.decryptFailed).toBe(true);
+    expect(entries.get("conv-decrypt-fail")?.latestVersion).toBeUndefined();
+
+    // 50 conversations in a single batched call
+    const fiftyIds: string[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      const cid = `conv-bulk-${i}`;
+      fiftyIds.push(cid);
+      await store.putMessage({
+        id: `m-bulk-${i}-old`,
+        conversationId: cid,
+        senderId: "alice",
+        createdAt: "2026-03-01T09:00:00.000Z",
+        status: "READ",
+        currentVersion: 1,
+      });
+      await store.putMessage({
+        id: `m-bulk-${i}-new`,
+        conversationId: cid,
+        senderId: "bob",
+        createdAt: "2026-03-01T10:00:00.000Z",
+        status: "DELIVERED",
+        currentVersion: 1,
+      });
+      await store.addVersion({
+        messageId: `m-bulk-${i}-new`,
+        versionNo: 1,
+        plaintext: JSON.stringify({ type: "TEXT", text: `Bulk msg ${i}` }),
+        action: "CREATE",
+        createdAt: "2026-03-01T10:00:00.000Z",
+      });
+    }
+    const bulkEntries = await store.getLatestMessageEntries(fiftyIds);
+    expect(bulkEntries.size).toBe(50);
+    expect(bulkEntries.get("conv-bulk-0")?.message.id).toBe("m-bulk-0-new");
+    expect(bulkEntries.get("conv-bulk-49")?.latestVersion?.plaintext).toContain("Bulk msg 49");
+  });
 });

@@ -18,6 +18,9 @@ import { monotonicIso } from "../test/monotonicClock";
 import {
   createEncryptedTransport,
   DEFAULT_ACK_TIMEOUT_MS,
+  formatPreviewText,
+  MAX_PREVIEW_CHARS,
+  PREVIEW_CLOCK_SKEW_MS,
   RECEIPT_BURST_LIMIT,
   RECEIPT_MAX_RETRIES,
   RECEIPT_PACE_MS,
@@ -156,6 +159,7 @@ describe("createEncryptedTransport", () => {
     timer?: EncryptedTransportTimer;
     pageSize?: number;
     maxSyncPages?: number;
+    now?: () => Date;
     initialSessionReady?: boolean;
     broadcastChannelFactory?: (name: string) => BroadcastChannelLike | null;
     receiptBurstLimit?: number;
@@ -183,6 +187,7 @@ describe("createEncryptedTransport", () => {
       ackTimeoutMs: opts.ackTimeoutMs,
       pageSize: opts.pageSize,
       maxSyncPages: opts.maxSyncPages,
+      now: opts.now,
       initialSessionReady: opts.initialSessionReady ?? true,
       initialKeysStatus: opts.initialSessionReady === false ? "publishing" : "ok",
       broadcastChannelFactory: opts.broadcastChannelFactory,
@@ -3113,5 +3118,531 @@ describe("createEncryptedTransport", () => {
       expect(msg?.errorCode).toBe("rate_limited");
       expect(msg?.errorMessage).toMatch(/sending messages too quickly/i);
     });
+  });
+
+  it("P3.16: formatPreviewText collapses line breaks to one line and cuts long/emoji text with '...'", () => {
+    expect(formatPreviewText("Line 1\nLine 2\r\n  Line\t3  ")).toBe("Line 1 Line 2 Line 3");
+    const longText = "🔐".repeat(MAX_PREVIEW_CHARS + 10);
+    const formatted = formatPreviewText(longText);
+    expect(formatted.endsWith("...")).toBe(true);
+    expect(Array.from(formatted)).toHaveLength(MAX_PREVIEW_CHARS + 3);
+  });
+
+  it("P3.16: updates preview live on send, receive, edit (latest vs older), delete, retract, and decrypt failure without leaking text", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const bobMgr = bob.sessions;
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const { transport, session } = createSessionAndTransport({
+        userId: aliceId,
+        api,
+        sendFrame: (frame) => {
+          sentFrames.push(frame);
+        },
+      });
+      await session.publishKeys();
+      // Empty conversation (no local messages, server lastMessageAt = null) keeps @username (preview null).
+      api.listConversations.mockResolvedValue([makeConversation(CONV_1, bobId, "bob", "Bob", null)]);
+      transport.handleConnectionStatus("authenticated");
+      await transport.refreshConversations();
+      expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toBeNull();
+
+      // Offline message newer than empty local store shows "pending" ("New message")
+      api.listConversations.mockResolvedValue([
+        makeConversation(CONV_1, bobId, "bob", "Bob", "2026-12-10T10:00:00.000000Z"),
+      ]);
+      await transport.refreshConversations();
+      expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+        kind: "pending",
+        text: "",
+        isOwn: false,
+        createdAt: "2026-12-10T10:00:00.000000Z",
+      });
+
+      // Open chat so history sync completes before sending/receiving
+      transport.setActiveConversation(CONV_1);
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().timelines[CONV_1]?.isLoadingInitial).toBe(false);
+      });
+
+      // 1. Send updates preview optimistically (own) and stays after ACK
+      const secretOwn = "Top secret own\nsecond line";
+      const sendRes = transport.sendMessage(CONV_1, secretOwn);
+      expect(sendRes.ok).toBe(true);
+      if (!sendRes.ok) return;
+      expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+        kind: "message",
+        text: "Top secret own second line",
+        isOwn: true,
+        isFailed: false,
+      });
+
+      await vi.waitFor(() => {
+        expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+      });
+      const ackTime = "2026-12-10T10:01:00.000000Z";
+      transport.handleServerFrame({
+        v: 1,
+        type: "ACK",
+        client_msg_id: sendRes.clientMsgId,
+        message_id: MSG_1,
+        status: "SENT",
+        created_at: ackTime,
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "message",
+          text: "Top secret own second line",
+          isOwn: true,
+          isFailed: false,
+          createdAt: ackTime,
+        });
+      });
+
+      // 2. Receive updates preview live
+      const rx1 = await encryptFromPeer(bobMgr, bobId, aliceId, "Hello from Bob", {
+        id: MSG_2,
+        createdAt: "2026-12-10T10:02:00.000000Z",
+      });
+      transport.handleServerFrame({
+        v: 1,
+        type: "MESSAGE",
+        conversation_id: CONV_1,
+        message_id: MSG_2,
+        sender_id: bobId,
+        ctype: rx1.ctype,
+        body: rx1.frameBody,
+        version_no: 1,
+        created_at: "2026-12-10T10:02:00.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "message",
+          text: "Hello from Bob",
+          isOwn: false,
+          isFailed: false,
+          createdAt: "2026-12-10T10:02:00.000000Z",
+        });
+      });
+
+      // 3. Edit latest message updates preview live
+      const editEnv = await bobMgr.encrypt(
+        aliceId,
+        encodeMessagePayload({ type: "TEXT", text: "Edited by Bob" }),
+      );
+      transport.handleServerFrame({
+        v: 1,
+        type: "EDIT",
+        message_id: MSG_2,
+        version_no: 2,
+        ctype: editEnv.type,
+        body: editEnv.body,
+        edited_at: "2026-12-10T10:02:30.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "message",
+          text: "Edited by Bob",
+          isOwn: false,
+          isFailed: false,
+          createdAt: "2026-12-10T10:02:00.000000Z",
+        });
+      });
+
+      // 4. Delete latest message clears preview text immediately
+      transport.handleServerFrame({
+        v: 1,
+        type: "DELETE",
+        message_id: MSG_2,
+        at: "2026-12-10T10:03:00.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "deleted",
+          text: "",
+          isOwn: false,
+          createdAt: "2026-12-10T10:02:00.000000Z",
+        });
+      });
+
+      // 5. Retract latest message never exposes retracted text
+      const rx2 = await encryptFromPeer(bobMgr, bobId, aliceId, "Retract me secret", {
+        id: MSG_3,
+        createdAt: "2026-12-10T10:04:00.000000Z",
+      });
+      transport.handleServerFrame({
+        v: 1,
+        type: "MESSAGE",
+        conversation_id: CONV_1,
+        message_id: MSG_3,
+        sender_id: bobId,
+        ctype: rx2.ctype,
+        body: rx2.frameBody,
+        version_no: 1,
+        created_at: "2026-12-10T10:04:00.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview?.text).toBe(
+          "Retract me secret",
+        );
+      });
+      transport.handleServerFrame({
+        v: 1,
+        type: "RETRACT",
+        message_id: MSG_3,
+        at: "2026-12-10T10:04:30.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "retracted",
+          text: "",
+          isOwn: false,
+          createdAt: "2026-12-10T10:04:00.000000Z",
+        });
+      });
+
+      // 6. Editing an older message leaves latest preview untouched
+      await session.messageStore.addVersion({
+        messageId: MSG_1,
+        versionNo: 2,
+        plaintext: encodeMessagePayload({ type: "TEXT", text: "Older edited text" }),
+        action: "EDIT",
+        createdAt: "2026-12-10T10:05:00.000000Z",
+      });
+      await session.messageStore.putMessage({
+        ...(await session.messageStore.getMessage(MSG_1))!,
+        currentVersion: 2,
+      });
+      await transport.refreshConversations();
+      expect(transport.getSnapshot().conversations[0]?.lastMessagePreview?.kind).toBe("retracted");
+
+      // 7. Decrypt failure produces kind: "decrypt_failed"
+      const badMsgId = "88888888-8888-4888-8888-888888888888";
+      transport.handleServerFrame({
+        v: 1,
+        type: "MESSAGE",
+        conversation_id: CONV_1,
+        message_id: badMsgId,
+        sender_id: bobId,
+        ctype: 1,
+        body: btoa("not-valid-ciphertext"),
+        version_no: 1,
+        created_at: "2026-12-10T10:06:00.000000Z",
+      });
+      await vi.waitFor(() => {
+        expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+          kind: "decrypt_failed",
+          text: "",
+          isOwn: false,
+          createdAt: "2026-12-10T10:06:00.000000Z",
+        });
+      });
+
+      // Privacy: no plaintext in localStorage, sessionStorage, or console logs
+      const allStorageValues = [
+        ...Object.values(localStorage),
+        ...Object.values(sessionStorage),
+      ].join(" ");
+      for (const forbidden of [
+        "Top secret own",
+        "Hello from Bob",
+        "Edited by Bob",
+        "Retract me secret",
+        "Older edited text",
+      ]) {
+        expect(allStorageValues).not.toContain(forbidden);
+      }
+      const allLogs = [...logSpy.mock.calls, ...warnSpy.mock.calls, ...errSpy.mock.calls]
+        .flat()
+        .map(String)
+        .join(" ");
+      expect(allLogs).not.toContain("Retract me secret");
+      expect(allLogs).not.toContain("Top secret own");
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("P3.16 (#3): 'New message' ignores own unconfirmed sends and small clock skew, appearing only when server is genuinely newer", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const baseTime = new Date("2026-12-10T12:00:00.000Z");
+    const skewAheadIso = new Date(baseTime.getTime() + PREVIEW_CLOCK_SKEW_MS - 1_000).toISOString();
+    const genuinelyNewerIso = new Date(baseTime.getTime() + PREVIEW_CLOCK_SKEW_MS + 10_000).toISOString();
+
+    const { transport, session } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => baseTime,
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    api.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", null),
+    ]);
+    await transport.refreshConversations();
+
+    // 1. Unconfirmed own send stays "You: ..." even when server lastMessageAt is far ahead
+    const sendRes = transport.sendMessage(CONV_1, "My unconfirmed msg");
+    expect(sendRes.ok).toBe(true);
+    api.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", genuinelyNewerIso),
+    ]);
+    await transport.refreshConversations();
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "message",
+      text: "My unconfirmed msg",
+      isOwn: true,
+    });
+
+    // 2. Confirmed message with small clock skew (<= PREVIEW_CLOCK_SKEW_MS) does NOT show "New message"
+    if (!sendRes.ok) return;
+    await session.messageStore.confirmSent(sendRes.clientMsgId, {
+      messageId: MSG_1,
+      status: "SENT",
+      createdAt: baseTime.toISOString(),
+    });
+    api.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", skewAheadIso),
+    ]);
+    await transport.refreshConversations();
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "message",
+      text: "My unconfirmed msg",
+      isOwn: true,
+    });
+
+    // 3. Confirmed message with genuinely newer server timestamp (> PREVIEW_CLOCK_SKEW_MS) shows "New message"
+    api.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", genuinelyNewerIso),
+    ]);
+    await transport.refreshConversations();
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toEqual({
+      kind: "pending",
+      text: "",
+      isOwn: false,
+      createdAt: genuinelyNewerIso,
+    });
+  });
+
+  it("P3.16 (#4): failed send marks preview as isFailed ('Not sent: <text>') and retry switches it back to isFailed: false ('You: <text>')", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+
+    const { transport, session } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        sentFrames.push(frame);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    api.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", null),
+    ]);
+    await transport.refreshConversations();
+
+    const sendRes = transport.sendMessage(CONV_1, "Retry me");
+    expect(sendRes.ok).toBe(true);
+    if (!sendRes.ok) return;
+
+    await vi.waitFor(() => {
+      expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview?.isFailed).toBe(false);
+
+    transport.handleServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      detail: "slow down",
+      client_msg_id: sendRes.clientMsgId,
+    });
+
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+        kind: "message",
+        text: "Retry me",
+        isOwn: true,
+        isFailed: true,
+      });
+    });
+
+    const retryRes = transport.retryMessage(CONV_1, sendRes.clientMsgId);
+    expect(retryRes.ok).toBe(true);
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "message",
+      text: "Retry me",
+      isOwn: true,
+      isFailed: false,
+    });
+  });
+
+  it("P3.16 (#5): slow older IDB read never overwrites a newer preview", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+
+    const { transport, session } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    api.listConversations.mockResolvedValue([
+      makeConversation(CONV_1, bobId, "bob", "Bob", null),
+    ]);
+    await transport.refreshConversations();
+
+    let resolveSlowRead!: (value: Awaited<ReturnType<MessageStore["getLatestMessageEntries"]>>) => void;
+    const slowPromise = new Promise<Awaited<ReturnType<MessageStore["getLatestMessageEntries"]>>>(
+      (resolve) => {
+        resolveSlowRead = resolve;
+      },
+    );
+    const origGetEntries = session.messageStore.getLatestMessageEntries.bind(session.messageStore);
+    const spy = vi
+      .spyOn(session.messageStore, "getLatestMessageEntries")
+      .mockImplementationOnce(() => slowPromise)
+      .mockImplementation((ids) => origGetEntries(ids));
+
+    const refreshPromise = transport.refreshConversations();
+    await vi.waitFor(() => {
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    // While the older read is still pending, user sends a newer message.
+    const sendRes = transport.sendMessage(CONV_1, "Newer live send");
+    expect(sendRes.ok).toBe(true);
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview?.text).toBe(
+      "Newer live send",
+    );
+
+    // Slow read resolves with stale old message — must NOT overwrite "Newer live send".
+    resolveSlowRead(
+      new Map([
+        [
+          CONV_1,
+          {
+            message: {
+              id: MSG_1,
+              conversationId: CONV_1,
+              senderId: bobId,
+              createdAt: "2026-12-01T00:00:00.000000Z",
+              status: "DELIVERED",
+              currentVersion: 1,
+            },
+            latestVersion: {
+              messageId: MSG_1,
+              versionNo: 1,
+              plaintext: encodeMessagePayload({ type: "TEXT", text: "Stale old read" }),
+              action: "CREATE",
+              createdAt: "2026-12-01T00:00:00.000000Z",
+            },
+          },
+        ],
+      ]),
+    );
+    await refreshPromise;
+
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview?.text).toBe(
+      "Newer live send",
+    );
+  });
+
+  it("P3.16 (#6): clears previews from memory on logout so the next user never sees them", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const carolId = newUserId();
+    await createPublishedPeer(bobId);
+    const aliceApi = createApiMock(bobId, CONV_1);
+
+    const alice = createSessionAndTransport({ userId: aliceId, api: aliceApi });
+    await alice.session.publishKeys();
+    alice.transport.handleConnectionStatus("authenticated");
+    aliceApi.listConversations.mockResolvedValueOnce([
+      makeConversation(CONV_1, bobId, "bob", "Bob", null),
+    ]);
+    await alice.transport.refreshConversations();
+
+    const sendRes = alice.transport.sendMessage(CONV_1, "Alice private preview");
+    expect(sendRes.ok).toBe(true);
+    expect(alice.transport.getSnapshot().conversations[0]?.lastMessagePreview?.text).toBe(
+      "Alice private preview",
+    );
+
+    // Logout clears Alice's in-memory conversations/previews immediately.
+    clearUserSessionStorage(aliceId);
+    expect(alice.transport.getSnapshot().conversations).toEqual([]);
+
+    // Next user (Carol) on the same browser sees zero previews from Alice.
+    const carolApi = createApiMock(bobId, CONV_1);
+    carolApi.listConversations.mockResolvedValue([
+      makeConversation(CONV_1, bobId, "bob", "Bob", null),
+    ]);
+    const carol = createSessionAndTransport({ userId: carolId, api: carolApi });
+    await carol.session.publishKeys();
+    carol.transport.handleConnectionStatus("authenticated");
+    await carol.transport.refreshConversations();
+    expect(carol.transport.getSnapshot().conversations[0]?.lastMessagePreview).toBeNull();
+  });
+
+  it("P3.16: loads 50 conversation previews in a single batched IndexedDB cursor call", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const api = createApiMock(bobId, CONV_1);
+    const fiftyConvs = Array.from({ length: 50 }, (_, i) =>
+      makeConversation(`00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, bobId, `bob_${i}`, `Bob ${i}`, null),
+    );
+    api.listConversations.mockResolvedValueOnce(fiftyConvs);
+
+    const { transport, session } = createSessionAndTransport({ userId: aliceId, api });
+    for (let i = 0; i < 50; i += 1) {
+      const cid = fiftyConvs[i].id;
+      const mid = `11111111-1111-4111-8111-${String(i).padStart(12, "0")}`;
+      await session.messageStore.putMessage({
+        id: mid,
+        conversationId: cid,
+        senderId: bobId,
+        createdAt: "2026-12-10T10:00:00.000000Z",
+        status: "DELIVERED",
+        currentVersion: 1,
+      });
+      await session.messageStore.addVersion({
+        messageId: mid,
+        versionNo: 1,
+        plaintext: encodeMessagePayload({ type: "TEXT", text: `Preview #${i}` }),
+        action: "CREATE",
+        createdAt: "2026-12-10T10:00:00.000000Z",
+      });
+    }
+
+    const batchSpy = vi.spyOn(session.messageStore, "getLatestMessageEntries");
+    await transport.refreshConversations();
+
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(batchSpy.mock.calls[0]?.[0]).toHaveLength(50);
+    const convs = transport.getSnapshot().conversations;
+    expect(convs).toHaveLength(50);
+    expect(convs.every((c) => c.lastMessagePreview?.kind === "message")).toBe(true);
+    expect(convs.find((c) => c.id === fiftyConvs[42].id)?.lastMessagePreview?.text).toBe(
+      "Preview #42",
+    );
   });
 });

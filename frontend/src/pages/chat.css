@@ -253,6 +253,25 @@
   min-width: 0;
 }
 
+.conv-item-preview {
+  flex: 1 1 auto;
+  font-size: 0.83rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.conv-item-preview-status {
+  font-style: italic;
+}
+
+.conv-item-preview-unread {
+  color: var(--text);
+  font-weight: 700;
+}
+
 .conv-unread-badge {
   display: inline-flex;
   align-items: center;
