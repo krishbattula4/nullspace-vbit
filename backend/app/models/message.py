@@ -23,6 +23,7 @@ class MessageStatus(str, enum.Enum):
     SENT = "SENT"
     QUEUED = "QUEUED"
     DELIVERED = "DELIVERED"
+    READ = "READ"
 
 
 class Message(Base):

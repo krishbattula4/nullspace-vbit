@@ -1542,7 +1542,7 @@ def test_migration_backfill_and_downgrade_refusal_and_round_trip(tmp_path: Path)
     finally:
         conn.close()
 
-    down_refused = _run_alembic(db_url, "downgrade", "-1")
+    down_refused = _run_alembic(db_url, "downgrade", "0ad9f58808b1")
     assert down_refused.returncode != 0
     assert "5242880" in down_refused.stderr
 
@@ -1569,7 +1569,7 @@ def test_migration_backfill_and_downgrade_refusal_and_round_trip(tmp_path: Path)
     finally:
         conn.close()
 
-    down_unlinked = _run_alembic(db_url, "downgrade", "-1")
+    down_unlinked = _run_alembic(db_url, "downgrade", "0ad9f58808b1")
     assert down_unlinked.returncode != 0
     assert "message_id" in down_unlinked.stderr
 
@@ -1582,7 +1582,7 @@ def test_migration_backfill_and_downgrade_refusal_and_round_trip(tmp_path: Path)
     finally:
         conn.close()
 
-    assert _run_alembic(db_url, "downgrade", "-1").returncode == 0
+    assert _run_alembic(db_url, "downgrade", "0ad9f58808b1").returncode == 0
     assert _run_alembic(db_url, "upgrade", "head").returncode == 0
 
 
@@ -2737,7 +2737,7 @@ def test_migration_downgrade_refuses_inconsistent_rows_without_data_or_schema_lo
     db_file = tmp_path / f"mig_down_refuse_{case}.db"
     db_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
 
-    assert _run_alembic(db_url, "upgrade", "head").returncode == 0
+    assert _run_alembic(db_url, "upgrade", "b7c4e91f2a30").returncode == 0
 
     u1, u2, u3 = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
     ua12, ub12 = sorted([u1, u2])
@@ -2833,7 +2833,7 @@ def test_migration_downgrade_refuses_inconsistent_rows_without_data_or_schema_lo
     finally:
         conn.close()
 
-    res_down = _run_alembic(db_url, "downgrade", "-1")
+    res_down = _run_alembic(db_url, "downgrade", "0ad9f58808b1")
     assert res_down.returncode != 0
     assert expected_msg in res_down.stderr
     assert bad_med not in res_down.stderr
@@ -2855,7 +2855,7 @@ def test_migration_downgrade_refuses_inconsistent_rows_without_data_or_schema_lo
     finally:
         conn.close()
 
-    assert _run_alembic(db_url, "downgrade", "-1").returncode == 0
+    assert _run_alembic(db_url, "downgrade", "0ad9f58808b1").returncode == 0
     up_again = _run_alembic(db_url, "upgrade", "head")
     assert up_again.returncode == 0, up_again.stderr
     conn = sqlite3.connect(db_file)

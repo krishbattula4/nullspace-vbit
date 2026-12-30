@@ -61,7 +61,7 @@ type CipherEnvelope = {
    }
    ```
 
-3. **`READ`**: Recipient confirms user has read the message.
+3. **`READ`**: Recipient client asserts the message has been read (honest-client assertion; the server cannot prove human attention).
    - Fields: `message_id`
    ```json
    {
@@ -334,7 +334,7 @@ For incoming `DELIVERED` frames (`ClientDeliveredFrame`):
    }
    ```
    Envelope parsing enforces `v == 1`, a canonical lowercase hyphenated `message_id` UUID, and no extra fields. Malformed `DELIVERED` frames return `ERROR` (`invalid_frame`, `missing_version`, or `unsupported_version`) and keep the socket open; a valid canonical `message_id` is correlated in the `ERROR` frame when present, and invalid identifiers are never echoed. Unauthenticated sockets are rejected during the `AUTH` handshake (`4401`).
-2. **Receipt Rate Limiting**: `DELIVERED` uses a dedicated per-user sliding-window bucket (`ws_receipt`, default `300` receipts per `10` seconds shared across all active sockets belonging to the same authenticated user) independent of `ws_message` (`30` per `10` seconds), so receipt bursts do not consume `MESSAGE`/`EDIT` allowance. Malformed frames rejected during envelope parsing do not consume `ws_receipt`; valid canonical `DELIVERED` frames hit `ws_receipt` before database authorization lookups (matching existing `ws_message` conventions). Within the same 10-second window, receipts `1..300` are allowed and receipt `301` returns `ERROR` (`code = "rate_limited"`, `message_id`) with no `retry_after` field, without modifying database state or closing the socket. Clients **MUST** retry rate-limited `DELIVERED` receipts (with backoff) if they want delivery confirmed; otherwise the message can remain `QUEUED` or `SENT`.
+2. **Receipt Rate Limiting**: `DELIVERED` and `READ` share a dedicated per-user sliding-window bucket (`ws_receipt`, default `300` combined receipts per `10` seconds across all active sockets belonging to the same authenticated user) independent of `ws_message` (`30` per `10` seconds), so receipt bursts do not consume `MESSAGE`/`EDIT` allowance. Malformed frames rejected during envelope parsing do not consume `ws_receipt`; valid canonical `DELIVERED`/`READ` frames hit `ws_receipt` before database authorization lookups (matching existing `ws_message` conventions). Within the same 10-second window, receipts `1..300` are allowed and receipt `301` returns `ERROR` (`code = "rate_limited"`, `message_id`) with no `retry_after` field, without modifying database state or closing the socket. Clients **MUST** retry rate-limited `DELIVERED` and `READ` receipts (with backoff) if they want status confirmed; otherwise the message can remain `QUEUED`, `SENT`, or unread.
 3. **Recipient-Only Authorization**: A short-lived `AsyncSession` loads the target `Message` and its `Conversation` in a single query. Sender and recipient identities are derived strictly from the stored conversation participants and `Message.sender_id` (never from client-supplied fields):
    - If the message does not exist, or the authenticated caller is not a participant in its conversation (or stored sender membership is inconsistent), the server closes the session and returns `ERROR` (`code = "message_not_found"`, `message_id`) without a `detail` field so existence is never disclosed to third parties.
    - If the authenticated caller is the original message sender (`caller_id == message.sender_id`), the server closes the session and returns `ERROR` (`code = "forbidden"`, `detail = "only the recipient may confirm delivery"`, `message_id`).
@@ -361,6 +361,33 @@ For incoming `DELIVERED` frames (`ClientDeliveredFrame`):
    - If the sender is offline (or disconnects/process crashes between database commit and socket send), the committed `DELIVERED` status and `delivered_at` remain persisted and are recovered via `GET /conversations/{id}/messages`.
    - **Ordering vs `ACK`**: Because recipient delivery and acknowledgement can finish before `handle_message_frame` writes the sender's `ACK`, a sender MAY receive `DELIVERED` before `ACK` for the same server-generated `message_id`. Clients MUST reconcile early receipts and MUST NOT downgrade `DELIVERED` when a later `SENT` or `QUEUED` `ACK` arrives.
    - **Limitations**: Database commits and WebSocket sends are not jointly atomic (a crash or cancellation after commit but before `send_to_user` drops the live push, recoverable via history), and `ConnectionRegistry` is process-local (multi-worker deployments require a shared pub/sub broker).
+
+### Message Read Receipt Flow (P5.1)
+
+A `READ` receipt is an assertion emitted by the authenticated recipient's client that the message was read. Because the server never observes decrypted content or user attention, the server **cannot** prove a human actually read the message; frontend visibility/focus checks help honest clients behave accurately, not as cryptographic proof.
+
+For incoming `READ` frames (`ClientReadFrame`):
+
+1. **Client Transmission & Envelope Validation**: The authenticated recipient sends `{ v: 1, type: "READ", message_id }`. Parsing enforces `v == 1`, canonical lowercase hyphenated `message_id` UUID, and `extra="forbid"` (forged `read_at` or unexpected plaintext fields are rejected with `invalid_frame`). Validation error details use a strict reflection-free allowlist capped at 5 entries and 200 characters (never echoing rejected input values, unknown field names, or arbitrary validator messages). Malformed `READ` frames keep the socket open and correlate a valid canonical `message_id` in `ERROR` (invalid IDs are never echoed). Unauthenticated sockets are rejected at handshake (`4401`).
+2. **Shared Receipt Rate Limiting**: `READ` shares the per-user `ws_receipt` sliding-window bucket (`300` combined `DELIVERED` + `READ` frames per `10` seconds across all sockets of the same user), independent of `ws_message`. Because the check runs after envelope validation and before database lookups, valid unauthorized and duplicate receipt attempts also consume quota; malformed frames rejected during parsing do not. Exceeding the quota returns `ERROR` (`code = "rate_limited"`, `message_id`) without modifying database state. Clients **MUST** retry rate-limited `READ` frames with backoff.
+3. **Recipient-Only Authorization (Before Idempotency)**: A short-lived `AsyncSession` loads the target `Message` and `Conversation`. Identities are derived strictly from stored membership and `Message.sender_id`:
+   - Unknown message, non-participant stranger, or inconsistent sender membership returns `ERROR` (`code = "message_not_found"`, `message_id`) with no `detail` field (prevents existence leaks).
+   - The message sender receives `ERROR` (`code = "forbidden"`, `detail = "only the recipient may mark a message read"`, `message_id`).
+   - Authorization always runs before any idempotent no-op.
+4. **Atomic, Idempotent Transition & Timestamp Ordering (Commit-Before-Push)**:
+   - Eligible states: `SENT`, `QUEUED`, or `DELIVERED` with `read_at IS NULL`.
+   - For eligible messages, the server locks the `messages` row (`SELECT ... FOR UPDATE` on PostgreSQL; single lock order `messages` before `message_versions`, matching future `DELETE`/`RETRACT`), re-checks eligibility, samples UTC time *after* acquiring the lock, and executes an atomic conditional `UPDATE` setting `status = 'READ'`, `read_at = max(now, delivered_at)` (also guarded via SQL `CASE` without modifying any existing `delivered_at`), and `delivered_at = COALESCE(delivered_at, effective_read_at)` with `RETURNING read_at`.
+   - This guarantees `read_at >= delivered_at` even under concurrent `DELIVERED` receipts, populates `delivered_at` only if missing, and never overwrites an existing `delivered_at` or `read_at`.
+   - Repeated authorized `READ` frames or rows where `read_at IS NOT NULL` (including historical rows with `read_at` already set) are silent idempotent no-ops: no write, no duplicate notification, no version row, and no data repair.
+   - `id`, `conversation_id`, `sender_id`, `client_msg_id`, `created_at`, `current_version`, ciphertext, and all `message_versions` rows remain untouched.
+   - Exceptions or `CancelledError` before commit roll back (suppressing rollback errors on cancellation so cancellation propagates) and emit no notification. The database session closes before any WebSocket send.
+5. **Sender Notification, Ordering & Offline Reconciliation**:
+   - Only after commit, the server pushes `{ v: 1, type: "READ", message_id, read_at }` (containing the actual persisted `read_at` as UTC ISO 8601 ending in `Z`) to **all** active WebSockets belonging to the original sender via `registry.send_to_user(sender_id, out_frame)`.
+   - No success frame is returned to the recipient.
+   - Offline senders or failed sender sockets do not undo persisted `READ` state; clients reconcile missed live frames via `GET /conversations/{id}/messages` (which returns `status`, `delivered_at`, and `read_at`).
+   - **Ordering & Non-Atomicity**: Database commit and WebSocket delivery are not jointly atomic, and live frame arrival order is not guaranteed (e.g., a `DELIVERED` commit that preceded `READ` may still arrive over the network *after* `READ`). Clients **MUST** apply message status monotonically (`READ` never downgraded by `DELIVERED`, `SENT`, or `QUEUED`).
+   - `MESSAGE` ACK normalization continues to return `SENT` for persisted `READ` messages, and early `READ` arriving before the sender's `ACK` is supported.
+   - Future `DELETE` / `RETRACT` handlers must acquire `SELECT ... FROM messages WHERE id = :id FOR UPDATE` before reading `read_at` or modifying `message_versions`.
 
 ### Message Edit Routing and Persistence Flow
 

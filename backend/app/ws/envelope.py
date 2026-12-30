@@ -182,6 +182,61 @@ ClientFrame = Annotated[
 _CLIENT_FRAME_ADAPTER: TypeAdapter[ClientFrame] = TypeAdapter(ClientFrame)
 
 
+_SAFE_FRAME_FIELDS = frozenset(
+    {
+        "v",
+        "type",
+        "conversation_id",
+        "client_msg_id",
+        "message_id",
+        "ctype",
+        "body",
+    }
+)
+_SAFE_VALIDATION_MESSAGES = {
+    "missing": "Field required",
+    "extra_forbidden": "Unexpected field",
+    "string_type": "Must be a string",
+    "int_type": "Must be an integer",
+    "int_parsing": "Must be an integer",
+    "bool_type": "Must be a boolean",
+    "literal_error": "Invalid value",
+    "union_tag_invalid": "Invalid frame type",
+    "union_tag_not_found": "Missing frame type",
+}
+_MAX_VALIDATION_ERRORS = 5
+_MAX_VALIDATION_DETAIL_LEN = 200
+
+
+def _sanitize_validation_error(exc: ValidationError) -> str:
+    """Build a bounded, reflection-free summary of a Pydantic ValidationError.
+
+    Never echoes attacker-controlled input values, unknown field names, custom
+    validator text, or exception context.
+    """
+    parts: list[str] = []
+    seen: set[str] = set()
+    for err in exc.errors(include_input=False, include_url=False):
+        err_type = str(err.get("type", ""))
+        msg = _SAFE_VALIDATION_MESSAGES.get(err_type, "Invalid value")
+        if err_type == "extra_forbidden":
+            entry = msg
+        else:
+            safe_loc = [
+                part
+                for part in err.get("loc", ())
+                if isinstance(part, str) and part in _SAFE_FRAME_FIELDS
+            ]
+            entry = f"{'.'.join(safe_loc)}: {msg}" if safe_loc else msg
+        if entry not in seen:
+            seen.add(entry)
+            parts.append(entry)
+        if len(parts) >= _MAX_VALIDATION_ERRORS:
+            break
+    detail = "; ".join(parts) if parts else "Invalid frame"
+    return detail[:_MAX_VALIDATION_DETAIL_LEN]
+
+
 def parse_client_frame(raw: str | bytes | dict[str, Any]) -> ClientFrame:
     """Parse and validate incoming client WebSocket data frame.
 
@@ -202,7 +257,7 @@ def parse_client_frame(raw: str | bytes | dict[str, Any]) -> ClientFrame:
             try:
                 data = json.loads(raw)
             except Exception as e:
-                raise EnvelopeError("invalid_json", str(e)) from e
+                raise EnvelopeError("invalid_json", "Invalid JSON") from e
         elif isinstance(raw, dict):
             data = raw
         else:
@@ -234,18 +289,18 @@ def parse_client_frame(raw: str | bytes | dict[str, Any]) -> ClientFrame:
         # Step 6: 'type' is a known CLIENT type
         msg_type = data.get("type")
         if not isinstance(msg_type, str) or msg_type not in CLIENT_FRAME_TYPES:
-            raise EnvelopeError("unknown_type", f"Unknown client frame type: {msg_type}")
+            raise EnvelopeError("unknown_type", "Unknown client frame type")
 
         # Step 7: Field validation
         try:
             return _CLIENT_FRAME_ADAPTER.validate_python(data)
         except ValidationError as e:
-            raise EnvelopeError("invalid_frame", str(e)) from e
+            raise EnvelopeError("invalid_frame", _sanitize_validation_error(e)) from e
 
     except EnvelopeError:
         raise
     except Exception as e:
-        raise EnvelopeError("invalid_frame", str(e)) from e
+        raise EnvelopeError("invalid_frame", "Invalid frame") from e
 
 
 def error_frame(
