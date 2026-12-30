@@ -65,6 +65,11 @@ export interface ConversationMetaRecord {
   historyComplete: boolean;
 }
 
+export interface LatestMessageEntry {
+  message: MessageRecord;
+  latestVersion?: VersionRecord;
+}
+
 export interface MessageStoreSnapshot {
   messages: MessageRecord[];
   versions: VersionRecord[];
@@ -315,6 +320,51 @@ export class MessageStore {
       return cursor.value;
     }
     return undefined;
+  }
+
+  /**
+   * Reads only the single newest message per conversation in one readonly
+   * transaction using the `byConversationTime` index cursor (`prev`), and
+   * fetches only the newest version record (via primary-key `versions` cursor)
+   * when the message is readable (not deleted, retracted, or decrypt-failed).
+   */
+  async getLatestMessageEntries(
+    conversationIds: string[],
+  ): Promise<Map<string, LatestMessageEntry>> {
+    const result = new Map<string, LatestMessageEntry>();
+    if (conversationIds.length === 0) {
+      return result;
+    }
+
+    const uniqueIds = Array.from(new Set(conversationIds));
+    const db = await this.getDb();
+    const tx = db.transaction(["messages", "versions"], "readonly");
+    const msgIndex = tx.objectStore("messages").index("byConversationTime");
+    const verStore = tx.objectStore("versions");
+
+    await Promise.all(
+      uniqueIds.map(async (conversationId) => {
+        const range = IDBKeyRange.bound([conversationId], [conversationId, []]);
+        const cursor = await msgIndex.openCursor(range, "prev");
+        if (!cursor || cursor.value.conversationId !== conversationId) {
+          return;
+        }
+        const message = cursor.value;
+        if (message.deletedAt || message.retractedAt || message.decryptFailed) {
+          result.set(conversationId, { message });
+          return;
+        }
+        const verRange = IDBKeyRange.bound([message.id], [message.id, []]);
+        const verCursor = await verStore.openCursor(verRange, "prev");
+        result.set(conversationId, {
+          message,
+          latestVersion: verCursor?.value,
+        });
+      }),
+    );
+
+    await tx.done;
+    return result;
   }
 
   async countMessages(conversationId: string): Promise<number> {

@@ -5,7 +5,11 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatApiError } from "../lib/chatApi";
-import type { ChatPeer, ConversationItem } from "../messaging/transport";
+import {
+  UNDISPLAYABLE_MESSAGE_TEXT,
+  type ChatPeer,
+  type ConversationItem,
+} from "../messaging/transport";
 import type { MessagingContextValue } from "../messaging/useMessaging";
 import { ConversationList, USER_SEARCH_DEBOUNCE_MS } from "./ConversationList";
 
@@ -411,5 +415,212 @@ describe("ConversationList", () => {
     expect(verified).toHaveClass("verify-status-green");
     expect(keyChanged).toHaveClass("verify-status-red");
     expect(unverified).toHaveClass("verify-status-amber");
+  });
+
+  it("P3.16: renders message previews with You:/Not sent: prefixes, unread bold, status labels, plain-text safety, and @username fallback", () => {
+    const convPeer: ConversationItem = {
+      id: "conv-peer",
+      peer: BOB,
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:06:00.000000Z",
+      unreadCount: 2,
+      lastMessagePreview: {
+        kind: "message",
+        text: "<img src=x onerror=alert(1)> hello world",
+        isOwn: false,
+        createdAt: "2026-12-12T10:06:00.000000Z",
+      },
+    };
+    const convOwn: ConversationItem = {
+      id: "conv-own",
+      peer: CAROL,
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:05:00.000000Z",
+      unreadCount: 0,
+      lastMessagePreview: {
+        kind: "message",
+        text: "Sent by me...",
+        isOwn: true,
+        isFailed: false,
+        createdAt: "2026-12-12T10:05:00.000000Z",
+      },
+    };
+    const convFailed: ConversationItem = {
+      id: "conv-failed",
+      peer: DAVE,
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:04:00.000000Z",
+      unreadCount: 0,
+      lastMessagePreview: {
+        kind: "message",
+        text: "Oops failed",
+        isOwn: true,
+        isFailed: true,
+        createdAt: "2026-12-12T10:04:00.000000Z",
+      },
+    };
+    const convDeleted: ConversationItem = {
+      id: "conv-deleted",
+      peer: { ...BOB, user_id: "u-del", username: "del_user", display_name: "Del User" },
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:03:00.000000Z",
+      unreadCount: 0,
+      lastMessagePreview: {
+        kind: "deleted",
+        text: "",
+        isOwn: false,
+        createdAt: "2026-12-12T10:03:00.000000Z",
+      },
+    };
+    const convRetracted: ConversationItem = {
+      id: "conv-retracted",
+      peer: { ...BOB, user_id: "u-ret", username: "ret_user", display_name: "Ret User" },
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:02:00.000000Z",
+      unreadCount: 0,
+      lastMessagePreview: {
+        kind: "retracted",
+        text: "",
+        isOwn: false,
+        createdAt: "2026-12-12T10:02:00.000000Z",
+      },
+    };
+    const convDecryptFail: ConversationItem = {
+      id: "conv-decrypt-fail",
+      peer: { ...BOB, user_id: "u-dec", username: "dec_user", display_name: "Dec User" },
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:01:00.000000Z",
+      unreadCount: 0,
+      lastMessagePreview: {
+        kind: "decrypt_failed",
+        text: "",
+        isOwn: false,
+        createdAt: "2026-12-12T10:01:00.000000Z",
+      },
+    };
+    const convPending: ConversationItem = {
+      id: "conv-pending",
+      peer: { ...BOB, user_id: "u-pen", username: "pen_user", display_name: "Pen User" },
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:00:30.000000Z",
+      unreadCount: 1,
+      lastMessagePreview: {
+        kind: "pending",
+        text: "",
+        isOwn: false,
+        createdAt: "2026-12-12T10:00:30.000000Z",
+      },
+    };
+    const convEmpty: ConversationItem = {
+      id: "conv-empty",
+      peer: { ...BOB, user_id: "u-emp", username: "empty_user", display_name: "Empty User" },
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      lastMessageAt: null,
+      unreadCount: 0,
+      lastMessagePreview: null,
+    };
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          convPeer,
+          convOwn,
+          convFailed,
+          convDeleted,
+          convRetracted,
+          convDecryptFail,
+          convPending,
+          convEmpty,
+        ],
+      }),
+    );
+
+    renderList();
+
+    // Plain-text safety: HTML tag rendered as literal text, no <img> element created
+    const peerPreview = screen.getByText("<img src=x onerror=alert(1)> hello world");
+    expect(peerPreview).toHaveClass("conv-item-preview", "conv-item-preview-unread");
+    expect(peerPreview.querySelector("img")).toBeNull();
+    expect(screen.queryByText("@bob_dev")).not.toBeInTheDocument();
+
+    const ownPreview = screen.getByText("You: Sent by me...");
+    expect(ownPreview).toHaveClass("conv-item-preview");
+    expect(ownPreview).not.toHaveClass("conv-item-preview-unread");
+    expect(screen.queryByText("@carol_sec")).not.toBeInTheDocument();
+
+    expect(screen.getByText("Not sent: Oops failed")).toHaveClass("conv-item-preview");
+    expect(screen.getByText("Message deleted")).toHaveClass(
+      "conv-item-preview",
+      "conv-item-preview-status",
+    );
+    expect(screen.getByText("Message retracted")).toHaveClass(
+      "conv-item-preview",
+      "conv-item-preview-status",
+    );
+    expect(screen.getByText(UNDISPLAYABLE_MESSAGE_TEXT)).toHaveClass(
+      "conv-item-preview",
+      "conv-item-preview-status",
+    );
+    expect(screen.getByText("New message")).toHaveClass(
+      "conv-item-preview",
+      "conv-item-preview-unread",
+    );
+    expect(screen.getByText("@empty_user")).toHaveClass("conv-item-username");
+  });
+
+  it("P3.16: shows \"New message\" as unread even when the unread count is 0", () => {
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: "conv-pending-offline",
+            peer: BOB,
+            createdAt: "2026-12-01T10:00:00.000000Z",
+            lastMessageAt: "2026-12-12T10:00:30.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: {
+              kind: "pending",
+              text: "",
+              isOwn: false,
+              createdAt: "2026-12-12T10:00:30.000000Z",
+            },
+          },
+        ],
+      }),
+    );
+    const { container } = renderList();
+
+    expect(screen.getByText("New message")).toHaveClass("conv-item-preview-unread");
+    expect(container.querySelector(".conv-unread-badge")).toBeNull();
+  });
+
+  it("P3.16: renders 50 conversations with previews cleanly", () => {
+    const fifty: ConversationItem[] = Array.from({ length: 50 }, (_, i) => ({
+      id: `conv-${i}`,
+      peer: {
+        user_id: `user-${i}`,
+        username: `user_${i}`,
+        display_name: `User ${i}`,
+        created_at: "2026-12-01T00:00:00.000000Z",
+      },
+      createdAt: "2026-12-01T00:00:00.000000Z",
+      lastMessageAt: "2026-12-12T10:00:00.000000Z",
+      unreadCount: i % 3 === 0 ? 1 : 0,
+      lastMessagePreview: {
+        kind: "message",
+        text: `Latest message in chat ${i}`,
+        isOwn: i % 2 === 0,
+        createdAt: "2026-12-12T10:00:00.000000Z",
+      },
+    }));
+    mockUseMessaging.mockReturnValue(makeMessagingValue({ conversations: fifty }));
+    renderList();
+
+    const list = screen.getByRole("region", { name: "Conversation list" });
+    expect(within(list).getAllByRole("button")).toHaveLength(50);
+    expect(screen.getByText("You: Latest message in chat 0")).toHaveClass(
+      "conv-item-preview-unread",
+    );
+    expect(screen.getByText("Latest message in chat 1")).toHaveClass("conv-item-preview");
   });
 });

@@ -556,7 +556,12 @@ describe("ChatPage", () => {
         wsClient.setStatus("authenticated");
       });
 
-      expect(await screen.findByText("Earlier history")).toBeInTheDocument();
+      const logRegion = screen.getByRole("log");
+      const convListRegion = screen.getByRole("region", { name: "Conversation list" });
+      expect(await within(logRegion).findByText("Earlier history")).toBeInTheDocument();
+      expect(within(convListRegion).getByText("Earlier history")).toBeInTheDocument();
+      // Header keeps @username even when the list row shows a message preview.
+      expect(document.querySelector(".chat-header-username")).toHaveTextContent("@bob_dev");
       expect(document.querySelector(".chat-status-pill")).not.toBeInTheDocument();
 
       const textarea = screen.getByLabelText("Message Bob Builder");
@@ -572,8 +577,9 @@ describe("ChatPage", () => {
         (f): f is ClientMessageFrame => f.type === "MESSAGE",
       )!;
       expect(sentFrame.body).not.toContain("Hello live chat!");
-      expect(screen.getByText("Hello live chat!")).toBeInTheDocument();
-      expect(screen.getByRole("img", { name: "Sending" })).toBeInTheDocument();
+      expect(within(logRegion).getByText("Hello live chat!")).toBeInTheDocument();
+      expect(within(convListRegion).getByText("You: Hello live chat!")).toBeInTheDocument();
+      expect(within(logRegion).getByRole("img", { name: "Sending" })).toBeInTheDocument();
 
       // Server ACK transitions bubble to single tick (Sent)
       await act(async () => {
@@ -587,7 +593,6 @@ describe("ChatPage", () => {
         });
       });
 
-      const logRegion = screen.getByRole("log");
       await waitFor(() => {
         expect(within(logRegion).getByRole("img", { name: "Sent" })).toHaveAttribute(
           "data-tick-count",
@@ -618,7 +623,7 @@ describe("ChatPage", () => {
         ),
       ).toBe(true);
 
-      // Incoming encrypted reply from Bob decrypts and renders in timeline
+      // Incoming encrypted reply from Bob decrypts and renders in timeline and list preview
       const bobReply = await bobSessions.encrypt(
         userId,
         encodeMessagePayload({ type: "TEXT", text: "Got it!" }),
@@ -636,7 +641,8 @@ describe("ChatPage", () => {
           created_at: "2026-12-16T10:06:00Z",
         });
       });
-      expect(await screen.findByText("Got it!")).toBeInTheDocument();
+      expect(await within(logRegion).findByText("Got it!")).toBeInTheDocument();
+      expect(within(convListRegion).getByText("Got it!")).toBeInTheDocument();
       bobSignal.close();
     } finally {
       if (origHasInstance) {

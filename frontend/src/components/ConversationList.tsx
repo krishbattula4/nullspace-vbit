@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   dismissBackupReminderForSession,
@@ -11,8 +11,13 @@ import {
   MAX_USER_SEARCH_QUERY_LEN,
   MIN_USER_SEARCH_QUERY_LEN,
 } from "../lib/chatApi";
-import type { ChatPeer, ConversationItem } from "../messaging/transport";
+import {
+  UNDISPLAYABLE_MESSAGE_TEXT,
+  type ChatPeer,
+  type ConversationItem,
+} from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import type { VerificationState } from "../crypto/verification";
 import { StatusDot } from "../verify/StatusDot";
 import { Avatar } from "./Avatar";
 import "../pages/chat.css";
@@ -70,6 +75,124 @@ function formatConversationTime(iso: string | null, now: Date = new Date()): str
   }
   return date.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
 }
+
+interface ConversationRowSubtitle {
+  text: string;
+  isPreview: boolean;
+  isStatus: boolean;
+}
+
+function resolveConversationRowSubtitle(conv: ConversationItem): ConversationRowSubtitle {
+  const preview = conv.lastMessagePreview;
+  if (!preview) {
+    return {
+      text: `@${conv.peer.username}`,
+      isPreview: false,
+      isStatus: false,
+    };
+  }
+
+  switch (preview.kind) {
+    case "message": {
+      const prefix = preview.isOwn
+        ? preview.isFailed
+          ? "Not sent: "
+          : "You: "
+        : "";
+      return {
+        text: `${prefix}${preview.text}`,
+        isPreview: true,
+        isStatus: false,
+      };
+    }
+    case "deleted":
+      return {
+        text: "Message deleted",
+        isPreview: true,
+        isStatus: true,
+      };
+    case "retracted":
+      return {
+        text: "Message retracted",
+        isPreview: true,
+        isStatus: true,
+      };
+    case "decrypt_failed":
+      return {
+        text: UNDISPLAYABLE_MESSAGE_TEXT,
+        isPreview: true,
+        isStatus: true,
+      };
+    case "pending":
+      return {
+        text: "New message",
+        isPreview: true,
+        isStatus: false,
+      };
+  }
+}
+
+interface ConversationRowProps {
+  conv: ConversationItem;
+  isActive: boolean;
+  trustState: VerificationState;
+  onSelect: (conversationId: string) => void;
+}
+
+const ConversationRow = memo(function ConversationRow({
+  conv,
+  isActive,
+  trustState,
+  onSelect,
+}: ConversationRowProps) {
+  const timeLabel = formatConversationTime(conv.lastMessageAt);
+  const subtitle = resolveConversationRowSubtitle(conv);
+  const isUnread = conv.unreadCount > 0;
+  // "New message" is unread by definition, even when the local unread count missed it (sent while offline).
+  const isPreviewUnread = isUnread || conv.lastMessagePreview?.kind === "pending";
+  const subtitleClassName = subtitle.isPreview
+    ? `conv-item-preview${subtitle.isStatus ? " conv-item-preview-status" : ""}${isPreviewUnread ? " conv-item-preview-unread" : ""}`
+    : "conv-item-username";
+
+  return (
+    <li>
+      <button
+        type="button"
+        className={`conv-item-btn${isActive ? " conv-item-active" : ""}`}
+        aria-current={isActive ? "page" : undefined}
+        onClick={() => onSelect(conv.id)}
+      >
+        <Avatar
+          seed={conv.peer.user_id}
+          displayName={conv.peer.display_name}
+          username={conv.peer.username}
+          size="md"
+          decorative
+        />
+        <span className="conv-item-body">
+          <span className="conv-item-top">
+            <span className="conv-item-name">{conv.peer.display_name}</span>
+            {timeLabel && <span className="conv-item-time">{timeLabel}</span>}
+          </span>
+          <span className="conv-item-bottom">
+            <span className={subtitleClassName}>{subtitle.text}</span>
+            <span className="conv-item-indicators">
+              <StatusDot state={trustState} />
+              {isUnread && (
+                <span
+                  className="conv-unread-badge"
+                  aria-label={`${conv.unreadCount} unread messages`}
+                >
+                  {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
+                </span>
+              )}
+            </span>
+          </span>
+        </span>
+      </button>
+    </li>
+  );
+});
 
 export function ConversationList({
   searchUsers = defaultChatApi.searchUsers,
@@ -196,10 +319,13 @@ export function ConversationList({
     [userResults, existingPeerIds],
   );
 
-  const handleSelectConversation = (conversationId: string) => {
-    onSelectConversation?.(conversationId);
-    navigate(`/chat/${conversationId}`);
-  };
+  const handleSelectConversation = useCallback(
+    (conversationId: string) => {
+      onSelectConversation?.(conversationId);
+      navigate(`/chat/${conversationId}`);
+    },
+    [onSelectConversation, navigate],
+  );
 
   const handleStartConversation = async (peer: ChatPeer) => {
     if (startingPeerId !== null) return;
@@ -324,48 +450,15 @@ export function ConversationList({
           <section aria-label="Conversation list">
             {trimmedQuery && <h2 className="conv-section-label">Conversations</h2>}
             <ul className="conv-list">
-              {filteredConversations.map((conv) => {
-                const isActive = conv.id === activeConversationId;
-                const timeLabel = formatConversationTime(conv.lastMessageAt);
-                return (
-                  <li key={conv.id}>
-                    <button
-                      type="button"
-                      className={`conv-item-btn${isActive ? " conv-item-active" : ""}`}
-                      aria-current={isActive ? "page" : undefined}
-                      onClick={() => handleSelectConversation(conv.id)}
-                    >
-                      <Avatar
-                        seed={conv.peer.user_id}
-                        displayName={conv.peer.display_name}
-                        username={conv.peer.username}
-                        size="md"
-                        decorative
-                      />
-                      <span className="conv-item-body">
-                        <span className="conv-item-top">
-                          <span className="conv-item-name">{conv.peer.display_name}</span>
-                          {timeLabel && <span className="conv-item-time">{timeLabel}</span>}
-                        </span>
-                        <span className="conv-item-bottom">
-                          <span className="conv-item-username">@{conv.peer.username}</span>
-                          <span className="conv-item-indicators">
-                            <StatusDot state={peerTrustStates?.[conv.peer.user_id] ?? "UNVERIFIED"} />
-                            {conv.unreadCount > 0 && (
-                              <span
-                                className="conv-unread-badge"
-                                aria-label={`${conv.unreadCount} unread messages`}
-                              >
-                                {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
-                              </span>
-                            )}
-                          </span>
-                        </span>
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
+              {filteredConversations.map((conv) => (
+                <ConversationRow
+                  key={conv.id}
+                  conv={conv}
+                  isActive={conv.id === activeConversationId}
+                  trustState={peerTrustStates?.[conv.peer.user_id] ?? "UNVERIFIED"}
+                  onSelect={handleSelectConversation}
+                />
+              ))}
             </ul>
           </section>
         )}

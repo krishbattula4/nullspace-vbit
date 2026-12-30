@@ -26,12 +26,34 @@ export interface ChatPeer {
   created_at: string;
 }
 
+export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
+
+export type ConversationPreviewKind =
+  | "message"
+  | "deleted"
+  | "retracted"
+  | "decrypt_failed"
+  | "pending";
+
+export interface ConversationPreview {
+  kind: ConversationPreviewKind;
+  /** Single-line plaintext preview; always "" unless kind === "message". */
+  text: string;
+  /** True when the latest message was sent by the current user. */
+  isOwn: boolean;
+  /** True when an own outgoing message is currently in FAILED state. */
+  isFailed?: boolean;
+  /** Normalized UTC ISO-8601 timestamp of the message represented by this preview. */
+  createdAt: string;
+}
+
 export interface ConversationItem {
   id: string;
   peer: ChatPeer;
   createdAt: string;
   lastMessageAt: string | null;
   unreadCount: number;
+  lastMessagePreview?: ConversationPreview | null;
 }
 
 export interface TimelineMessage {
