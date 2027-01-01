@@ -830,4 +830,72 @@ describe("ChatPage", () => {
       }
     }
   });
+
+  it("P3.18: preserves Back link name, all three badge states with full text and links, single status element, and @username in DOM", () => {
+    const spy = vi.spyOn(useMessagingModule, "useMessaging");
+    const badgeStates: Array<{
+      state: "VERIFIED" | "UNVERIFIED" | "KEY_CHANGED";
+      label: string;
+    }> = [
+      { state: "VERIFIED", label: "Verified" },
+      { state: "UNVERIFIED", label: "Unverified" },
+      { state: "KEY_CHANGED", label: "Key changed" },
+    ];
+
+    for (const bs of badgeStates) {
+      spy.mockReturnValue(
+        makeMessagingValue({
+          connectionStatus: "reconnecting",
+          peerTrustStates: { [BOB.user_id]: bs.state },
+        }),
+      );
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[`/chat/${CONV_BOB}`]}>
+          <Routes>
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/chat/:conversationId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      const header = document.querySelector(".chat-pane-header") as HTMLElement;
+      expect(header).toHaveClass("chat-pane-header-active");
+      expect(header).toHaveClass("chat-pane-header-has-status");
+
+      const backLink = within(header).getByRole("link", { name: "Back to conversations" });
+      expect(backLink).toHaveAttribute("href", "/chat");
+
+      const badgeLink = within(header).getByRole("link", {
+        name: new RegExp(bs.label, "i"),
+      });
+      expect(badgeLink).toHaveTextContent(bs.label);
+      expect(badgeLink).toHaveAttribute("href", `/chat/${encodeURIComponent(CONV_BOB)}/verify`);
+
+      // Exactly ONE role="status" element inside the header
+      expect(within(header).getAllByRole("status")).toHaveLength(1);
+      // @username remains present in the page
+      expect(within(header).getByText(`@${BOB.username}`)).toBeInTheDocument();
+
+      unmount();
+    }
+
+    // Not-found header also keeps Back accessible name/link and single status element
+    spy.mockReturnValue(makeMessagingValue({ connectionStatus: "auth_failed" }));
+    render(
+      <MemoryRouter initialEntries={["/chat/missing-id"]}>
+        <Routes>
+          <Route path="/chat" element={<ChatPage />} />
+          <Route path="/chat/:conversationId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    const nfHeader = document.querySelector(".chat-pane-header") as HTMLElement;
+    expect(nfHeader).not.toHaveClass("chat-pane-header-active");
+    expect(nfHeader).toHaveClass("chat-pane-header-has-status");
+    expect(within(nfHeader).getByRole("link", { name: "Back to conversations" })).toHaveAttribute(
+      "href",
+      "/chat",
+    );
+    expect(within(nfHeader).getAllByRole("status")).toHaveLength(1);
+  });
 });

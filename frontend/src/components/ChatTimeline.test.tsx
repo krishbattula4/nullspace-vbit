@@ -1065,4 +1065,81 @@ describe("ChatTimeline", () => {
     expect(container.querySelector("[data-delivery-status]")).toBeNull();
     expect(screen.getAllByText(expectedTime)).toHaveLength(2);
   });
+
+  it("P3.18: ResizeObserver jumps to bottom when near bottom, ignores when scrolled up, and disconnects on unmount", () => {
+    const origRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+    const holder: { cb: ResizeObserverCallback | null } = { cb: null };
+    const observeSpy = vi.fn();
+    const disconnectSpy = vi.fn();
+
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        holder.cb = cb;
+      }
+      observe(el: Element) {
+        observeSpy(el);
+      }
+      unobserve() {}
+      disconnect() {
+        disconnectSpy();
+      }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const m1 = makeMsg({
+        localKey: "r-1",
+        senderId: BOB_ID,
+        isOwn: false,
+        text: "First",
+        createdAt: "2026-12-16T10:00:00.000Z",
+      });
+      const m2 = makeMsg({
+        localKey: "r-2",
+        senderId: ALICE_ID,
+        isOwn: true,
+        text: "Latest",
+        createdAt: "2026-12-16T10:01:00.000Z",
+      });
+      mockUseMessaging.mockReturnValue(
+        makeMessagingValue({
+          timelines: {
+            [CONV_ID]: {
+              messages: [m1, m2],
+              isLoadingInitial: false,
+              isLoadingOlder: false,
+              hasMoreOlder: false,
+              error: null,
+            },
+          },
+        }),
+      );
+
+      const { unmount } = render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+      const logEl = screen.getByRole("log");
+      expect(observeSpy).toHaveBeenCalledWith(logEl);
+
+      let clientHeight = 600;
+      Object.defineProperty(logEl, "scrollHeight", { configurable: true, get: () => 1200 });
+      Object.defineProperty(logEl, "clientHeight", { configurable: true, get: () => clientHeight });
+
+      // Near bottom: height shrinks -> jumps immediately to scrollHeight
+      logEl.scrollTop = 600;
+      fireEvent.scroll(logEl);
+      clientHeight = 320;
+      holder.cb?.([], {} as ResizeObserver);
+      expect(logEl.scrollTop).toBe(1200);
+
+      // Scrolled up: height shrinks -> does NOT move scrollTop
+      logEl.scrollTop = 100;
+      fireEvent.scroll(logEl);
+      clientHeight = 250;
+      holder.cb?.([], {} as ResizeObserver);
+      expect(logEl.scrollTop).toBe(100);
+
+      unmount();
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as { ResizeObserver?: unknown }).ResizeObserver = origRO;
+    }
+  });
 });

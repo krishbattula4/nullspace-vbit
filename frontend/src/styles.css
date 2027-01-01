@@ -1221,6 +1221,10 @@ h3 {
     padding: 0;
   }
 
+  .shell:has(.chat-shell.chat-has-active) .topbar {
+    display: none;
+  }
+
   .topbar {
     flex-wrap: wrap;
     gap: 0.35rem 0.6rem;
