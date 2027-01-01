@@ -175,13 +175,16 @@ export function ChatPage() {
 
         {conversationId && activeConversation && (
           <>
-            <header className="chat-pane-header">
+            <header
+              className={`chat-pane-header chat-pane-header-active${connectionBadge ? " chat-pane-header-has-status" : ""}`}
+            >
               <Link
                 to="/chat"
                 className="chat-back-btn"
                 aria-label="Back to conversations"
               >
-                <span aria-hidden="true">&#x2190;</span> Back
+                <span aria-hidden="true">&#x2190;</span>
+                <span className="chat-back-label">Back</span>
               </Link>
               <Avatar
                 seed={activeConversation.peer.user_id}
@@ -243,13 +246,16 @@ export function ChatPage() {
 
         {conversationId && !activeConversation && (
           <>
-            <header className="chat-pane-header">
+            <header
+              className={`chat-pane-header${connectionBadge ? " chat-pane-header-has-status" : ""}`}
+            >
               <Link
                 to="/chat"
                 className="chat-back-btn"
                 aria-label="Back to conversations"
               >
-                <span aria-hidden="true">&#x2190;</span> Back
+                <span aria-hidden="true">&#x2190;</span>
+                <span className="chat-back-label">Back</span>
               </Link>
               <div className="chat-header-peer">
                 <h2 className="chat-header-name">Conversation</h2>

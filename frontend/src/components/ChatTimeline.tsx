@@ -640,6 +640,30 @@ export function ChatTimeline({
     prevLastKeyRef.current = lastMsg.localKey;
   }, [sortedMessages, timeline.isLoadingOlder]);
 
+  // Follow viewport/keyboard height shrinks (e.g. Android interactive-widget=resizes-content)
+  // when already near the bottom, without moving users who scrolled up.
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let prevHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = el.clientHeight;
+      if (nextHeight === prevHeight) {
+        return;
+      }
+      prevHeight = nextHeight;
+      if (isNearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [conversationId]);
+
   const handleScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
