@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -10,12 +11,27 @@ import {
 } from "react";
 import { MAX_TEXT_CHARS } from "../crypto/messagePayload";
 import { ImagePrepError, prepareImage, type PreparedImage } from "../lib/imagePrep";
+import {
+  createVoiceRecorder,
+  formatVoiceDuration,
+  isVoiceRecordingSupported,
+  MAX_RECORDING_MS,
+  type RecordedVoice,
+  type VoiceRecorder,
+} from "../lib/voiceRecorder";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import {
+  claimActiveAudio,
+  releaseActiveAudio,
+  stopActiveAudioPlayback,
+} from "../lib/activeAudio";
 import "../pages/chat.css";
 
 export const COMPOSER_MAX_HEIGHT_PX = 140;
 export const CHAR_WARNING_THRESHOLD = 9_000;
+export const MIC_POST_SEND_COOLDOWN_MS = 500;
+export const VOICE_SEND_GUARD_MS = 600;
 
 export interface MessageComposerProps {
   conversationId: string;
@@ -51,6 +67,7 @@ export function MessageComposer({
     editingTarget,
     sendMessage,
     sendMedia,
+    sendVoice,
     setDraft,
     saveEdit,
     cancelEdit,
@@ -76,12 +93,73 @@ export function MessageComposer({
   const prepSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Voice recording & preview state.
+  const [voiceSupported] = useState(() => isVoiceRecordingSupported());
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingElapsedMs, setRecordingElapsedMs] = useState(0);
+  const [recordedVoice, setRecordedVoice] = useState<RecordedVoice | null>(null);
+  const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
+  const [isSendingVoice, setIsSendingVoice] = useState(false);
+  const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
+  const [previewCurrentSec, setPreviewCurrentSec] = useState(0);
+  const [voiceAnnouncement, setVoiceAnnouncement] = useState("");
+
+  const recorderRef = useRef<VoiceRecorder | null>(null);
+  const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const voicePreviewUrlRef = useRef<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sendingVoiceGuardRef = useRef(false);
+  const lastSendAtRef = useRef(0);
+  const previewReadyAtRef = useRef(0);
+  const pendingFocusRef = useRef<"mic" | "stop" | "send_voice" | null>(null);
+  const micBtnRef = useRef<HTMLButtonElement | null>(null);
+  const stopBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sendVoiceBtnRef = useRef<HTMLButtonElement | null>(null);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
   const activeConvRef = useRef(conversationId);
   activeConvRef.current = conversationId;
   const sendingPhotoGuardRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
+
+  const stopTimerLoop = useCallback(() => {
+    if (timerIntervalRef.current !== null) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+  }, []);
+
+  const pausePreviewAudio = useCallback(() => {
+    setIsPreviewPlaying(false);
+    const el = previewAudioRef.current;
+    if (el && !el.paused) {
+      el.pause();
+    }
+  }, []);
+
+  const clearStagedVoice = useCallback(() => {
+    pausePreviewAudio();
+    releaseActiveAudio(pausePreviewAudio);
+    previewReadyAtRef.current = 0;
+    setRecordedVoice(null);
+    setPreviewCurrentSec(0);
+    if (voicePreviewUrlRef.current) {
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(voicePreviewUrlRef.current);
+      }
+      voicePreviewUrlRef.current = null;
+    }
+    setVoicePreviewUrl(null);
+  }, [pausePreviewAudio]);
+
+  const cancelAndClearVoice = useCallback(() => {
+    stopTimerLoop();
+    recorderRef.current?.cancel();
+    setIsRecordingVoice(false);
+    setRecordingElapsedMs(0);
+    clearStagedVoice();
+  }, [clearStagedVoice, stopTimerLoop]);
 
   const clearStagedPhoto = () => {
     prepSeqRef.current += 1;
@@ -98,19 +176,106 @@ export function MessageComposer({
     setPhotoPreviewUrl(null);
   };
 
+  // Focus management for voice recording controls (Correction #9: never focus textarea after send/delete/cancel).
   useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    if (target === "stop" && isRecordingVoice && stopBtnRef.current) {
+      pendingFocusRef.current = null;
+      stopBtnRef.current.focus();
+    } else if (target === "send_voice" && recordedVoice && !isEditing && sendVoiceBtnRef.current) {
+      pendingFocusRef.current = null;
+      sendVoiceBtnRef.current.focus();
+    } else if (target === "mic" && !isRecordingVoice && !recordedVoice && micBtnRef.current) {
+      pendingFocusRef.current = null;
+      micBtnRef.current.focus();
+    }
+  }, [isRecordingVoice, recordedVoice, isEditing]);
+
+  // Guard the preview's Send button for 600 ms after the preview appears (without disabling focus).
+  useEffect(() => {
+    if (recordedVoice && !isEditing) {
+      previewReadyAtRef.current = Date.now();
+    }
+  }, [recordedVoice, isEditing]);
+
+  // Create/dispose recorder once.
+  useEffect(() => {
+    const recorder = createVoiceRecorder({
+      onStateChange: (nextState) => {
+        if (nextState === "recording") {
+          setIsRecordingVoice(true);
+          setRecordingElapsedMs(0);
+          setVoiceAnnouncement("Recording started.");
+          pendingFocusRef.current = "stop";
+          stopTimerLoop();
+          timerIntervalRef.current = setInterval(() => {
+            // Correction #2: read elapsed time from the recorder's single performance.now clock.
+            setRecordingElapsedMs(recorder.getElapsedMs());
+          }, 200);
+        } else if (nextState === "idle") {
+          stopTimerLoop();
+          setIsRecordingVoice(false);
+          setRecordingElapsedMs(0);
+        }
+      },
+      onComplete: (recorded) => {
+        stopTimerLoop();
+        const url =
+          typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(recorded.blob)
+            : null;
+        if (voicePreviewUrlRef.current && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(voicePreviewUrlRef.current);
+        }
+        voicePreviewUrlRef.current = url;
+        setVoicePreviewUrl(url);
+        setPreviewCurrentSec(0);
+        setRecordedVoice(recorded);
+        setIsRecordingVoice(false);
+        setRecordingElapsedMs(0);
+        setSendError(null);
+        previewReadyAtRef.current = Date.now();
+        pendingFocusRef.current = "send_voice";
+        setVoiceAnnouncement(
+          recorded.autoStopped
+            ? "60-second recording limit reached."
+            : "Recording stopped.",
+        );
+      },
+      onError: (err) => {
+        stopTimerLoop();
+        setIsRecordingVoice(false);
+        setRecordingElapsedMs(0);
+        setSendError(err.message);
+        setVoiceAnnouncement(err.message);
+        pendingFocusRef.current = "mic";
+      },
+    });
+    recorderRef.current = recorder;
+
     return () => {
-      prepSeqRef.current += 1;
-      prepAbortRef.current?.abort();
-      prepAbortRef.current = null;
+      stopTimerLoop();
+      recorder.dispose();
+      recorderRef.current = null;
       if (photoPreviewUrlRef.current) {
         if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
           URL.revokeObjectURL(photoPreviewUrlRef.current);
         }
         photoPreviewUrlRef.current = null;
       }
+      if (voicePreviewUrlRef.current) {
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(voicePreviewUrlRef.current);
+        }
+        voicePreviewUrlRef.current = null;
+      }
+      prepSeqRef.current += 1;
+      prepAbortRef.current?.abort();
+      prepAbortRef.current = null;
+      releaseActiveAudio(pausePreviewAudio);
     };
-  }, []);
+  }, [pausePreviewAudio, stopTimerLoop]);
 
   const textareaId = useId();
   const errorId = useId();
@@ -122,14 +287,25 @@ export function MessageComposer({
     setSendError(null);
     isComposingRef.current = false;
     clearStagedPhoto();
-  }, [conversationId]);
+    cancelAndClearVoice();
+    setVoiceAnnouncement("");
+  }, [conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Seed local edit buffer and focus textarea whenever a new edit target opens.
+  // Correction #3: starting to edit while recording stops and keeps the recording (preview hides during edit).
+  // Bug fix #1: if permission prompt is still open ("requesting"), cancel so late permission stops tracks at once.
   useEffect(() => {
     if (!activeEdit) {
       setIsSavingEdit(false);
       return;
     }
+    const recState = recorderRef.current?.getState();
+    if (recState === "requesting") {
+      recorderRef.current?.cancel();
+    } else if (isRecordingVoice || recState === "recording") {
+      recorderRef.current?.stop();
+    }
+    pendingFocusRef.current = null;
+    pausePreviewAudio();
     setEditText(activeEdit.initialText);
     setSendError(null);
     isComposingRef.current = false;
@@ -163,6 +339,14 @@ export function MessageComposer({
     hasNonEmptyText &&
     !isOverLimit &&
     !isSavingEdit;
+  const showMicButton =
+    !isEditing &&
+    !hasNonEmptyText &&
+    !preparedPhoto &&
+    !isPreparingPhoto &&
+    !recordedVoice &&
+    Boolean(sendVoice) &&
+    voiceSupported;
   const connectionNotice = missingLocalKeys
     ? "Encryption keys are missing on this browser. Sending is disabled."
     : getConnectionNotice(connectionStatus);
@@ -227,6 +411,7 @@ export function MessageComposer({
     const targetConvId = conversationId;
     let bubbleCreated = false;
     sendingPhotoGuardRef.current = true;
+    lastSendAtRef.current = Date.now();
     setIsSendingPhoto(true);
     setSendError(null);
     clearStagedPhoto();
@@ -252,6 +437,119 @@ export function MessageComposer({
         if (!bubbleCreated) {
           sendingPhotoGuardRef.current = false;
           setIsSendingPhoto(false);
+        }
+      });
+  };
+
+  const handleStartVoice = () => {
+    if (!showMicButton || !isAuthenticated || missingLocalKeys) {
+      return;
+    }
+    // 500 ms post-send guard so double-tapping Send never starts recording.
+    if (Date.now() - lastSendAtRef.current < MIC_POST_SEND_COOLDOWN_MS) {
+      return;
+    }
+    stopActiveAudioPlayback();
+    setSendError(null);
+    void recorderRef.current?.start();
+  };
+
+  const handleCancelVoice = () => {
+    cancelAndClearVoice();
+    setSendError(null);
+    setVoiceAnnouncement("Recording cancelled.");
+    pendingFocusRef.current = "mic";
+  };
+
+  const handleStopVoice = () => {
+    recorderRef.current?.stop();
+  };
+
+  const handleDeleteVoice = () => {
+    clearStagedVoice();
+    setSendError(null);
+    setVoiceAnnouncement("Recording deleted.");
+    pendingFocusRef.current = "mic";
+  };
+
+  const handleTogglePreviewPlay = () => {
+    const el = previewAudioRef.current;
+    if (!el || !voicePreviewUrl) return;
+    if (isPreviewPlaying) {
+      pausePreviewAudio();
+      releaseActiveAudio(pausePreviewAudio);
+      return;
+    }
+    claimActiveAudio(pausePreviewAudio);
+    setIsPreviewPlaying(true);
+    void Promise.resolve(el.play()).catch(() => {
+      setIsPreviewPlaying(false);
+      releaseActiveAudio(pausePreviewAudio);
+    });
+  };
+
+  const handlePreviewSeek = (event: ChangeEvent<HTMLInputElement>) => {
+    const nextSec = Number(event.target.value);
+    if (Number.isNaN(nextSec)) return;
+    setPreviewCurrentSec(nextSec);
+    if (previewAudioRef.current) {
+      previewAudioRef.current.currentTime = nextSec;
+    }
+  };
+
+  const ignoreRepeatActivate = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+    }
+  };
+
+  const handleSendVoice = () => {
+    if (
+      !recordedVoice ||
+      !sendVoice ||
+      sendingVoiceGuardRef.current ||
+      isSendingVoice ||
+      !isAuthenticated ||
+      missingLocalKeys
+    ) {
+      return;
+    }
+    // Prevent accidental send right after Stop turns into Send (focus stays on Send).
+    if (Date.now() - previewReadyAtRef.current < VOICE_SEND_GUARD_MS) {
+      return;
+    }
+    const voiceToSend = recordedVoice;
+    const targetConvId = conversationId;
+    let bubbleCreated = false;
+    sendingVoiceGuardRef.current = true;
+    lastSendAtRef.current = Date.now();
+    setIsSendingVoice(true);
+    setSendError(null);
+
+    void sendVoice(targetConvId, voiceToSend, {
+      onBubbleCreated: () => {
+        bubbleCreated = true;
+        sendingVoiceGuardRef.current = false;
+        setIsSendingVoice(false);
+        clearStagedVoice();
+        pendingFocusRef.current = "mic";
+      },
+    })
+      .then((result) => {
+        // Keep the staged recording if sending was refused before a bubble exists (e.g. offline).
+        if (!result.ok && !bubbleCreated && !result.hasBubble && activeConvRef.current === targetConvId) {
+          setSendError(result.error);
+        }
+      })
+      .catch(() => {
+        if (!bubbleCreated && activeConvRef.current === targetConvId) {
+          setSendError("Couldn't send this voice message. Please try again.");
+        }
+      })
+      .finally(() => {
+        if (!bubbleCreated) {
+          sendingVoiceGuardRef.current = false;
+          setIsSendingVoice(false);
         }
       });
   };
@@ -297,6 +595,7 @@ export function MessageComposer({
       return;
     }
 
+    lastSendAtRef.current = Date.now();
     const result = sendMessage(conversationId, draft);
     if (result.ok) {
       setSendError(null);
@@ -345,8 +644,18 @@ export function MessageComposer({
       ? `Message ${peerDisplayName}`
       : "Message";
 
+  const previewDurationSec = recordedVoice
+    ? Math.max(0.001, recordedVoice.durationMs / 1000)
+    : 1;
+
   return (
     <div className="composer-wrap">
+      {voiceAnnouncement && (
+        <div className="sr-only" role="status" aria-live="polite">
+          {voiceAnnouncement}
+        </div>
+      )}
+
       {connectionNotice && (
         <div className="composer-connection-banner" role="status" aria-live="polite">
           {connectionNotice}
@@ -413,25 +722,209 @@ export function MessageComposer({
         </div>
       )}
 
-      <form className="composer-form" onSubmit={handleFormSubmit} noValidate>
-        {!isEditing && sendMedia && (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              className="sr-only"
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={handlePickPhoto}
+      {!isEditing && isRecordingVoice ? (
+        <div className="composer-voice-recording" role="region" aria-label="Recording voice message">
+          <button
+            type="button"
+            className="composer-voice-cancel-btn"
+            aria-label="Cancel recording"
+            title="Cancel recording"
+            onClick={handleCancelVoice}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+          <span className="composer-voice-dot" aria-hidden="true" />
+          <span className="composer-voice-timer" aria-label="Recording time">
+            {formatVoiceDuration(recordingElapsedMs)} / {formatVoiceDuration(MAX_RECORDING_MS)}
+          </span>
+          <button
+            ref={stopBtnRef}
+            type="button"
+            className="composer-voice-stop-btn"
+            aria-label="Stop recording"
+            title="Stop recording"
+            onKeyDown={ignoreRepeatActivate}
+            onClick={handleStopVoice}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="6" y="6" width="12" height="12" rx="2" />
+            </svg>
+          </button>
+        </div>
+      ) : !isEditing && recordedVoice ? (
+        <div className="composer-voice-preview" role="region" aria-label="Voice message preview">
+          {voicePreviewUrl && (
+            <audio
+              ref={previewAudioRef}
+              src={voicePreviewUrl}
+              preload="metadata"
+              onPlay={() => {
+                setIsPreviewPlaying(true);
+                claimActiveAudio(pausePreviewAudio);
+              }}
+              onPause={(e) => {
+                const el = e.currentTarget;
+                if (!el.paused || el.ended) {
+                  return;
+                }
+                setIsPreviewPlaying(false);
+                releaseActiveAudio(pausePreviewAudio);
+              }}
+              onTimeUpdate={(e) => setPreviewCurrentSec(e.currentTarget.currentTime)}
+              onEnded={() => {
+                setIsPreviewPlaying(false);
+                setPreviewCurrentSec(0);
+                releaseActiveAudio(pausePreviewAudio);
+              }}
             />
+          )}
+          <button
+            type="button"
+            className="composer-voice-delete-btn"
+            aria-label="Delete recording"
+            title="Delete recording"
+            onClick={handleDeleteVoice}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 6h18" />
+              <path d="M8 6V4h8v2" />
+              <path d="M19 6l-1 14H6L5 6" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="audio-bubble-play-btn"
+            aria-label={isPreviewPlaying ? "Pause preview" : "Play preview"}
+            onClick={handleTogglePreviewPlay}
+          >
+            {isPreviewPlaying ? (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="4" width="4" height="16" rx="1" />
+                <rect x="14" y="4" width="4" height="16" rx="1" />
+              </svg>
+            ) : (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86A1 1 0 0 0 8 5.14Z" />
+              </svg>
+            )}
+          </button>
+          <div className="composer-voice-seek-wrap">
+            <input
+              type="range"
+              className="audio-bubble-seek"
+              min={0}
+              max={previewDurationSec}
+              step={0.1}
+              value={Math.min(previewCurrentSec, previewDurationSec)}
+              aria-label="Preview progress"
+              onChange={handlePreviewSeek}
+            />
+            <span className="composer-voice-duration">
+              {formatVoiceDuration(previewCurrentSec * 1000)} /{" "}
+              {formatVoiceDuration(recordedVoice.durationMs)}
+            </span>
+          </div>
+          <button
+            ref={sendVoiceBtnRef}
+            type="button"
+            className="composer-send-btn"
+            aria-label="Send voice message"
+            title="Send voice message"
+            disabled={!isAuthenticated || missingLocalKeys || isSendingVoice}
+            onKeyDown={ignoreRepeatActivate}
+            onClick={handleSendVoice}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 19V5" />
+              <path d="m5 12 7-7 7 7" />
+            </svg>
+          </button>
+        </div>
+      ) : (
+        <form className="composer-form" onSubmit={handleFormSubmit} noValidate>
+          {!isEditing && sendMedia && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                className="sr-only"
+                tabIndex={-1}
+                aria-hidden="true"
+                onChange={handlePickPhoto}
+              />
+              <button
+                type="button"
+                className="composer-photo-btn"
+                aria-label="Attach photo"
+                title="Attach photo"
+                disabled={!isAuthenticated || missingLocalKeys}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
+                </svg>
+              </button>
+            </>
+          )}
+          <label className="sr-only" htmlFor={textareaId}>
+            {labelText}
+          </label>
+          <textarea
+            ref={textareaRef}
+            id={textareaId}
+            className="composer-textarea"
+            rows={1}
+            placeholder={
+              isEditing
+                ? "Edit your message..."
+                : peerDisplayName
+                  ? `Message ${peerDisplayName}...`
+                  : "Type a message..."
+            }
+            value={currentValue}
+            onChange={(e) => {
+              if (isEditing) {
+                setEditText(e.target.value);
+              } else {
+                setDraft(conversationId, e.target.value);
+              }
+              if (sendError) setSendError(null);
+            }}
+            onKeyDown={handleKeyDown}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+            }}
+            aria-invalid={Boolean(sendError) || isOverLimit}
+            aria-describedby={describedBy || undefined}
+          />
+          {showMicButton ? (
             <button
+              ref={micBtnRef}
               type="button"
-              className="composer-photo-btn"
-              aria-label="Attach photo"
-              title="Attach photo"
+              className="composer-mic-btn"
+              aria-label="Record voice message"
+              title="Record voice message"
               disabled={!isAuthenticated || missingLocalKeys}
-              onClick={() => fileInputRef.current?.click()}
+              onKeyDown={ignoreRepeatActivate}
+              onClick={handleStartVoice}
             >
               <svg
                 width="20"
@@ -444,85 +937,53 @@ export function MessageComposer({
                 strokeLinejoin="round"
                 aria-hidden="true"
               >
-                <rect x="3" y="3" width="18" height="18" rx="3" />
-                <circle cx="8.5" cy="8.5" r="1.5" />
-                <path d="m21 15-5-5L5 21" />
+                <rect x="9" y="3" width="6" height="11" rx="3" />
+                <path d="M5 10a7 7 0 0 0 14 0" />
+                <path d="M12 17v4" />
+                <path d="M9 21h6" />
               </svg>
             </button>
-          </>
-        )}
-        <label className="sr-only" htmlFor={textareaId}>
-          {labelText}
-        </label>
-        <textarea
-          ref={textareaRef}
-          id={textareaId}
-          className="composer-textarea"
-          rows={1}
-          placeholder={
-            isEditing
-              ? "Edit your message..."
-              : peerDisplayName
-                ? `Message ${peerDisplayName}...`
-                : "Type a message..."
-          }
-          value={currentValue}
-          onChange={(e) => {
-            if (isEditing) {
-              setEditText(e.target.value);
-            } else {
-              setDraft(conversationId, e.target.value);
-            }
-            if (sendError) setSendError(null);
-          }}
-          onKeyDown={handleKeyDown}
-          onCompositionStart={() => {
-            isComposingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            isComposingRef.current = false;
-          }}
-          aria-invalid={Boolean(sendError) || isOverLimit}
-          aria-describedby={describedBy || undefined}
-        />
-        <button
-          type="submit"
-          className="composer-send-btn"
-          aria-label={isEditing ? "Save edit" : "Send"}
-          disabled={!canSubmit}
-        >
-          {isEditing ? (
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M20 6 9 17l-5-5" />
-            </svg>
           ) : (
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
+            <button
+              type="submit"
+              className="composer-send-btn"
+              aria-label={isEditing ? "Save edit" : "Send"}
+              disabled={!canSubmit}
             >
-              <path d="M12 19V5" />
-              <path d="m5 12 7-7 7 7" />
-            </svg>
+              {isEditing ? (
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M20 6 9 17l-5-5" />
+                </svg>
+              ) : (
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 19V5" />
+                  <path d="m5 12 7-7 7 7" />
+                </svg>
+              )}
+            </button>
           )}
-        </button>
-      </form>
+        </form>
+      )}
 
       <div className="composer-footer-row">
         <p className="composer-hint">

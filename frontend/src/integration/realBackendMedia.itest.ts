@@ -159,5 +159,59 @@ describe("encrypted photo messages against the real backend", () => {
       code: "forbidden",
       status: 403,
     });
+
+    // P6.8: AUDIO message reusing the exact same 3 users (zero extra logins).
+    const plainWebm = new Uint8Array(12 + markerBytes.byteLength);
+    plainWebm.set([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81], 0);
+    plainWebm.set(markerBytes, 12);
+
+    const encAudio = await encryptMedia(plainWebm, "audio/webm;codecs=opus");
+    expect(encAudio.mime).toBe("audio/webm");
+    const { mediaId: audioMediaId } = await uploadMedia({
+      ciphertext: encAudio.ciphertext,
+      conversationId,
+      authFetch: alice.authFetch,
+    });
+    const audioPayload = buildMediaPayload(encAudio, audioMediaId, { durationMs: 3_200 });
+    const acksBeforeAudio = alice.acks.length;
+    await alice.messenger.sendPayload(conversationId, bob.userId, audioPayload);
+    await waitFor("alice receives ACK for voice message", () => alice.acks.length === acksBeforeAudio + 1);
+
+    let bobAudioPayload: MediaPayload | null = null;
+    await waitFor("bob receives AUDIO payload", async () => {
+      const records = await bob.messages.listMessages(conversationId, { limit: 10 });
+      for (const rec of records) {
+        const vers = await bob.messages.getVersions(rec.id);
+        const latest = vers[vers.length - 1];
+        if (!latest?.plaintext) continue;
+        const decoded = decodeMessagePayload(latest.plaintext);
+        if (decoded.type === "AUDIO" && decoded.media_id === audioMediaId) {
+          bobAudioPayload = decoded;
+          return true;
+        }
+      }
+      return false;
+    });
+    const downloadedAudio = await downloadMedia({
+      payload: bobAudioPayload!,
+      authFetch: bob.authFetch,
+    });
+    expect(Array.from(downloadedAudio)).toEqual(Array.from(plainWebm));
+
+    const rawAudioRes = await bob.authFetch(`/media/${audioMediaId}`);
+    const rawAudioBytes = new Uint8Array(await rawAudioRes.arrayBuffer());
+    expect(rawAudioBytes[0] === 0x1a && rawAudioBytes[1] === 0x45 && rawAudioBytes[2] === 0xdf && rawAudioBytes[3] === 0xa3).toBe(false);
+    expect(new TextDecoder("latin1").decode(rawAudioBytes)).not.toContain(MARKER);
+
+    await expect(
+      downloadMedia({
+        payload: bobAudioPayload!,
+        authFetch: outsider.authFetch,
+      }),
+    ).rejects.toMatchObject({
+      name: MediaDownloadError.name,
+      code: "forbidden",
+      status: 403,
+    });
   });
 });

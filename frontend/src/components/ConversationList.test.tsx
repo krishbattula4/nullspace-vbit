@@ -693,4 +693,42 @@ describe("ConversationList", () => {
     expect(screen.getByText("You: Photo")).toBeInTheDocument();
     expect(screen.getByText("Not sent: Photo")).toBeInTheDocument();
   });
+
+  it("P6.8: renders Voice message previews for peer, own sending/sent, and own failed voice messages", () => {
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: "c-peer-voice",
+            peer: { user_id: "u-v1", username: "v1", display_name: "Vera", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:00:00.000000Z",
+            unreadCount: 1,
+            lastMessagePreview: { kind: "voice", text: "", isOwn: false, createdAt: "2026-12-10T10:00:00.000000Z" },
+          },
+          {
+            id: "c-own-voice",
+            peer: { user_id: "u-v2", username: "v2", display_name: "Victor", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:01:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: { kind: "voice", text: "", isOwn: true, isFailed: false, createdAt: "2026-12-10T10:01:00.000000Z" },
+          },
+          {
+            id: "c-fail-voice",
+            peer: { user_id: "u-v3", username: "v3", display_name: "Vance", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:02:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: { kind: "voice", text: "", isOwn: true, isFailed: true, createdAt: "2026-12-10T10:02:00.000000Z" },
+          },
+        ],
+      }),
+    );
+    renderList();
+
+    expect(screen.getByText("Voice message")).toHaveClass("conv-item-preview-unread");
+    expect(screen.getByText("You: Voice message")).toBeInTheDocument();
+    expect(screen.getByText("Not sent: Voice message")).toBeInTheDocument();
+  });
 });

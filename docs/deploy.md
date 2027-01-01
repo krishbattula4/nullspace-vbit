@@ -86,15 +86,15 @@ Rate-limit counts/windows (`RATE_LIMIT_*`) are also configurable via env vars; s
 > `frontend/vercel.json` ships with `connect-src 'self' https: wss:` as a temporary placeholder so no real backend URL is committed to git.
 > **Before sharing the app link with users**, replace `https: wss:` in `frontend/vercel.json`'s `Content-Security-Policy` header (or in your deployment fork/override) with your exact backend origins:
 > ```text
-> default-src 'self'; connect-src 'self' https://<your-backend-domain> wss://<your-backend-domain>; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'
+> default-src 'self'; connect-src 'self' https://<your-backend-domain> wss://<your-backend-domain>; img-src 'self' blob: data:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'
 > ```
 > Redeploy Vercel after updating the CSP and after changing any `VITE_*` variable (Vite bakes them into the bundle at build time).
 
 ## 4. Security Header Notes
 
 - `script-src 'self'` stays strict because the pre-paint theme script is served from `frontend/public/theme-init.js` rather than inline in `index.html`.
-- `img-src 'self' blob: data:` allows invite QR codes and safety-number QR codes rendered as `data:` URLs plus decrypted media `blob:` URLs.
-- `Permissions-Policy: camera=(self), microphone=(), geolocation=()` is used on the frontend so `QrScanner.tsx` can scan safety-number QR codes on the app's own origin; the backend API keeps `camera=()`.
+- `img-src 'self' blob: data:` allows invite QR codes and safety-number QR codes rendered as `data:` URLs plus decrypted media `blob:` URLs; `media-src 'self' blob:` allows decrypted voice message playback from `blob:` URLs.
+- `Permissions-Policy: camera=(self), microphone=(self), geolocation=()` is used on the frontend so `QrScanner.tsx` can scan safety-number QR codes and `voiceRecorder.ts` can record encrypted voice messages on the app's own origin; the backend API keeps `camera=(), microphone=()`.
 
 ## 5. Post-Deploy Smoke Checks
 

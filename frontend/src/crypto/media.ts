@@ -8,14 +8,39 @@
  */
 
 export const MAX_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MiB
-export const ALLOWED_MEDIA_TYPES = [
+export const MAX_AUDIO_DURATION_MS = 61_000;
+
+export const ALLOWED_IMAGE_TYPES = [
   "image/png",
   "image/jpeg",
   "image/gif",
   "image/webp",
 ] as const;
 
-export type AllowedMediaType = (typeof ALLOWED_MEDIA_TYPES)[number];
+export const ALLOWED_MEDIA_TYPES = ALLOWED_IMAGE_TYPES;
+
+export const ALLOWED_AUDIO_TYPES = [
+  "audio/mp4",
+  "audio/webm",
+  "audio/ogg",
+] as const;
+
+export type AllowedMediaType = (typeof ALLOWED_IMAGE_TYPES)[number];
+export type AllowedImageType = AllowedMediaType;
+export type AllowedAudioType = (typeof ALLOWED_AUDIO_TYPES)[number];
+export type AllowedAnyMediaType = AllowedImageType | AllowedAudioType;
+
+export function normalizeMediaMime(raw: string): string {
+  return raw.split(";", 1)[0].trim().toLowerCase();
+}
+
+export function isAllowedImageMime(mime: string): mime is AllowedImageType {
+  return (ALLOWED_IMAGE_TYPES as readonly string[]).includes(mime);
+}
+
+export function isAllowedAudioMime(mime: string): mime is AllowedAudioType {
+  return (ALLOWED_AUDIO_TYPES as readonly string[]).includes(mime);
+}
 
 export interface EncryptedMedia {
   ciphertext: Uint8Array;
@@ -26,7 +51,7 @@ export interface EncryptedMedia {
   size: number; /* plaintext bytes */
 }
 
-export interface MediaPayload {
+export interface ImagePayload {
   type: "IMAGE";
   media_id: string;
   key: string;
@@ -35,6 +60,19 @@ export interface MediaPayload {
   mime: string;
   size: number;
 }
+
+export interface AudioPayload {
+  type: "AUDIO";
+  media_id: string;
+  key: string;
+  iv: string;
+  sha256: string;
+  mime: string;
+  size: number;
+  duration_ms: number;
+}
+
+export type MediaPayload = ImagePayload | AudioPayload;
 
 export class MediaTooLargeError extends Error {
   constructor(message = "Media too large") {
@@ -213,6 +251,42 @@ function checkMagicBytes(bytes: Uint8Array, mime: string): void {
         "Declared MIME is image/webp but magic bytes do not match WebP (RIFF....WEBP)",
       );
     }
+  } else if (mime === "audio/mp4") {
+    if (
+      bytes.byteLength < 8 ||
+      bytes[4] !== 0x66 || // 'f'
+      bytes[5] !== 0x74 || // 't'
+      bytes[6] !== 0x79 || // 'y'
+      bytes[7] !== 0x70 // 'p'
+    ) {
+      throw new MediaTypeError(
+        "Declared MIME is audio/mp4 but magic bytes do not match MP4 (ftyp at byte 4)",
+      );
+    }
+  } else if (mime === "audio/webm") {
+    if (
+      bytes.byteLength < 4 ||
+      bytes[0] !== 0x1a ||
+      bytes[1] !== 0x45 ||
+      bytes[2] !== 0xdf ||
+      bytes[3] !== 0xa3
+    ) {
+      throw new MediaTypeError(
+        "Declared MIME is audio/webm but magic bytes do not match WebM (1A 45 DF A3)",
+      );
+    }
+  } else if (mime === "audio/ogg") {
+    if (
+      bytes.byteLength < 4 ||
+      bytes[0] !== 0x4f || // 'O'
+      bytes[1] !== 0x67 || // 'g'
+      bytes[2] !== 0x67 || // 'g'
+      bytes[3] !== 0x53 // 'S'
+    ) {
+      throw new MediaTypeError(
+        "Declared MIME is audio/ogg but magic bytes do not match Ogg (OggS)",
+      );
+    }
   } else {
     throw new MediaTypeError(`Disallowed media type: ${mime}`);
   }
@@ -221,12 +295,14 @@ function checkMagicBytes(bytes: Uint8Array, mime: string): void {
 /**
  * Encrypts media bytes client-side using WebCrypto AES-GCM (256-bit key, 96-bit IV).
  * Generates fresh random key and IV for every call.
+ * Strips codec parameters (e.g. `;codecs=opus`) and stores the base MIME type.
  */
 export async function encryptMedia(
   data: Uint8Array | ArrayBuffer,
   mime: string,
 ): Promise<EncryptedMedia> {
-  if (!(ALLOWED_MEDIA_TYPES as readonly string[]).includes(mime)) {
+  const baseMime = normalizeMediaMime(mime);
+  if (!isAllowedImageMime(baseMime) && !isAllowedAudioMime(baseMime)) {
     throw new MediaTypeError(`Disallowed media type: ${mime}`);
   }
 
@@ -244,7 +320,7 @@ export async function encryptMedia(
     );
   }
 
-  checkMagicBytes(bytes, mime);
+  checkMagicBytes(bytes, baseMime);
 
   // Fresh random 256-bit AES-GCM key and fresh random 96-bit IV for every call
   const keyBytes = crypto.getRandomValues(new Uint8Array(32));
@@ -274,7 +350,7 @@ export async function encryptMedia(
     key: toBase64(keyBytes),
     iv: toBase64(ivBytes),
     sha256,
-    mime,
+    mime: baseMime,
     size: bytes.byteLength,
   };
 }
@@ -399,47 +475,107 @@ export async function uploadMedia(args: {
 }
 
 /**
- * Builds the MediaPayload to be placed inside the Signal-encrypted message envelope.
+ * Builds the MediaPayload (IMAGE or AUDIO) to be placed inside the Signal-encrypted message envelope.
  */
 export function buildMediaPayload(
   enc: EncryptedMedia,
   mediaId: string,
+): ImagePayload;
+export function buildMediaPayload(
+  enc: EncryptedMedia,
+  mediaId: string,
+  options: { durationMs: number },
+): AudioPayload;
+export function buildMediaPayload(
+  enc: EncryptedMedia,
+  mediaId: string,
+  options?: { durationMs: number },
 ): MediaPayload {
   if (typeof mediaId !== "string" || !UUID_REGEX.test(mediaId)) {
     throw new Error(
       `Invalid media_id: must be a canonical lowercase UUID, got "${mediaId}"`,
     );
   }
-  return {
-    type: "IMAGE",
-    media_id: mediaId,
-    key: enc.key,
-    iv: enc.iv,
-    sha256: enc.sha256,
-    mime: enc.mime,
-    size: enc.size,
-  };
+  const baseMime = normalizeMediaMime(enc.mime);
+  if (isAllowedAudioMime(baseMime)) {
+    const durationMs = options?.durationMs;
+    if (
+      typeof durationMs !== "number" ||
+      !Number.isInteger(durationMs) ||
+      durationMs < 1 ||
+      durationMs > MAX_AUDIO_DURATION_MS
+    ) {
+      throw new MediaTypeError(
+        `AUDIO payload duration_ms must be an integer between 1 and ${MAX_AUDIO_DURATION_MS}`,
+      );
+    }
+    return {
+      type: "AUDIO",
+      media_id: mediaId,
+      key: enc.key,
+      iv: enc.iv,
+      sha256: enc.sha256,
+      mime: baseMime,
+      size: enc.size,
+      duration_ms: durationMs,
+    };
+  }
+  if (isAllowedImageMime(baseMime)) {
+    if (options?.durationMs !== undefined) {
+      throw new MediaTypeError("IMAGE payload must not include duration_ms");
+    }
+    return {
+      type: "IMAGE",
+      media_id: mediaId,
+      key: enc.key,
+      iv: enc.iv,
+      sha256: enc.sha256,
+      mime: baseMime,
+      size: enc.size,
+    };
+  }
+  throw new MediaTypeError(`Disallowed media type: ${enc.mime}`);
 }
 
 /**
- * Parses and strictly validates a media payload from an untrusted source.
- * Rejects wrong type, invalid key/iv lengths, uppercase/invalid hashes,
- * non-canonical UUIDs, disallowed mime types, extra fields, or non-objects.
+ * Parses and strictly validates an IMAGE (7 fields) or AUDIO (8 fields) media payload from an untrusted source.
+ * Rejects wrong type, swapped image/audio mime types, bad duration_ms, invalid key/iv lengths,
+ * uppercase/invalid hashes, non-canonical UUIDs, extra fields, or non-objects.
  */
 export function parseMediaPayload(value: unknown): MediaPayload {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("Media payload must be a non-null object");
   }
 
-  const ALLOWED_KEYS = new Set([
-    "type",
-    "media_id",
-    "key",
-    "iv",
-    "sha256",
-    "mime",
-    "size",
-  ]);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- validating untrusted input fields
+  const obj = value as Record<string, any>;
+
+  const isImage = obj.type === "IMAGE";
+  const isAudio = obj.type === "AUDIO";
+  if (!isImage && !isAudio) {
+    throw new Error(`Media payload type must be "IMAGE" or "AUDIO", got "${String(obj.type)}"`);
+  }
+
+  const ALLOWED_KEYS = isAudio
+    ? new Set([
+        "type",
+        "media_id",
+        "key",
+        "iv",
+        "sha256",
+        "mime",
+        "size",
+        "duration_ms",
+      ])
+    : new Set([
+        "type",
+        "media_id",
+        "key",
+        "iv",
+        "sha256",
+        "mime",
+        "size",
+      ]);
 
   const actualKeys = Object.keys(value);
   if (actualKeys.length !== ALLOWED_KEYS.size) {
@@ -452,13 +588,6 @@ export function parseMediaPayload(value: unknown): MediaPayload {
     if (!ALLOWED_KEYS.has(k)) {
       throw new Error(`Media payload contains unknown extra field: ${k}`);
     }
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- validating untrusted input fields
-  const obj = value as Record<string, any>;
-
-  if (obj.type !== "IMAGE") {
-    throw new Error(`Media payload type must be "IMAGE", got "${String(obj.type)}"`);
   }
 
   if (typeof obj.media_id !== "string" || !UUID_REGEX.test(obj.media_id)) {
@@ -503,11 +632,14 @@ export function parseMediaPayload(value: unknown): MediaPayload {
     );
   }
 
-  if (
-    typeof obj.mime !== "string" ||
-    !(ALLOWED_MEDIA_TYPES as readonly string[]).includes(obj.mime)
-  ) {
+  if (typeof obj.mime !== "string") {
     throw new Error(`Media payload mime "${String(obj.mime)}" is not allowed`);
+  }
+  if (isImage && !isAllowedImageMime(obj.mime)) {
+    throw new Error(`IMAGE payload mime "${obj.mime}" is not allowed`);
+  }
+  if (isAudio && !isAllowedAudioMime(obj.mime)) {
+    throw new Error(`AUDIO payload mime "${obj.mime}" is not allowed`);
   }
 
   if (
@@ -519,6 +651,29 @@ export function parseMediaPayload(value: unknown): MediaPayload {
     throw new Error(
       `Media payload size must be an integer between 1 and ${MAX_MEDIA_BYTES}`,
     );
+  }
+
+  if (isAudio) {
+    if (
+      typeof obj.duration_ms !== "number" ||
+      !Number.isInteger(obj.duration_ms) ||
+      obj.duration_ms < 1 ||
+      obj.duration_ms > MAX_AUDIO_DURATION_MS
+    ) {
+      throw new Error(
+        `AUDIO payload duration_ms must be an integer between 1 and ${MAX_AUDIO_DURATION_MS}`,
+      );
+    }
+    return {
+      type: "AUDIO",
+      media_id: obj.media_id,
+      key: obj.key,
+      iv: obj.iv,
+      sha256: obj.sha256,
+      mime: obj.mime,
+      size: obj.size,
+      duration_ms: obj.duration_ms,
+    };
   }
 
   return {
@@ -566,6 +721,8 @@ export async function downloadMedia(args: {
     );
   }
 
+  const noun = payload.type === "AUDIO" ? "Voice message" : "Image";
+
   if (!res.ok) {
     if (res.body && typeof res.body.cancel === "function") {
       try {
@@ -575,10 +732,14 @@ export async function downloadMedia(args: {
       }
     }
     if (res.status === 404) {
-      throw new MediaDownloadError("Image no longer available.", "not_found", 404);
+      throw new MediaDownloadError(`${noun} no longer available.`, "not_found", 404);
     }
     if (res.status === 403) {
-      throw new MediaDownloadError("You don't have access to this image.", "forbidden", 403);
+      throw new MediaDownloadError(
+        `You don't have access to this ${noun.toLowerCase()}.`,
+        "forbidden",
+        403,
+      );
     }
     if (res.status === 429) {
       throw new MediaDownloadError(
@@ -607,7 +768,7 @@ export async function downloadMedia(args: {
         }
       }
       throw new MediaDownloadError(
-        "Image failed its integrity check (unexpected size).",
+        `${noun} failed its integrity check (unexpected size).`,
         "size_mismatch",
         res.status,
       );
@@ -631,16 +792,23 @@ export async function downloadMedia(args: {
   const ciphertext = new Uint8Array(buffer);
   if (ciphertext.byteLength !== expectedCiphertextSize) {
     throw new MediaDownloadError(
-      "Image failed its integrity check (unexpected size).",
+      `${noun} failed its integrity check (unexpected size).`,
       "size_mismatch",
       res.status,
     );
   }
 
-  return decryptMedia({
+  const plaintext = await decryptMedia({
     ciphertext,
     key: payload.key,
     iv: payload.iv,
     sha256: payload.sha256,
   });
+
+  // Correction #5: verify magic bytes after decrypting for AUDIO only (leave IMAGE untouched).
+  if (payload.type === "AUDIO") {
+    checkMagicBytes(plaintext, payload.mime);
+  }
+
+  return plaintext;
 }
