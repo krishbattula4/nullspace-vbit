@@ -49,7 +49,7 @@ Status column: **Done** means merged to main, **Planned** means a task on the pl
 
 ## 4. Edit, delete and retract are a rule, not a cryptographic guarantee
 
-- **Delete before read** erases the ciphertext of every version on the server and leaves a tombstone. The recipient has not yet opened the message, so nothing readable remains with the server. This is the only case where deletion is enforced by the server.
+- **Delete before read** erases the ciphertext of every version in the live database rows and leaves a tombstone. The recipient has not yet opened the message, so nothing readable remains in the live database. This is the only case where deletion is enforced by the server. It does **not** erase old database backups or any copy a modified client already kept.
 - **Retract after read** keeps the ciphertext, and both users can open it. The message is marked withdrawn, not erased. This is deliberate: what has been read cannot be silently removed.
 - Nothing stops a recipient from copying or photographing a message before it is deleted. The system makes silent removal after reading impossible, not secrecy after reading.
 - Only the sender may edit, delete or retract, enforced on the server (P5.6). Every edit appends a new version; earlier versions are never overwritten.

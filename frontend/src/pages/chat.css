@@ -516,11 +516,16 @@
   border: 1px solid var(--error-border);
 }
 
-.timeline-bubble-undisplayable {
+.timeline-bubble-undisplayable,
+.timeline-bubble-deleted {
   font-style: italic;
   color: var(--muted);
   background: var(--surface);
   border: 1px dashed var(--border);
+}
+
+.timeline-bubble-deleted {
+  font-size: 0.9rem;
 }
 
 .timeline-meta {

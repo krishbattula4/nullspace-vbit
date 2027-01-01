@@ -1210,4 +1210,62 @@ describe("MessageStore (TASK P3.7: local message store)", () => {
     expect((await store.getVersions(msg1)).map((v) => v.versionNo)).toEqual([1, 2]);
     expect((await store.getMessage(msg1))?.currentVersion).toBe(2);
   });
+
+  it("P5.4: markDeleted atomically removes pendingEdits in the same transaction", async () => {
+    const store = createStore("p54-del");
+    const convId = "c-p54-del";
+    const msgId = "m-p54-del";
+    const otherMsgId = "m-p54-other";
+
+    await store.putMessage({
+      id: msgId,
+      conversationId: convId,
+      senderId: "u-alice",
+      createdAt: "2026-12-02T10:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: msgId,
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "original" }),
+      action: "CREATE",
+      createdAt: "2026-12-02T10:00:00.000Z",
+    });
+    await store.savePendingEdit({
+      messageId: msgId,
+      conversationId: convId,
+      sentBody: "PENDING_EDIT_BODY==",
+      newText: "secret unsaved edit",
+      plaintext: JSON.stringify({ type: "TEXT", text: "secret unsaved edit" }),
+      sentAt: "2026-12-02T10:01:00.000Z",
+    });
+    // Another message's pending edit must be untouched
+    await store.putMessage({
+      id: otherMsgId,
+      conversationId: convId,
+      senderId: "u-alice",
+      createdAt: "2026-12-02T10:00:30.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.savePendingEdit({
+      messageId: otherMsgId,
+      conversationId: convId,
+      sentBody: "OTHER_EDIT_BODY==",
+      newText: "keep me",
+      plaintext: JSON.stringify({ type: "TEXT", text: "keep me" }),
+      sentAt: "2026-12-02T10:01:30.000Z",
+    });
+
+    await store.markDeleted(msgId, { at: "2026-12-02T10:02:00.000Z" });
+
+    expect(await store.getPendingEdit(msgId)).toBeUndefined();
+    const versionsAfterDelete = await store.getVersions(msgId);
+    expect(versionsAfterDelete.length).toBeGreaterThan(0);
+    expect(versionsAfterDelete.every((v) => v.plaintext === "")).toBe(true);
+    const deleted = await store.getMessage(msgId);
+    expect(deleted?.deletedAt).toBe("2026-12-02T10:02:00.000Z");
+    expect(await store.getPendingEdit(otherMsgId)).toBeDefined();
+  });
 });

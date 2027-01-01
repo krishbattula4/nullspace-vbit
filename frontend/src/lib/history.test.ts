@@ -211,5 +211,17 @@ describe("history.ts parser and normalizer", () => {
       const badItem = { ...validMessage, status: "INVALID_STATUS" };
       expect(() => parseHistoryPage([validMessage, badItem])).toThrow(HistoryParseError);
     });
+
+    it("accepts READ status returned by the server for read messages", () => {
+      const readItem = {
+        ...validMessage,
+        status: "READ",
+        delivered_at: "2026-11-19T10:05:10Z",
+        read_at: "2026-11-19T10:05:20Z",
+      };
+      const parsed = parseHistoryPage([readItem]);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].status).toBe("READ");
+    });
   });
 });

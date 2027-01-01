@@ -23,6 +23,7 @@ from app.ws.envelope import (
 )
 from app.ws.registry import registry
 from app.ws.router import (
+    handle_delete_frame,
     handle_delivered_frame,
     handle_edit_frame,
     handle_message_frame,
@@ -241,7 +242,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         frame = parse_client_frame(raw_text)
                     except EnvelopeError as err:
                         correlated_message_id: str | None = None
-                        if msg_type in ("EDIT", "DELIVERED", "READ"):
+                        if msg_type in ("EDIT", "DELETE", "DELIVERED", "READ"):
                             raw_message_id = payload.get("message_id")
                             if raw_message_id is not None:
                                 try:
@@ -259,6 +260,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         await handle_message_frame(user.user_id, websocket, frame)
                     elif frame.type == "EDIT":
                         await handle_edit_frame(user.user_id, websocket, frame)
+                    elif frame.type == "DELETE":
+                        await handle_delete_frame(user.user_id, websocket, frame)
                     elif frame.type == "DELIVERED":
                         await handle_delivered_frame(user.user_id, websocket, frame)
                     elif frame.type == "READ":

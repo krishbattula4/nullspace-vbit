@@ -11,7 +11,7 @@ import { VerificationStore } from "../crypto/verification";
 import { API_URL } from "../lib/api";
 import { clearUserSessionStorage, getDraftStorageKey, getUnreadStorageKey } from "../lib/draftStore";
 import type { ServerHistoryMessage } from "../lib/history";
-import type { ClientFrame, ClientMessageFrame } from "../lib/protocol";
+import type { ClientFrame, ClientMessageFrame, ServerFrame } from "../lib/protocol";
 import { MessageStore } from "../store/messageStore";
 import { FakeKeyServer } from "../test/fakeKeyServer";
 import { monotonicIso } from "../test/monotonicClock";
@@ -4119,4 +4119,522 @@ describe("createEncryptedTransport", () => {
     expect(acceptSpy).not.toHaveBeenCalled();
     expect(sentFrames.filter((f) => f.type === "EDIT")).toHaveLength(0);
   });
+
+describe("P5.4 delete before read (unread badge, pending edits, disconnect)", () => {
+  it("decrements unread badge for 1 of 2 unread, ignores duplicate DELETE, respects active chat, lastReadAt, and never goes below 0", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    api.listConversations.mockResolvedValue([
+      makeConversation(CONV_1, bobId, "bob"),
+      makeConversation(CONV_2, bobId, "bob"),
+    ]);
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date("2026-12-10T10:06:00.000Z"),
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(2);
+    });
+
+    // Two live unread messages in unopened CONV_2 -> unreadCount = 2
+    const m1 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Unread 1", {
+      id: MSG_1,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T10:01:00.000000Z",
+    });
+    const m2 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Unread 2", {
+      id: MSG_2,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T10:02:00.000000Z",
+    });
+    for (const [id, enc] of [
+      [MSG_1, m1],
+      [MSG_2, m2],
+    ] as const) {
+      transport.handleServerFrame({
+        v: 1,
+        type: "MESSAGE",
+        message_id: id,
+        conversation_id: CONV_2,
+        sender_id: bobId,
+        version_no: 1,
+        ctype: enc.ctype,
+        body: enc.frameBody,
+        created_at: enc.historyItem.createdAt,
+      });
+    }
+    await vi.waitFor(() => {
+      expect(
+        transport.getSnapshot().conversations.find((c) => c.id === CONV_2)?.unreadCount,
+      ).toBe(2);
+    });
+
+    // Delete first unread message -> badge 2 -> 1
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_1,
+      at: "2026-12-10T10:03:00.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(
+        transport.getSnapshot().conversations.find((c) => c.id === CONV_2)?.unreadCount,
+      ).toBe(1);
+    });
+
+    // Duplicate DELETE for MSG_1 -> MUST NOT decrement again (stays 1)
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_1,
+      at: "2026-12-10T10:03:00.000000Z",
+    });
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      transport.getSnapshot().conversations.find((c) => c.id === CONV_2)?.unreadCount,
+    ).toBe(1);
+
+    // Delete MSG_2 -> badge 1 -> 0
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_2,
+      at: "2026-12-10T10:03:30.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(
+        transport.getSnapshot().conversations.find((c) => c.id === CONV_2)?.unreadCount,
+      ).toBe(0);
+    });
+
+    // Deleting an already-0 unread message (MSG_3 in CONV_2) never goes below 0
+    const MSG_ZERO = "88888888-8888-4888-8888-888888888888";
+    await session.messageStore.putMessage({
+      id: MSG_ZERO,
+      conversationId: CONV_2,
+      senderId: bobId,
+      createdAt: "2026-12-10T10:04:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_ZERO,
+      at: "2026-12-10T10:04:30.000000Z",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      transport.getSnapshot().conversations.find((c) => c.id === CONV_2)?.unreadCount,
+    ).toBe(0);
+
+    // Open CONV_1 (active chat), receive a message and delete it -> unread stays 0
+    transport.setActiveConversation(CONV_1);
+    const MSG_4 = "44444444-4444-4444-8444-444444444444";
+    const m4 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Active chat msg", {
+      id: MSG_4,
+      conversationId: CONV_1,
+      createdAt: "2026-12-10T10:05:00.000000Z",
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_4,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: m4.ctype,
+      body: m4.frameBody,
+      created_at: m4.historyItem.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages.some((m) => m.id === MSG_4)).toBe(
+        true,
+      );
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_4,
+      at: "2026-12-10T10:05:10.000000Z",
+    });
+    await vi.waitFor(() => {
+      expect(
+        transport.getSnapshot().timelines[CONV_1]?.messages.find((m) => m.id === MSG_4)?.isDeleted,
+      ).toBe(true);
+    });
+    expect(
+      transport.getSnapshot().conversations.find((c) => c.id === CONV_1)?.unreadCount,
+    ).toBe(0);
+
+    // Message older than lastReadAt must NOT decrement unread badge for a newer unread message
+    transport.setActiveConversation(null);
+    const MSG_OLD = "99999999-9999-4999-8999-999999999999";
+    const MSG_NEW = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await session.messageStore.putMessage({
+      id: MSG_OLD,
+      conversationId: CONV_1,
+      senderId: bobId,
+      createdAt: "2026-12-10T09:00:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    const mNew = await encryptFromPeer(bob.sessions, bobId, aliceId, "Newer unread", {
+      id: MSG_NEW,
+      conversationId: CONV_1,
+      createdAt: "2026-12-10T10:10:00.000000Z",
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: MSG_NEW,
+      conversation_id: CONV_1,
+      sender_id: bobId,
+      version_no: 1,
+      ctype: mNew.ctype,
+      body: mNew.frameBody,
+      created_at: mNew.historyItem.createdAt,
+    });
+    await vi.waitFor(() => {
+      expect(
+        transport.getSnapshot().conversations.find((c) => c.id === CONV_1)?.unreadCount,
+      ).toBe(1);
+    });
+    // Deleting MSG_OLD (older than lastReadAt) must keep unreadCount at 1
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_OLD,
+      at: "2026-12-10T10:10:30.000000Z",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      transport.getSnapshot().conversations.find((c) => c.id === CONV_1)?.unreadCount,
+    ).toBe(1);
+
+    transport.dispose();
+    session.close();
+  });
+
+  it("decrements unread badge independently across two tabs sharing IndexedDB (does not rely on deletedAt)", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    api.listConversations.mockResolvedValue([makeConversation(CONV_2, bobId, "bob")]);
+
+    const tabA = createSessionAndTransport({ userId: aliceId, api, sendFrame: () => {} });
+    const tabB = createSessionAndTransport({ userId: aliceId, api, sendFrame: () => {} });
+    await tabA.session.publishKeys();
+    tabA.transport.handleConnectionStatus("authenticated");
+    tabB.transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().conversations).toHaveLength(1);
+      expect(tabB.transport.getSnapshot().conversations).toHaveLength(1);
+    });
+
+    const m1 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Shared unread 1", {
+      id: MSG_1,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T11:01:00.000000Z",
+    });
+    const m2 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Shared unread 2", {
+      id: MSG_2,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T11:02:00.000000Z",
+    });
+    for (const [id, enc] of [
+      [MSG_1, m1],
+      [MSG_2, m2],
+    ] as const) {
+      const frame: ServerFrame = {
+        v: 1,
+        type: "MESSAGE",
+        message_id: id,
+        conversation_id: CONV_2,
+        sender_id: bobId,
+        version_no: 1,
+        ctype: enc.ctype,
+        body: enc.frameBody,
+        created_at: enc.historyItem.createdAt,
+      };
+      tabA.transport.handleServerFrame(frame);
+      tabB.transport.handleServerFrame(frame);
+    }
+    await vi.waitFor(() => {
+      expect(tabA.transport.getSnapshot().conversations[0]?.unreadCount).toBe(2);
+      expect(tabB.transport.getSnapshot().conversations[0]?.unreadCount).toBe(2);
+    });
+
+    // Tab A processes DELETE first and writes deletedAt to the shared IndexedDB
+    const delFrame: ServerFrame = {
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_1,
+      at: "2026-12-10T11:03:00.000000Z",
+    };
+    tabA.transport.handleServerFrame(delFrame);
+    await vi.waitFor(async () => {
+      expect(tabA.transport.getSnapshot().conversations[0]?.unreadCount).toBe(1);
+      expect((await tabB.session.messageStore.getMessage(MSG_1))?.deletedAt).toBe(
+        "2026-12-10T11:03:00.000000Z",
+      );
+    });
+
+    // Now Tab B processes the same DELETE frame AFTER deletedAt is already in IndexedDB
+    tabB.transport.handleServerFrame(delFrame);
+    await vi.waitFor(() => {
+      expect(tabB.transport.getSnapshot().conversations[0]?.unreadCount).toBe(1);
+    });
+
+    tabA.transport.dispose();
+    tabB.transport.dispose();
+    tabA.session.close();
+    tabB.session.close();
+  });
+
+  it("lowers waiting unreadDelta when a deleted message belongs to a conversation not in the list yet", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob = await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+
+    let resolveConvs!: (items: ConversationApiRecord[]) => void;
+    api.listConversations.mockImplementation(
+      () =>
+        new Promise<ConversationApiRecord[]>((resolve) => {
+          resolveConvs = resolve;
+        }),
+    );
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date("2026-12-10T10:06:00.000Z"),
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+
+    // Conversation list has NOT arrived yet; two live messages arrive in CONV_2
+    const m1 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Early 1", {
+      id: MSG_1,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T12:01:00.000000Z",
+    });
+    const m2 = await encryptFromPeer(bob.sessions, bobId, aliceId, "Early 2", {
+      id: MSG_2,
+      conversationId: CONV_2,
+      createdAt: "2026-12-10T12:02:00.000000Z",
+    });
+    for (const [id, enc] of [
+      [MSG_1, m1],
+      [MSG_2, m2],
+    ] as const) {
+      transport.handleServerFrame({
+        v: 1,
+        type: "MESSAGE",
+        message_id: id,
+        conversation_id: CONV_2,
+        sender_id: bobId,
+        version_no: 1,
+        ctype: enc.ctype,
+        body: enc.frameBody,
+        created_at: enc.historyItem.createdAt,
+      });
+    }
+    await vi.waitFor(async () => {
+      expect(await session.messageStore.getMessage(MSG_2)).toBeDefined();
+    });
+
+    // Delete MSG_1 before conversation list resolves -> unreadDelta lowers from 2 to 1
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_1,
+      at: "2026-12-10T12:02:30.000000Z",
+    });
+    await vi.waitFor(async () => {
+      expect((await session.messageStore.getMessage(MSG_1))?.deletedAt).toBe(
+        "2026-12-10T12:02:30.000000Z",
+      );
+    });
+
+    // Now resolve the conversation list with unreadCount = 0 -> applied unreadDelta should be 1
+    resolveConvs([makeConversation(CONV_2, bobId, "bob", "Bob", "2026-12-10T12:00:00.000Z", 0)]);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().conversations).toHaveLength(1);
+    });
+    expect(transport.getSnapshot().conversations[0]?.unreadCount).toBe(1);
+
+    transport.dispose();
+    session.close();
+  });
+
+  it("stops pending edit confirmation quietly with no error or Try again when DELETE arrives or another tab deleted it", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date("2026-12-10T10:06:00.000Z"),
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    await session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T13:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "orig" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T13:00:00.000Z",
+    });
+    await session.messageStore.savePendingEdit({
+      messageId: MSG_1,
+      conversationId: CONV_1,
+      sentBody: "PENDING_BODY==",
+      newText: "edited text",
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "edited text" }),
+      sentAt: "2026-12-10T13:00:05.000Z",
+    });
+
+    // Server history reports DELETE when check runs
+    api.fetchMessages.mockResolvedValue([
+      {
+        id: MSG_1,
+        conversationId: CONV_1,
+        senderId: aliceId,
+        clientMsgId: null,
+        status: "SENT",
+        currentVersion: 2,
+        createdAt: "2026-12-10T13:00:00.000Z",
+        deliveredAt: null,
+        readAt: null,
+        versions: [
+          {
+            id: crypto.randomUUID(),
+            messageId: MSG_1,
+            versionNo: 2,
+            action: "DELETE",
+            ctype: 1,
+            ciphertext: "",
+            actorId: aliceId,
+            createdAt: "2026-12-10T13:00:06.000Z",
+            erasedAt: "2026-12-10T13:00:06.000Z",
+          },
+        ],
+      },
+    ]);
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(async () => {
+      expect(await session.messageStore.getPendingEdit(MSG_1)).toBeUndefined();
+      expect((await session.messageStore.getMessage(MSG_1))?.deletedAt).toBeTruthy();
+    });
+    expect(transport.getSnapshot().editErrors?.[MSG_1]).toBeUndefined();
+
+    // Also verify a direct DELETE frame clears pendingEdits and sets no editError
+    await session.messageStore.putMessage({
+      id: MSG_2,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T13:01:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.savePendingEdit({
+      messageId: MSG_2,
+      conversationId: CONV_1,
+      sentBody: "PENDING_BODY_2==",
+      newText: "edited text 2",
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "edited text 2" }),
+      sentAt: "2026-12-10T13:01:05.000Z",
+    });
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: MSG_2,
+      at: "2026-12-10T13:01:06.000Z",
+    });
+    await vi.waitFor(async () => {
+      expect(await session.messageStore.getPendingEdit(MSG_2)).toBeUndefined();
+    });
+    expect(transport.getSnapshot().editErrors?.[MSG_2]).toBeUndefined();
+
+    transport.dispose();
+    session.close();
+  });
+
+  it("releases pendingDeleteOrRetract on disconnect so edit is never stuck", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date("2026-12-10T10:06:00.000Z"),
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    await session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T14:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "orig" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T14:00:00.000Z",
+    });
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+
+    await session.messenger.sendDelete(bobId, MSG_1);
+    expect(await session.messenger.canEdit(MSG_1)).toMatchObject({
+      allowed: false,
+      reason: "delete_pending",
+    });
+
+    // Disconnect releases pendingDeleteOrRetract
+    transport.handleConnectionStatus("disconnected");
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().connectionStatus).toBe("authenticated");
+    });
+    expect(await session.messenger.canEdit(MSG_1)).toEqual({ allowed: true });
+
+    transport.dispose();
+    session.close();
+  });
+});
 });

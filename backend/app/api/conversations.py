@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +21,7 @@ from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.conversation import Conversation
 from app.models.message import Message
-from app.models.message_version import MessageVersion
+from app.models.message_version import MessageVersion, VersionAction
 from app.models.user import User
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
@@ -62,6 +62,19 @@ def _build_conversation_response(
     )
 
 
+def _message_not_deleted_clause():
+    """Correlated NOT EXISTS predicate so edited messages are never double-counted."""
+    return ~exists(
+        select(1).where(
+            MessageVersion.message_id == Message.id,
+            or_(
+                MessageVersion.action == VersionAction.DELETE,
+                MessageVersion.erased_at.is_not(None),
+            ),
+        )
+    )
+
+
 async def _get_conversation_stats(
     conversation_id: uuid.UUID,
     current_user_id: uuid.UUID,
@@ -73,7 +86,9 @@ async def _get_conversation_stats(
             func.count(
                 case(
                     (
-                        (Message.sender_id != current_user_id) & Message.read_at.is_(None),
+                        (Message.sender_id != current_user_id)
+                        & Message.read_at.is_(None)
+                        & _message_not_deleted_clause(),
                         Message.id,
                     ),
                     else_=None,
@@ -172,7 +187,9 @@ async def list_conversations(
             func.count(
                 case(
                     (
-                        (Message.sender_id != current_user_id) & Message.read_at.is_(None),
+                        (Message.sender_id != current_user_id)
+                        & Message.read_at.is_(None)
+                        & _message_not_deleted_clause(),
                         Message.id,
                     ),
                     else_=None,

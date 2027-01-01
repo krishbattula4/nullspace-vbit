@@ -291,8 +291,9 @@ When a received WebSocket data frame violates protocol rules or routing constrai
 | `invalid_frame` | One or more fields failed validation (e.g. non-canonical UUID, invalid ctype, invalid base64, decoded payload > 65536 bytes, non-canonical padding, extra unknown fields). |
 | `conversation_not_found` | The requested conversation does not exist or the authenticated sender is not a participant in the conversation. |
 | `message_not_found` | The target message does not exist or the authenticated caller is not a participant in its conversation. |
-| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit, sender attempting to confirm `DELIVERED` on their own message, or editing a deleted or retracted message). |
-| `rate_limited` | The per-user WebSocket sliding-window rate limit was exceeded (`ws_message` for `MESSAGE`/`EDIT`, or the independent `ws_receipt` bucket for `DELIVERED`). |
+| `forbidden` | The caller is not permitted to perform the message action (e.g. non-sender edit or delete, sender attempting to confirm `DELIVERED`/`READ` on their own message, or editing a deleted/retracted message, or deleting a retracted message). |
+| `already_read` | The sender attempted to `DELETE` a message that has already been read (`read_at` is set or `status` is `READ`). |
+| `rate_limited` | The per-user WebSocket sliding-window rate limit was exceeded (`ws_message` for `MESSAGE`/`EDIT`/`DELETE`, or the independent `ws_receipt` bucket for `DELIVERED`/`READ`). |
 | `internal_error` | Unexpected server error, inconsistent persisted message version state, or concurrent edit retry limit exhausted without committing. |
 
 ### Message Routing and Persistence Flow
@@ -376,7 +377,7 @@ For incoming `READ` frames (`ClientReadFrame`):
    - Authorization always runs before any idempotent no-op.
 4. **Atomic, Idempotent Transition & Timestamp Ordering (Commit-Before-Push)**:
    - Eligible states: `SENT`, `QUEUED`, or `DELIVERED` with `read_at IS NULL`.
-   - For eligible messages, the server locks the `messages` row (`SELECT ... FOR UPDATE` on PostgreSQL; single lock order `messages` before `message_versions`, matching future `DELETE`/`RETRACT`), re-checks eligibility, samples UTC time *after* acquiring the lock, and executes an atomic conditional `UPDATE` setting `status = 'READ'`, `read_at = max(now, delivered_at)` (also guarded via SQL `CASE` without modifying any existing `delivered_at`), and `delivered_at = COALESCE(delivered_at, effective_read_at)` with `RETURNING read_at`.
+   - For eligible messages, the server locks the `messages` row (`SELECT ... FOR UPDATE` on PostgreSQL; single lock order `messages` before `message_versions`, matching `DELETE` and future `RETRACT`), re-checks eligibility, checks for a delete tombstone (rolling back silently and sending nothing if deleted), samples UTC time *after* acquiring the lock, and executes an atomic conditional `UPDATE` setting `status = 'READ'`, `read_at = max(now, delivered_at)` (also guarded via SQL `CASE` without modifying any existing `delivered_at`), and `delivered_at = COALESCE(delivered_at, effective_read_at)` with `RETURNING read_at`.
    - This guarantees `read_at >= delivered_at` even under concurrent `DELIVERED` receipts, populates `delivered_at` only if missing, and never overwrites an existing `delivered_at` or `read_at`.
    - Repeated authorized `READ` frames or rows where `read_at IS NOT NULL` (including historical rows with `read_at` already set) are silent idempotent no-ops: no write, no duplicate notification, no version row, and no data repair.
    - `id`, `conversation_id`, `sender_id`, `client_msg_id`, `created_at`, `current_version`, ciphertext, and all `message_versions` rows remain untouched.
@@ -387,7 +388,7 @@ For incoming `READ` frames (`ClientReadFrame`):
    - Offline senders or failed sender sockets do not undo persisted `READ` state; clients reconcile missed live frames via `GET /conversations/{id}/messages` (which returns `status`, `delivered_at`, and `read_at`).
    - **Ordering & Non-Atomicity**: Database commit and WebSocket delivery are not jointly atomic, and live frame arrival order is not guaranteed (e.g., a `DELIVERED` commit that preceded `READ` may still arrive over the network *after* `READ`). Clients **MUST** apply message status monotonically (`READ` never downgraded by `DELIVERED`, `SENT`, or `QUEUED`).
    - `MESSAGE` ACK normalization continues to return `SENT` for persisted `READ` messages, and early `READ` arriving before the sender's `ACK` is supported.
-   - Future `DELETE` / `RETRACT` handlers must acquire `SELECT ... FROM messages WHERE id = :id FOR UPDATE` before reading `read_at` or modifying `message_versions`.
+   - `DELETE` (P5.4) and future `RETRACT` handlers acquire `SELECT ... FROM messages WHERE id = :id FOR UPDATE` before reading `read_at` or modifying `message_versions`.
 
 ### Message Edit Routing and Persistence Flow
 
@@ -413,12 +414,36 @@ For incoming `EDIT` frames (`ClientEditFrame`):
    - After commit and session closure, the server delivers the constructed `EDIT` frame (`message_id`, `version_no`, `ctype`, `body`, `edited_at`) where `edited_at` equals the committed version's `created_at` timestamp strictly to the recipient via `registry.send_to_user(recipient_id, out_frame)`.
    - **No sender ACK or echo** is sent (matching the client's local-first `sendEdit` contract).
    - If the recipient is offline (`send_to_user` returns `0`), the edit remains persisted in `messages` and `message_versions` and is exposed via `GET /conversations/{id}/messages` during history reconciliation.
-7. **Future `DELETE` / `RETRACT` Serialization Requirements**:
-   - Future server implementations of `DELETE` and `RETRACT` must serialize against concurrent `EDIT` transactions on the same `message_id` by acquiring the parent `messages` row lock (`SELECT ... FOR UPDATE` on `messages`) before reading or modifying `message_versions` (preserving the lock order `messages` before `message_versions`), verifying lifecycle preconditions (`read_at` / absence of prior tombstones) and version invariants, and appending the `DELETE` or `RETRACT` `MessageVersion` with the next monotonic `version_no` (updating `Message.current_version`) in the same transaction.
+7. **`DELETE` / Future `RETRACT` Serialization Requirements**:
+   - `DELETE` (P5.4) and future `RETRACT` serialize against concurrent `EDIT` transactions on the same `message_id` by acquiring the parent `messages` row lock (`SELECT ... FOR UPDATE OF messages`) before reading or modifying `message_versions` (preserving the lock order `messages` before `message_versions`), verifying lifecycle preconditions (`read_at` / absence of prior tombstones) and version invariants, and appending the `DELETE` or `RETRACT` `MessageVersion` with the next monotonic `version_no` (updating `Message.current_version`) in the same transaction.
    - Because `EDIT` flushes `UPDATE messages` before `INSERT message_versions` and recomputes lifecycle state in a fresh `AsyncSession` upon `(message_id, version_no)` conflict, a racing `EDIT` either blocks on `messages` until the `DELETE`/`RETRACT` commits or hits a version uniqueness conflict, rolls back, observes the committed tombstone on retry, and rejects with `forbidden` without writing or pushing.
 8. **Remaining Known Limitations**:
    - **Concurrent Out-of-Order WebSocket Delivery**: Because `EDIT` persistence commits before `registry.send_to_user` runs without holding a cross-request delivery lock, two concurrent edits from the same sender may arrive at a recipient socket out of `version_no` order; clients resolve ordering strictly by `version_no` and `GET /conversations/{id}/messages` history reconciliation.
    - **WebSocket Frame vs Ciphertext Size Limit**: Incoming WebSocket frames are capped at `max_message_bytes = 65536` bytes while `MAX_BODY_BYTES = 65536` validates decoded ciphertext bytes, so base64-encoded ciphertexts near the 64 KiB decoded ceiling exceed the raw JSON WebSocket frame size limit and close with `1009` (`message_too_big`).
+
+### Message Delete Before Read Flow (P5.4)
+
+For incoming `DELETE` frames (`ClientDeleteFrame`):
+
+1. **Client Transmission & Envelope Validation**: The authenticated sender sends `{ v: 1, type: "DELETE", message_id }`. Parsing enforces `v == 1`, canonical lowercase `message_id` UUID, and no extra fields. Malformed `DELETE` frames emit `ERROR` (`invalid_frame`, `missing_version`, or `unsupported_version`), keeping the socket open; valid canonical `message_id` values are echoed in the `ERROR` frame (invalid IDs are never echoed).
+2. **Rate Limiting**: Uses the same per-user `ws_message` sliding-window bucket as `MESSAGE`/`EDIT`, checked before database access. Exceeding the limit returns `ERROR` (`code = "rate_limited"`, `message_id`).
+3. **Row Lock & Shared Ownership Check**: Opens a short-lived `AsyncSession`, locks **only** the `messages` row (`SELECT ... FROM messages JOIN conversations ... WHERE messages.id = :id FOR UPDATE OF messages`) so concurrent inserts into the same conversation never block on the `conversations` row, and checks membership/ownership via the shared `require_sender` helper:
+   - Unknown message or non-participant stranger: `ERROR` (`code = "message_not_found"`, `message_id`) with **no** `detail` field.
+   - Conversation participant who is not the sender: logs once (`action=DELETE`, `user_id`, `message_id` only) and returns `ERROR` (`code = "forbidden"`, `detail = "only the sender may delete"`, `message_id`).
+4. **Separate Version Query & Precondition Order**: Reads all `message_versions` rows in a **separate query** after acquiring the lock (so any edit that just committed is seen) and validates version invariants without silent repair. Checks preconditions in exact order:
+   - **Already deleted** (`action == DELETE` or `erased_at IS NOT NULL`): writes nothing and replays the original `DELETE` frame (with its original `at` timestamp) **only to the requesting socket**.
+   - **Retracted** (`action == RETRACT`): returns `ERROR` (`code = "forbidden"`, `detail = "cannot delete a retracted message"`, `message_id`).
+   - **Read** (`read_at IS NOT NULL` or `status == READ`): returns `ERROR` (`code = "already_read"`, `detail = "cannot delete a read message"`, `message_id`).
+5. **Erasure, Tombstone & Retry (Commit-Before-Push)**:
+   - Sets `ciphertext = b""` and `erased_at = now` on **every** existing `message_versions` row.
+   - Appends one `DELETE` tombstone row (`version_no = next_version`, `ctype = 1`, `ciphertext = b""`, `action = DELETE`, `actor_id = sender_id`, `created_at = now`, `erased_at = now`).
+   - Updates `messages.current_version = next_version`.
+   - Commits and closes the session before any WebSocket push. Retries `(message_id, version_no)` uniqueness conflicts with a fresh `AsyncSession` up to `MAX_EDIT_RETRIES` times (`4` total attempts), ensuring two racing deletes on SQLite leave exactly one tombstone.
+   - Pushes `{ v: 1, type: "DELETE", message_id, at }` to **all** active sockets of **both** the sender and the recipient.
+6. **Races & Queries**:
+   - `READ` checks for a delete tombstone after taking its `FOR UPDATE` lock on `messages`; if `DELETE` won, `READ` writes nothing and sends nothing.
+   - Server `unread_count` queries (`_get_conversation_stats`, `list_conversations`) exclude deleted messages without joining `message_versions` (so edited messages are never counted twice); `last_message_at` is unchanged.
+   - `GET /conversations/{id}/messages` returns `""` ciphertext for erased/deleted versions; `GET /me/audit` reports `0` ciphertext bytes and excludes deleted rows from `ciphertext_sample`.
 
 REST (HTTPS) is used for one-shot operations: `/auth/*`, `/keys/*`, `/conversations/*`, `/media/*`, `/me/audit`.
 
@@ -740,7 +765,7 @@ Message modification and revocation frames are defined in the Nullspace wire pro
   - `RETRACT`: `{ v: 1, type: "RETRACT", message_id: UUID }`
 - **Incoming Server Frames**:
   - `EDIT`: `{ v: 1, type: "EDIT", message_id: UUID, version_no: number, ctype: 1 | 3, body: string, edited_at: ISO }` (pushed to recipient only; sender does not receive an echo)
-  - `DELETE`: `{ v: 1, type: "DELETE", message_id: UUID }` (pushed to both sender and recipient)
+  - `DELETE`: `{ v: 1, type: "DELETE", message_id: UUID, at: ISO-8601 UTC }` (pushed to both sender and recipient)
   - `RETRACT`: `{ v: 1, type: "RETRACT", message_id: UUID }` (pushed to both sender and recipient)
   - `DELIVERED`: `{ v: 1, type: "DELIVERED", message_id: UUID, delivered_at: ISO }`
   - `READ`: `{ v: 1, type: "READ", message_id: UUID, read_at: ISO }`
