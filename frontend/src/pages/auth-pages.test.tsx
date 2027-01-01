@@ -2060,56 +2060,56 @@ describe("Authentication pages and protected routing", () => {
       const user = userEvent.setup();
       const { getPathname } = renderApp(["/login"]);
 
-      // Defaults to dark on LoginPage
+      // Defaults to light on LoginPage
       expect(getPathname()).toBe("/login");
       expect(await screen.findByRole("heading", { name: "Log in" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-      const toggleBtn = screen.getByRole("button", { name: "Switch to light theme" });
-      expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
-
-      // Toggle to light without reloading page
-      await user.click(toggleBtn);
       expect(document.documentElement).toHaveAttribute("data-theme", "light");
-      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+      const toggleBtn = screen.getByRole("button", { name: "Switch to dark theme" });
+      expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
+
+      // Toggle to dark without reloading page
+      await user.click(toggleBtn);
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
       expect(reloadSpy).not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: "Switch to dark theme" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: "Switch to light theme" })).toHaveAttribute(
         "aria-pressed",
-        "false",
+        "true",
       );
 
       // Navigate to RegisterPage: theme persists cleanly across routes
       await user.click(screen.getByRole("link", { name: /Create your account/i }));
       expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
 
-      // Return to LoginPage, sign in, enter /chat while staying light
+      // Return to LoginPage, sign in, enter /chat while staying dark
       await user.click(screen.getByRole("link", { name: /Log in/i }));
       await user.type(screen.getByLabelText("Username"), "alice");
       await user.type(screen.getByLabelText("Password"), "correct_horse_battery_staple");
       await user.click(screen.getByRole("button", { name: "Log in" }));
 
       expect(await screen.findByRole("heading", { name: "Chat" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
 
-      // Simulate reload with saved light theme on /login after session expiry
+      // Simulate reload with saved dark theme on /login after session expiry
       cleanup();
       clearTokens();
       markSessionExpired("/chat/conv-theme-1");
       const reloadedMount = renderApp(["/login"]);
       expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
       expect(reloadedMount.getPathname()).toBe("/login");
 
-      // Toggle back to dark and verify persistence on reload
-      await user.click(screen.getByRole("button", { name: "Switch to dark theme" }));
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
-      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+      // Toggle back to light and verify persistence on reload
+      await user.click(screen.getByRole("button", { name: "Switch to light theme" }));
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
+      expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
 
       cleanup();
       clearTokens();
       renderApp(["/register"]);
       expect(await screen.findByRole("heading", { name: "Create account" })).toBeInTheDocument();
-      expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+      expect(document.documentElement).toHaveAttribute("data-theme", "light");
     });
 
     it("renders the Nullspace keyhole logo in the header and hides Spike and health badge in both DEV and production", async () => {
