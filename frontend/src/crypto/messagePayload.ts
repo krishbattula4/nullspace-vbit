@@ -1,10 +1,12 @@
 import { parseMediaPayload, type MediaPayload } from "./media";
 
 export const MAX_TEXT_CHARS = 10_000;
+export const STICKER_ID_REGEX = /^[a-z0-9_-]{1,32}$/;
 
 export type TextPayload = { type: "TEXT"; text: string };
+export type StickerPayload = { type: "STICKER"; id: string };
 
-export type MessagePayload = TextPayload | MediaPayload;
+export type MessagePayload = TextPayload | MediaPayload | StickerPayload;
 
 export class MessagePayloadError extends Error {
   constructor(message: string) {
@@ -40,6 +42,26 @@ function validateTextPayload(obj: Record<string, unknown>): TextPayload {
   };
 }
 
+function validateStickerPayload(obj: Record<string, unknown>): StickerPayload {
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("id")) {
+    throw new MessagePayloadError("STICKER payload must only contain 'type' and 'id'");
+  }
+
+  if (typeof obj.id !== "string" || !STICKER_ID_REGEX.test(obj.id)) {
+    throw new MessagePayloadError(
+      "STICKER payload id must be 1-32 lowercase letters, digits, '_' or '-'",
+    );
+  }
+
+  // Well-formed but unknown IDs decode normally so they render as "Sticker not available"
+  // instead of being permanently persisted as decrypt failures.
+  return {
+    type: "STICKER",
+    id: obj.id,
+  };
+}
+
 export function encodeMessagePayload(p: MessagePayload): string {
   if (typeof p !== "object" || p === null || Array.isArray(p)) {
     throw new MessagePayloadError("Payload must be a non-null object");
@@ -50,6 +72,11 @@ export function encodeMessagePayload(p: MessagePayload): string {
 
   if (candidate.type === "TEXT") {
     const validated = validateTextPayload(candidate);
+    return JSON.stringify(validated);
+  }
+
+  if (candidate.type === "STICKER") {
+    const validated = validateStickerPayload(candidate);
     return JSON.stringify(validated);
   }
 
@@ -90,6 +117,10 @@ export function decodeMessagePayload(plaintext: string): MessagePayload {
 
   if (candidate.type === "TEXT") {
     return validateTextPayload(candidate);
+  }
+
+  if (candidate.type === "STICKER") {
+    return validateStickerPayload(candidate);
   }
 
   if (candidate.type === "IMAGE" || candidate.type === "AUDIO") {

@@ -7,7 +7,7 @@ import {
   type EncryptedMedia,
   type MediaPayload,
 } from "../crypto/media";
-import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError } from "../crypto/messagePayload";
+import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError, type MessagePayload } from "../crypto/messagePayload";
 import { MessageActionError } from "../crypto/secureMessaging";
 import { IdentityChangedError } from "../crypto/session";
 import type { VerificationState } from "../crypto/verification";
@@ -27,6 +27,7 @@ import {
 import { normalizeTimestamp, type ServerHistoryMessage } from "../lib/history";
 import type { PreparedImage } from "../lib/imagePrep";
 import { getMessageMediaKind, type MediaKind } from "../lib/mediaKind";
+import { isKnownStickerId } from "../lib/stickers";
 import type { RecordedVoice } from "../lib/voiceRecorder";
 import {
   clearMediaCache,
@@ -329,12 +330,22 @@ function isMediaBlobExpired(createdAt: string, nowMs: number): boolean {
 
 function buildOwnOutgoingPreview(input: {
   mediaKind?: MediaKind | null;
+  isSticker?: boolean;
   text: string;
   isFailed: boolean;
   createdAt: string;
   isOwn?: boolean;
 }): ConversationPreview | null {
   const isOwn = input.isOwn ?? true;
+  if (input.isSticker) {
+    return {
+      kind: "sticker",
+      text: "",
+      isOwn,
+      isFailed: input.isFailed,
+      createdAt: input.createdAt,
+    };
+  }
   if (input.mediaKind === "photo" || input.mediaKind === "voice") {
     return {
       kind: input.mediaKind,
@@ -397,6 +408,18 @@ function recordToPreview(
           isFailed: isOwn && record.status === "FAILED",
           createdAt,
         }) ?? { kind: "decrypt_failed", text: "", isOwn, createdAt }
+      );
+    }
+    if (payload.type === "STICKER") {
+      return (
+        buildOwnOutgoingPreview({
+          mediaKind: null,
+          isSticker: true,
+          text: "",
+          isOwn,
+          isFailed: isOwn && record.status === "FAILED",
+          createdAt,
+        }) as ConversationPreview
       );
     }
     if (payload.type === "IMAGE" || payload.type === "AUDIO") {
@@ -689,6 +712,7 @@ export function createEncryptedTransport(
       getMessageMediaKind(newest);
     return buildOwnOutgoingPreview({
       mediaKind,
+      isSticker: Boolean(newest.stickerId),
       text: newest.text,
       isFailed: newest.status === "FAILED",
       createdAt: newest.createdAt,
@@ -697,7 +721,13 @@ export function createEncryptedTransport(
 
   function syncPreviewForOwnMessage(
     conversationId: string,
-    message: { text: string; createdAt: string; isFailed: boolean; mediaKind?: MediaKind | null },
+    message: {
+      text: string;
+      createdAt: string;
+      isFailed: boolean;
+      mediaKind?: MediaKind | null;
+      isSticker?: boolean;
+    },
   ): void {
     if (disposed) return;
     bumpPreviewSeq(conversationId);
@@ -713,6 +743,7 @@ export function createEncryptedTransport(
     }
     const preview = buildOwnOutgoingPreview({
       mediaKind: message.mediaKind ?? null,
+      isSticker: Boolean(message.isSticker),
       text: message.text,
       isFailed: message.isFailed,
       createdAt: message.createdAt,
@@ -845,6 +876,7 @@ export function createEncryptedTransport(
         pendingMedia.get(clientMsgId)?.kind ?? getMessageMediaKind(target);
       syncPreviewForOwnMessage(conversationId, {
         mediaKind,
+        isSticker: Boolean(target.stickerId),
         text: target.text,
         createdAt: target.createdAt,
         isFailed: true,
@@ -1088,6 +1120,7 @@ export function createEncryptedTransport(
     let latestVersionNo = 1;
     let canEdit = false;
     let isEditPending = false;
+    let stickerId: string | undefined;
     let mediaPayload: MediaPayload | undefined;
     let mediaMime: string | undefined;
 
@@ -1123,6 +1156,10 @@ export function createEncryptedTransport(
               !record.importedAt &&
               record.status !== "SENDING" &&
               record.status !== "FAILED";
+          } else if (payload.type === "STICKER") {
+            stickerId = payload.id;
+            text = "";
+            canEdit = false;
           } else if (payload.type === "IMAGE" || payload.type === "AUDIO") {
             mediaPayload = payload;
             mediaMime = payload.mime;
@@ -1178,6 +1215,7 @@ export function createEncryptedTransport(
       latestVersionNo,
       canEdit,
       isEditPending,
+      ...(stickerId ? { stickerId } : {}),
       ...(mediaPayload
         ? {
             mediaPayload,
@@ -1307,6 +1345,7 @@ export function createEncryptedTransport(
             localPreview =
               buildOwnOutgoingPreview({
                 mediaKind,
+                isSticker: Boolean(latestMapped.stickerId),
                 text: latestMapped.text,
                 isOwn,
                 isFailed: isOwn && latestRecord.status === "FAILED",
@@ -2654,10 +2693,13 @@ export function createEncryptedTransport(
     clientMsgId: string,
     text: string,
     isRetry: boolean,
+    payload?: MessagePayload,
   ): void {
     const promise = isRetry
       ? session.messenger.retrySend(clientMsgId, peerId)
-      : session.messenger.sendText(conversationId, peerId, text, { clientMsgId });
+      : payload && payload.type !== "TEXT"
+        ? session.messenger.sendPayload(conversationId, peerId, payload, { clientMsgId })
+        : session.messenger.sendText(conversationId, peerId, text, { clientMsgId });
 
     void promise
       .then(() => {
@@ -2932,6 +2974,110 @@ export function createEncryptedTransport(
     return executePendingMediaSend(entry, { useRetrySendFirst: false });
   }
 
+  function startOptimisticSend(
+    conversationId: string,
+    payload: MessagePayload,
+    options: { clearDraft: boolean; text: string; stickerId?: string },
+  ): SendMessageResult {
+    if (disposed) {
+      return { ok: false, error: "Messaging transport is closed." };
+    }
+    if (keysStatus === "missing_local_keys") {
+      return {
+        ok: false,
+        error: "Encryption keys are missing on this browser. Sending is disabled.",
+      };
+    }
+    if (!sessionReady) {
+      return { ok: false, error: "Encryption session is initializing. Please wait." };
+    }
+    if (snapshot.connectionStatus !== "authenticated") {
+      return { ok: false, error: "Not connected. Wait for connection to send." };
+    }
+
+    const peerId = getPeerIdForConversation(conversationId);
+    if (!peerId) {
+      return { ok: false, error: "Conversation peer is not available yet." };
+    }
+
+    try {
+      const json = encodeMessagePayload(payload);
+      if (textEncoder.encode(json).byteLength > MAX_BODY_BYTES) {
+        return {
+          ok: false,
+          error: `Message size exceeds maximum ${MAX_BODY_BYTES} bytes.`,
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof MessagePayloadError
+            ? err.message
+            : "Message cannot be encoded.",
+      };
+    }
+
+    const clientMsgId = newId();
+    const optimistic: TimelineMessage = {
+      localKey: clientMsgId,
+      id: null,
+      clientMsgId,
+      conversationId,
+      senderId: userId,
+      isOwn: true,
+      text: options.text,
+      decodeFailed: false,
+      createdAt: nextCreatedAt(),
+      status: "SENDING",
+      ...(options.stickerId ? { stickerId: options.stickerId, canEdit: false } : {}),
+    };
+
+    let optMap = pendingOptimistic.get(conversationId);
+    if (!optMap) {
+      optMap = new Map();
+      pendingOptimistic.set(conversationId, optMap);
+    }
+    optMap.set(clientMsgId, optimistic);
+    bumpDisplayLimit(conversationId, 1);
+
+    bumpPreviewSeq(conversationId);
+    const optimisticPreview = buildOwnOutgoingPreview({
+      mediaKind: null,
+      isSticker: Boolean(options.stickerId),
+      text: options.text,
+      isOwn: true,
+      isFailed: false,
+      createdAt: optimistic.createdAt,
+    })!;
+    const nextConversations = snapshot.conversations.map((conv) =>
+      conv.id === conversationId
+        ? { ...conv, lastMessagePreview: optimisticPreview }
+        : conv,
+    );
+    const timeline = getTimeline(conversationId);
+    const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
+    const nextDrafts = options.clearDraft ? draftStore.clear(conversationId) : snapshot.drafts;
+    updateSnapshot({
+      drafts: nextDrafts,
+      conversations: nextConversations,
+      timelines: {
+        ...snapshot.timelines,
+        [conversationId]: { ...timeline, messages: nextMessages },
+      },
+    });
+
+    sendOptimisticViaMessenger(
+      conversationId,
+      peerId,
+      clientMsgId,
+      options.text,
+      false,
+      payload,
+    );
+    return { ok: true, clientMsgId };
+  }
+
   return {
     getSnapshot(): MessagingTransportSnapshot {
       return snapshot;
@@ -3195,94 +3341,22 @@ export function createEncryptedTransport(
     },
 
     sendMessage(conversationId: string, text: string): SendMessageResult {
-      if (disposed) {
-        return { ok: false, error: "Messaging transport is closed." };
-      }
-      if (keysStatus === "missing_local_keys") {
-        return {
-          ok: false,
-          error: "Encryption keys are missing on this browser. Sending is disabled.",
-        };
-      }
-      if (!sessionReady) {
-        return { ok: false, error: "Encryption session is initializing. Please wait." };
-      }
-      if (snapshot.connectionStatus !== "authenticated") {
-        return { ok: false, error: "Not connected. Wait for connection to send." };
-      }
-
-      const peerId = getPeerIdForConversation(conversationId);
-      if (!peerId) {
-        return { ok: false, error: "Conversation peer is not available yet." };
-      }
-
-      try {
-        const json = encodeMessagePayload({ type: "TEXT", text });
-        if (textEncoder.encode(json).byteLength > MAX_BODY_BYTES) {
-          return {
-            ok: false,
-            error: `Message size exceeds maximum ${MAX_BODY_BYTES} bytes.`,
-          };
-        }
-      } catch (err) {
-        return {
-          ok: false,
-          error:
-            err instanceof MessagePayloadError
-              ? err.message
-              : "Message cannot be encoded.",
-        };
-      }
-
-      const clientMsgId = newId();
-      const optimistic: TimelineMessage = {
-        localKey: clientMsgId,
-        id: null,
-        clientMsgId,
+      return startOptimisticSend(
         conversationId,
-        senderId: userId,
-        isOwn: true,
-        text,
-        decodeFailed: false,
-        createdAt: nextCreatedAt(),
-        status: "SENDING",
-      };
-
-      let optMap = pendingOptimistic.get(conversationId);
-      if (!optMap) {
-        optMap = new Map();
-        pendingOptimistic.set(conversationId, optMap);
-      }
-      optMap.set(clientMsgId, optimistic);
-      bumpDisplayLimit(conversationId, 1);
-
-      bumpPreviewSeq(conversationId);
-      const optimisticPreview = buildOwnOutgoingPreview({
-        mediaKind: null,
-        text,
-        isOwn: true,
-        isFailed: false,
-        createdAt: optimistic.createdAt,
-      })!;
-      const nextConversations = snapshot.conversations.map((conv) =>
-        conv.id === conversationId
-          ? { ...conv, lastMessagePreview: optimisticPreview }
-          : conv,
+        { type: "TEXT", text },
+        { clearDraft: true, text },
       );
-      const timeline = getTimeline(conversationId);
-      const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
-      const nextDrafts = draftStore.clear(conversationId);
-      updateSnapshot({
-        drafts: nextDrafts,
-        conversations: nextConversations,
-        timelines: {
-          ...snapshot.timelines,
-          [conversationId]: { ...timeline, messages: nextMessages },
-        },
-      });
+    },
 
-      sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, text, false);
-      return { ok: true, clientMsgId };
+    sendSticker(conversationId: string, stickerId: string): SendMessageResult {
+      if (!isKnownStickerId(stickerId)) {
+        return { ok: false, error: "This sticker isn't available." };
+      }
+      return startOptimisticSend(
+        conversationId,
+        { type: "STICKER", id: stickerId },
+        { clearDraft: false, text: "", stickerId },
+      );
     },
 
     retryMessage(conversationId: string, clientMsgId: string): SendMessageResult {
@@ -3335,6 +3409,7 @@ export function createEncryptedTransport(
       }));
       syncPreviewForOwnMessage(conversationId, {
         mediaKind,
+        isSticker: Boolean(target.stickerId),
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,
@@ -3540,6 +3615,7 @@ export function createEncryptedTransport(
       }));
       syncPreviewForOwnMessage(conversationId, {
         mediaKind,
+        isSticker: Boolean(target.stickerId),
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,

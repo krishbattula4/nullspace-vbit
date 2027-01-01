@@ -5209,4 +5209,239 @@ describe("P6.8 encrypted voice messages", () => {
     session.close();
   });
 });
+
+describe("P6.7 encrypted stickers", () => {
+  it("sends stickers keeping draft, refuses unknown IDs, retries via retryMessage (never retryMedia), handles reload, delete, edit refusal, unknown incoming ID, and backup round-trip", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    let failFrame = true;
+    const sentFrames: unknown[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (frame) => {
+        if (failFrame) throw new Error("socket closed");
+        sentFrames.push(frame);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+
+    // Unknown ID refused
+    expect(transport.sendSticker!(CONV_1, "s99").ok).toBe(false);
+    expect(transport.sendSticker!(CONV_1, "constructor").ok).toBe(false);
+
+    // Draft kept when sending a sticker
+    transport.setDraft(CONV_1, "keep my draft");
+    const sent = transport.sendSticker!(CONV_1, "s04");
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    expect(transport.getSnapshot().drafts[CONV_1]).toBe("keep my draft");
+
+    // Failure keeps stickerId & "Not sent: Sticker" preview
+    await vi.waitFor(() => {
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.clientMsgId === sent.clientMsgId);
+      expect(m?.status).toBe("FAILED");
+      expect(m?.stickerId).toBe("s04");
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "sticker",
+      isOwn: true,
+      isFailed: true,
+    });
+
+    // Retry via retryMessage (NOT retryMedia) keeps stickerId & "Sticker" preview
+    failFrame = false;
+    const retryRes = transport.retryMessage(CONV_1, sent.clientMsgId);
+    expect(retryRes.ok).toBe(true);
+    await vi.waitFor(async () => {
+      expect(sentFrames).toHaveLength(1);
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.clientMsgId === sent.clientMsgId);
+      expect(m?.stickerId).toBe("s04");
+      expect(m?.canEdit).toBe(false);
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "sticker",
+      isOwn: true,
+      isFailed: false,
+    });
+
+    // Simulate server ACK so message is confirmed for canEdit/delete checks
+    const serverMsgId = "00000000-0000-4000-8000-0000000000e8";
+    transport.handleServerFrame({
+      v: 1,
+      type: "ACK",
+      client_msg_id: sent.clientMsgId,
+      message_id: serverMsgId,
+      status: "SENT",
+      created_at: "2026-12-10T17:59:00.000000Z",
+    });
+    await vi.waitFor(async () => {
+      const stored = await session.messageStore.getMessage(serverMsgId);
+      expect(stored?.status).toBe("SENT");
+    });
+
+    // canEdit refuses sticker
+    expect((await session.messenger.canEdit(serverMsgId)).allowed).toBe(false);
+
+    // Reload from IndexedDB keeps stickerId and preview
+    const reloaded = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: () => {},
+    });
+    await reloaded.session.publishKeys();
+    reloaded.transport.handleConnectionStatus("authenticated");
+    await reloaded.transport.refreshConversations();
+    reloaded.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      const m = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === serverMsgId);
+      expect(m?.stickerId).toBe("s04");
+      expect(m?.canEdit).toBe(false);
+    });
+
+    // Unknown incoming sticker decodes cleanly (decodeFailed: false) and survives backup export/import
+    const unknownId = "00000000-0000-4000-8000-0000000000e9";
+    await session.messageStore.putMessage({
+      id: unknownId,
+      conversationId: CONV_1,
+      senderId: bobId,
+      createdAt: "2026-12-10T18:00:00.000Z",
+      status: "DELIVERED",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: unknownId,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "STICKER", id: "s99" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T18:00:00.000Z",
+    });
+    reloaded.transport.setActiveConversation(null);
+    reloaded.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      const m = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === unknownId);
+      expect(m?.decodeFailed).toBe(false);
+      expect(m?.stickerId).toBe("s99");
+    });
+
+    // Delete marks sticker deleted cleanly
+    reloaded.transport.handleServerFrame({ v: 1, type: "DELETE", message_id: serverMsgId, at: "2026-12-10T18:01:00.000Z" });
+    await vi.waitFor(() => {
+      const m = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.id === serverMsgId);
+      expect(m?.isDeleted).toBe(true);
+    });
+
+    // Backup export + import keeps stickers
+    const { exportChats, importChats } = await import("../crypto/chatExport");
+    const { MessageStore: MS } = await import("../store/messageStore");
+    const { decodeMessagePayload } = await import("../crypto/messagePayload");
+    const exported = await exportChats({
+      userId: aliceId,
+      messages: session.messageStore,
+      passphrase: "Backup-Pass-123!",
+      conversations: [{ id: CONV_1, peerId: bobId, peerName: "Bob" }],
+      testOverrides: { kdfIterations: 10_000 },
+    });
+    const store2 = new MS(newUserId());
+    await importChats({
+      file: exported.bytes,
+      passphrase: "Backup-Pass-123!",
+      messages: store2,
+      userId: aliceId,
+      testOverrides: { minKdfIterations: 10_000 },
+    });
+    const importedVers = await store2.getVersions(unknownId);
+    expect(decodeMessagePayload(importedVers[0].plaintext!)).toEqual({ type: "STICKER", id: "s99" });
+    store2.close();
+
+    reloaded.transport.dispose();
+    reloaded.session.close();
+    transport.dispose();
+    session.close();
+  });
+
+  it("P6.7 review: sticker blocked by key change sends via continueWithNewKey keeping stickerId and kind 'sticker' preview", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    const bob1 = await createPublishedPeer(bobId);
+    const sentFrames: ClientMessageFrame[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api: createApiMock(bobId, CONV_1),
+      initialSessionReady: true,
+      sendFrame: (f) => {
+        if (f.type === "MESSAGE") sentFrames.push(f);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+
+    // Establish initial session with Bob's first key
+    const first = transport.sendMessage(CONV_1, "hi");
+    expect(first.ok).toBe(true);
+    await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
+
+    // Rotate Bob to a brand new identity key (provisionKeys + PUT /keys/bundle directly)
+    await bob1.signal.wipe();
+    await wipePrekeyState(bobId);
+    const bob2Signal = new IndexedDBSignalStore(bobId);
+    const bob2Auth = keyServer.createAuthFetch(bobId);
+    const { bundle: bob2Bundle } = await provisionKeys(bobId, bob2Signal);
+    await bob2Auth("/keys/bundle", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bob2Bundle),
+    });
+    await maintainPrekeys({ userId: bobId, store: bob2Signal, authFetch: bob2Auth });
+    await session.signalStore.removeAllSessions(bobId);
+
+    // Send sticker -> blocked with identity_changed, preview stays kind "sticker" & isFailed: true
+    const blocked = transport.sendSticker!(CONV_1, "s05");
+    expect(blocked.ok).toBe(true);
+    if (!blocked.ok) throw new Error("unreachable");
+
+    await vi.waitFor(() => {
+      const m = transport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((x) => x.clientMsgId === blocked.clientMsgId);
+      expect(m?.status).toBe("FAILED");
+      expect(m?.errorCode).toBe("identity_changed");
+      expect(m?.stickerId).toBe("s05");
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "sticker",
+      isOwn: true,
+      isFailed: true,
+    });
+    expect(sentFrames).toHaveLength(1);
+
+    // Continue with new key accepts once, sends sticker, keeps stickerId & kind "sticker" preview
+    const cont = await transport.continueWithNewKey(CONV_1, blocked.clientMsgId);
+    expect(cont.ok).toBe(true);
+    expect(sentFrames).toHaveLength(2);
+    await vi.waitFor(() => {
+      const m = transport
+        .getSnapshot()
+        .timelines[CONV_1]?.messages.find((x) => x.clientMsgId === blocked.clientMsgId);
+      expect(m?.stickerId).toBe("s05");
+      expect(m?.status).toBe("SENDING");
+      expect(m?.canEdit).toBe(false);
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "sticker",
+      isOwn: true,
+      isFailed: false,
+    });
+
+    await bob2Signal.wipe();
+    await wipePrekeyState(bobId);
+    transport.dispose();
+    session.close();
+  });
+});
 });

@@ -731,4 +731,42 @@ describe("ConversationList", () => {
     expect(screen.getByText("You: Voice message")).toBeInTheDocument();
     expect(screen.getByText("Not sent: Voice message")).toBeInTheDocument();
   });
+
+  it("P6.7: renders Sticker previews for peer, own sending/sent, and own failed stickers", () => {
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: "c-peer-sticker",
+            peer: { user_id: "u-s1", username: "s1", display_name: "Sam", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:00:00.000000Z",
+            unreadCount: 1,
+            lastMessagePreview: { kind: "sticker", text: "", isOwn: false, createdAt: "2026-12-10T10:00:00.000000Z" },
+          },
+          {
+            id: "c-own-sticker",
+            peer: { user_id: "u-s2", username: "s2", display_name: "Sara", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:01:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: { kind: "sticker", text: "", isOwn: true, isFailed: false, createdAt: "2026-12-10T10:01:00.000000Z" },
+          },
+          {
+            id: "c-fail-sticker",
+            peer: { user_id: "u-s3", username: "s3", display_name: "Sid", created_at: "2026-12-01T00:00:00.000000Z" },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-10T10:02:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: { kind: "sticker", text: "", isOwn: true, isFailed: true, createdAt: "2026-12-10T10:02:00.000000Z" },
+          },
+        ],
+      }),
+    );
+    renderList();
+
+    expect(screen.getByText("Sticker")).toHaveClass("conv-item-preview-unread");
+    expect(screen.getByText("You: Sticker")).toBeInTheDocument();
+    expect(screen.getByText("Not sent: Sticker")).toBeInTheDocument();
+  });
 });

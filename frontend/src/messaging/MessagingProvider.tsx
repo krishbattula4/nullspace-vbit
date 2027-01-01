@@ -423,6 +423,12 @@ export function MessagingProvider({
         }
         return activeTransport.sendMessage(conversationId, text);
       },
+      sendSticker: (conversationId: string, stickerId: string) => {
+        if (!activeTransport?.sendSticker) {
+          return { ok: false as const, error: "Sticker sending is not available." };
+        }
+        return activeTransport.sendSticker(conversationId, stickerId);
+      },
       retryMessage: (conversationId: string, clientMsgId: string) => {
         if (!activeTransport) {
           return { ok: false as const, error: "Messaging transport is not ready" };
