@@ -1,7 +1,9 @@
 import { BundleFetchError } from "../crypto/bundleProvider";
 import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError } from "../crypto/messagePayload";
+import { MessageActionError } from "../crypto/secureMessaging";
 import { IdentityChangedError } from "../crypto/session";
 import type { VerificationState } from "../crypto/verification";
+import { formatEditError } from "../components/messageEditUtils";
 import { ChatApiError, createChatApi, DEFAULT_HISTORY_PAGE_SIZE as CHAT_API_DEFAULT_PAGE_SIZE, type ConversationApiRecord } from "../lib/chatApi";
 import {
   createDraftStore,
@@ -25,7 +27,7 @@ import {
 } from "../lib/protocol";
 import { loadUnreadMapForUser, persistUnreadMapForUser, type StoredUnreadEntry } from "../lib/unreadStore";
 import { MAX_WIRE_FRAME_BYTES } from "../lib/wsClient";
-import type { MessageRecord, VersionRecord } from "../store/messageStore";
+import type { MessageRecord, PendingEditRecord, VersionRecord } from "../store/messageStore";
 import type { MessagingSession } from "./session";
 import {
   EMPTY_TIMELINE_STATE,
@@ -34,9 +36,12 @@ import {
   type ConversationItem,
   type ConversationPreview,
   type ConversationTimelineState,
+  type EditErrorState,
+  type EditingTarget,
   type MessagingApi,
   type MessagingTransport,
   type MessagingTransportSnapshot,
+  type SaveEditResult,
   type SendMessageResult,
   type TimelineMessage,
 } from "./transport";
@@ -54,6 +59,9 @@ export const RECEIPT_BURST_LIMIT = 5;
 export const RECEIPT_PACE_MS = 500;
 export const RECEIPT_MAX_RETRIES = 3;
 export const RECEIPT_RETRY_BASE_MS = 1_000;
+export const DEFAULT_EDIT_CONFIRM_RETRY_DELAYS_MS = [250, 750, 2_000] as const;
+export const DEFAULT_EDIT_CONFIRM_POLL_MS = 15_000;
+export const DEFAULT_EDIT_MIN_REJECT_AGE_MS = 15_000;
 export { UNREAD_STORAGE_PREFIX };
 
 const textEncoder = new TextEncoder();
@@ -95,6 +103,9 @@ export interface EncryptedTransportOptions {
   receiptPaceMs?: number;
   receiptMaxRetries?: number;
   receiptRetryBaseMs?: number;
+  editConfirmRetryDelaysMs?: readonly number[];
+  editConfirmPollMs?: number;
+  editMinRejectAgeMs?: number;
 }
 
 export interface EncryptedTransport extends MessagingTransport {
@@ -362,6 +373,9 @@ export function createEncryptedTransport(
     receiptPaceMs = RECEIPT_PACE_MS,
     receiptMaxRetries = RECEIPT_MAX_RETRIES,
     receiptRetryBaseMs = RECEIPT_RETRY_BASE_MS,
+    editConfirmRetryDelaysMs = DEFAULT_EDIT_CONFIRM_RETRY_DELAYS_MS,
+    editConfirmPollMs = DEFAULT_EDIT_CONFIRM_POLL_MS,
+    editMinRejectAgeMs = DEFAULT_EDIT_MIN_REJECT_AGE_MS,
   } = options;
 
   const resolvedStorage =
@@ -399,11 +413,17 @@ export function createEncryptedTransport(
   const deliveredQueue: Array<{ messageId: string; conversationId: string }> = [];
   const pendingDelivered = new Map<string, string>();
   const suppressUpdateHydrate = new Set<string>();
+  const editConfirmTimers = new Map<string, unknown>();
+  const editConfirmSeq = new Map<string, number>();
+  const editConfirmInFlight = new Set<string>();
 
   let disposed = false;
   let loggedOut = false;
   let lastMicros = 0;
   let keyChangeSeq = 0;
+  let editTargetSeq = 0;
+  let editPollTimerId: unknown = null;
+  let visibilityListenerAttached = false;
   let conversationsRefreshSeq = 0;
   let inFlightConversationsRefresh: Promise<void> | null = null;
   let sessionReady = initialSessionReady;
@@ -431,6 +451,8 @@ export function createEncryptedTransport(
     drafts: draftStore.getAll(),
     peerTrustStates: {},
     peerKeyChangeTokens: {},
+    editingTarget: null,
+    editErrors: {},
   };
 
   function emit(): void {
@@ -841,16 +863,34 @@ export function createEncryptedTransport(
     const serverId = isConfirmed ? record.id : null;
     const localKey = clientMsgId ?? record.id;
     const isOwn = record.senderId === userId;
+    const isDeleted = Boolean(record.deletedAt);
+    const isRetracted = Boolean(record.retractedAt);
 
     let text = "";
     let decodeFailed = false;
+    let versionCount = 0;
+    let latestVersionNo = 1;
+    let canEdit = false;
+    let isEditPending = false;
 
-    if (record.deletedAt || record.retractedAt || record.decryptFailed) {
+    if (isDeleted || isRetracted || record.decryptFailed) {
       text = UNDISPLAYABLE_MESSAGE_TEXT;
       decodeFailed = true;
     } else {
-      const versions = await session.messageStore.getVersions(record.id);
+      const [versions, pendingEdit] = await Promise.all([
+        session.messageStore.getVersions(record.id),
+        isOwn && isConfirmed
+          ? session.messageStore.getPendingEdit(record.id)
+          : Promise.resolve(undefined),
+      ]);
+      versionCount = versions.length;
       const latest = versions[versions.length - 1];
+      latestVersionNo = Math.max(
+        latest?.versionNo ?? 1,
+        record.currentVersion ?? 1,
+      );
+      isEditPending = Boolean(pendingEdit);
+
       if (!latest || !latest.plaintext) {
         text = UNDISPLAYABLE_MESSAGE_TEXT;
         decodeFailed = true;
@@ -859,6 +899,12 @@ export function createEncryptedTransport(
           const payload = decodeMessagePayload(latest.plaintext);
           if (payload.type === "TEXT") {
             text = payload.text;
+            canEdit =
+              isOwn &&
+              isConfirmed &&
+              !record.importedAt &&
+              record.status !== "SENDING" &&
+              record.status !== "FAILED";
           } else {
             text = UNDISPLAYABLE_MESSAGE_TEXT;
             decodeFailed = true;
@@ -902,6 +948,12 @@ export function createEncryptedTransport(
       status: record.status,
       errorCode,
       errorMessage,
+      isDeleted,
+      isRetracted,
+      versionCount,
+      latestVersionNo,
+      canEdit,
+      isEditPending,
     };
   }
 
@@ -1036,6 +1088,14 @@ export function createEncryptedTransport(
         error: overrides?.error !== undefined ? overrides.error : current.error,
       },
     };
+    const activeTarget = snapshot.editingTarget;
+    const clearDeletedTarget =
+      activeTarget &&
+      activeTarget.conversationId === conversationId &&
+      mapped.some(
+        (m) => m.id === activeTarget.messageId && (m.isDeleted || m.isRetracted),
+      );
+    const targetPatch = clearDeletedTarget ? { editingTarget: null } : {};
     if (nextPreview !== undefined) {
       const idx = snapshot.conversations.findIndex((c) => c.id === conversationId);
       if (idx !== -1) {
@@ -1044,11 +1104,11 @@ export function createEncryptedTransport(
           ...nextConversations[idx],
           lastMessagePreview: nextPreview,
         };
-        updateSnapshot({ timelines: nextTimelines, conversations: nextConversations });
+        updateSnapshot({ timelines: nextTimelines, conversations: nextConversations, ...targetPatch });
         return;
       }
     }
-    updateSnapshot({ timelines: nextTimelines });
+    updateSnapshot({ timelines: nextTimelines, ...targetPatch });
   }
 
   // Cross-tab BroadcastChannel for updating inactive/sibling tab timelines from MessageStore.
@@ -1449,6 +1509,318 @@ export function createEncryptedTransport(
     }
     return null;
   }
+
+  function clearEditConfirmTimer(messageId: string): void {
+    const timerId = editConfirmTimers.get(messageId);
+    if (timerId !== undefined) {
+      timer.clearTimeout(timerId);
+      editConfirmTimers.delete(messageId);
+    }
+  }
+
+  function stopEditPollAndVisibility(): void {
+    if (editPollTimerId !== null) {
+      timer.clearTimeout(editPollTimerId);
+      editPollTimerId = null;
+    }
+    if (
+      visibilityListenerAttached &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      visibilityListenerAttached = false;
+    }
+  }
+
+  function clearAllEditConfirmTimers(): void {
+    for (const timerId of editConfirmTimers.values()) {
+      timer.clearTimeout(timerId);
+    }
+    editConfirmTimers.clear();
+    editConfirmInFlight.clear();
+    stopEditPollAndVisibility();
+  }
+
+  function handleVisibilityChange(): void {
+    if (
+      disposed ||
+      snapshot.connectionStatus !== "authenticated" ||
+      typeof document === "undefined" ||
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+    void checkAllPendingEdits();
+  }
+
+  function ensureEditVisibilityListener(): void {
+    if (
+      visibilityListenerAttached ||
+      disposed ||
+      typeof document === "undefined" ||
+      typeof document.addEventListener !== "function"
+    ) {
+      return;
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    visibilityListenerAttached = true;
+  }
+
+  function scheduleEditPoll(): void {
+    if (disposed || editPollTimerId !== null || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    ensureEditVisibilityListener();
+    editPollTimerId = timer.setTimeout(() => {
+      editPollTimerId = null;
+      if (disposed || snapshot.connectionStatus !== "authenticated") {
+        return;
+      }
+      void checkAllPendingEdits();
+    }, editConfirmPollMs);
+  }
+
+  function setEditError(error: EditErrorState): void {
+    if (disposed) return;
+    updateSnapshot({
+      editErrors: {
+        ...(snapshot.editErrors ?? {}),
+        [error.messageId]: error,
+      },
+    });
+  }
+
+  function clearEditError(messageId: string): void {
+    if (disposed) return;
+    const existing = snapshot.editErrors;
+    if (!existing || !(messageId in existing)) return;
+    const next = { ...existing };
+    delete next[messageId];
+    updateSnapshot({ editErrors: next });
+  }
+
+  function bumpKeyChangeBanner(peerId: string): void {
+    keyChangeSeq += 1;
+    const token = `key_changed#${keyChangeSeq}`;
+    updateSnapshot({
+      peerTrustStates: {
+        ...(snapshot.peerTrustStates ?? {}),
+        [peerId]: "KEY_CHANGED",
+      },
+      peerKeyChangeTokens: {
+        ...(snapshot.peerKeyChangeTokens ?? {}),
+        [peerId]: token,
+      },
+    });
+  }
+
+  /**
+   * Fetches only the target message from the server history endpoint using
+   * `before = next newer confirmed id, limit = 1` (or `limit = 1` when newest).
+   */
+  async function fetchSingleHistoryMessage(
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ found: true; message: ServerHistoryMessage } | { found: false }> {
+    let beforeId = await session.messageStore.getNextNewerConfirmedId(conversationId, messageId);
+    for (let hop = 0; hop < 3; hop++) {
+      const page = await api.fetchMessages(
+        conversationId,
+        beforeId ? { before: beforeId, limit: 1 } : { limit: 1 },
+      );
+      if (page.length === 0) {
+        return { found: false };
+      }
+      const match = page.find((m) => m.id === messageId);
+      if (match) {
+        return { found: true, message: match };
+      }
+      const nextBefore = page[0].id;
+      if (nextBefore === beforeId) {
+        return { found: false };
+      }
+      beforeId = nextBefore;
+    }
+    return { found: false };
+  }
+
+  async function finalizeNotSavedEdit(pending: PendingEditRecord): Promise<void> {
+    const rejected = await session.messageStore.rejectPendingEdit(pending.messageId);
+    if (!rejected || disposed) return;
+    clearEditConfirmTimer(pending.messageId);
+    setEditError({
+      conversationId: pending.conversationId,
+      messageId: pending.messageId,
+      code: "not_saved",
+      message: formatEditError("not_saved"),
+      rejectedText: rejected.newText,
+    });
+    await hydrateTimeline(pending.conversationId);
+    await refreshPreviewForConversation(pending.conversationId);
+    notifyOtherTabs(pending.conversationId);
+  }
+
+  async function runEditConfirmCheck(
+    messageId: string,
+    attemptIndex: number,
+  ): Promise<void> {
+    if (disposed || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    if (editConfirmInFlight.has(messageId)) {
+      return;
+    }
+
+    const seq = (editConfirmSeq.get(messageId) ?? 0) + 1;
+    editConfirmSeq.set(messageId, seq);
+    clearEditConfirmTimer(messageId);
+
+    let pending: PendingEditRecord | undefined;
+    try {
+      pending = await session.messageStore.getPendingEdit(messageId);
+    } catch {
+      return;
+    }
+    if (disposed || !pending || editConfirmSeq.get(messageId) !== seq) {
+      return;
+    }
+
+    editConfirmInFlight.add(messageId);
+    let outcome: "confirmed" | "deleted" | "retracted" | "not_found_yet" | "network_error" =
+      "not_found_yet";
+    let serverReturnedTarget = false;
+
+    try {
+      const fetchResult = await fetchSingleHistoryMessage(
+        pending.conversationId,
+        pending.messageId,
+      );
+      if (disposed || editConfirmSeq.get(messageId) !== seq) {
+        return;
+      }
+      if (fetchResult.found) {
+        serverReturnedTarget = true;
+        outcome = await session.messenger.confirmEditFromHistory(pending, fetchResult.message);
+      } else {
+        outcome = "not_found_yet";
+      }
+    } catch {
+      // A network or HTTP error NEVER counts as not saved.
+      outcome = "network_error";
+    } finally {
+      editConfirmInFlight.delete(messageId);
+    }
+
+    if (disposed || editConfirmSeq.get(messageId) !== seq) {
+      return;
+    }
+
+    if (outcome === "confirmed") {
+      clearEditConfirmTimer(messageId);
+      clearEditError(messageId);
+      await hydrateTimeline(pending.conversationId);
+      await refreshPreviewForConversation(pending.conversationId);
+      notifyOtherTabs(pending.conversationId);
+      await stopPollIfNoPendingEdits();
+      return;
+    }
+
+    if (outcome === "deleted" || outcome === "retracted") {
+      clearEditConfirmTimer(messageId);
+      setEditError({
+        conversationId: pending.conversationId,
+        messageId: pending.messageId,
+        code: outcome,
+        message: formatEditError(outcome),
+        rejectedText: pending.newText,
+      });
+      await hydrateTimeline(pending.conversationId);
+      await refreshPreviewForConversation(pending.conversationId);
+      notifyOtherTabs(pending.conversationId);
+      await stopPollIfNoPendingEdits();
+      return;
+    }
+
+    // Two-tabs & freshness guard: ONLY reject as not saved if a fresh server response
+    // actually returned the message without sentBody AND the pending edit is >= editMinRejectAgeMs old.
+    const sentAtMs = Date.parse(pending.sentAt);
+    const ageMs = Number.isNaN(sentAtMs) ? 0 : now().getTime() - sentAtMs;
+    if (outcome === "not_found_yet" && serverReturnedTarget && ageMs >= editMinRejectAgeMs) {
+      await finalizeNotSavedEdit(pending);
+      await stopPollIfNoPendingEdits();
+      return;
+    }
+
+    // Still not confirmed (or network error): run quick retries first, then keep polling every 15s + visibilitychange.
+    if (attemptIndex < editConfirmRetryDelaysMs.length) {
+      const delayMs = editConfirmRetryDelaysMs[attemptIndex];
+      ensureEditVisibilityListener();
+      const timerId = timer.setTimeout(() => {
+        editConfirmTimers.delete(messageId);
+        void runEditConfirmCheck(messageId, attemptIndex + 1);
+      }, delayMs);
+      editConfirmTimers.set(messageId, timerId);
+    } else {
+      scheduleEditPoll();
+    }
+  }
+
+  async function stopPollIfNoPendingEdits(): Promise<void> {
+    if (disposed) return;
+    try {
+      const remaining = await session.messageStore.listPendingEdits();
+      if (remaining.length === 0) {
+        stopEditPollAndVisibility();
+      }
+    } catch {
+      // Ignore IDB errors while checking poll state.
+    }
+  }
+
+  async function checkAllPendingEdits(): Promise<void> {
+    if (disposed || snapshot.connectionStatus !== "authenticated") {
+      return;
+    }
+    let pendingList: PendingEditRecord[];
+    try {
+      pendingList = await session.messageStore.listPendingEdits();
+    } catch {
+      return;
+    }
+    if (disposed || pendingList.length === 0) {
+      stopEditPollAndVisibility();
+      return;
+    }
+    ensureEditVisibilityListener();
+    for (const pending of pendingList) {
+      void runEditConfirmCheck(pending.messageId, 0);
+    }
+  }
+
+  const unsubActionRejected = session.messenger.on("actionRejected", (data) => {
+    if (disposed || !data || data.action !== "EDIT") return;
+    editConfirmSeq.set(data.messageId, (editConfirmSeq.get(data.messageId) ?? 0) + 1);
+    clearEditConfirmTimer(data.messageId);
+
+    void (async () => {
+      const cid = await findConversationIdForMessage(data.messageId);
+      if (disposed) return;
+      if (cid) {
+        setEditError({
+          conversationId: cid,
+          messageId: data.messageId,
+          code: data.code,
+          message: formatEditError(data.code, data.detail),
+          rejectedText: data.rejectedText ?? "",
+        });
+        await hydrateTimeline(cid);
+        await refreshPreviewForConversation(cid);
+        notifyOtherTabs(cid);
+      }
+      await stopPollIfNoPendingEdits();
+    })();
+  });
 
   // Subscribe to SecureMessenger and Verification events.
   const unsubMessage = session.messenger.on("message", (record) => {
@@ -1932,6 +2304,8 @@ export function createEncryptedTransport(
     unsubDecryptFailed();
     unsubOrphan();
     unsubKeyChanged();
+    unsubActionRejected();
+    clearAllEditConfirmTimers();
     if (channel) {
       channel.onmessage = null;
       channel.close();
@@ -1943,7 +2317,13 @@ export function createEncryptedTransport(
     unreadMap = {};
     previewSeq.clear();
     pendingOptimistic.clear();
-    snapshot = { ...snapshot, drafts: {}, conversations: [] };
+    snapshot = {
+      ...snapshot,
+      drafts: {},
+      conversations: [],
+      editingTarget: null,
+      editErrors: {},
+    };
     if (userId && resolvedStorage) {
       try {
         resolvedStorage.removeItem(getUnreadStorageKey(userId));
@@ -1951,6 +2331,8 @@ export function createEncryptedTransport(
         // Best-effort cleanup.
       }
     }
+    // Intentionally does NOT wipe MessageStore or pendingEdits: messages and
+    // unconfirmed edits survive logout and are rechecked on the next login.
     cleanupTimersAndListeners();
   });
 
@@ -2007,6 +2389,9 @@ export function createEncryptedTransport(
           enqueueFrame(frame);
         }
       }
+      if (snapshot.connectionStatus === "authenticated") {
+        void checkAllPendingEdits();
+      }
     },
 
     setKeysStatus(nextKeysStatus: KeysStatus): void {
@@ -2046,6 +2431,7 @@ export function createEncryptedTransport(
 
       if (nextStatus !== "authenticated") {
         resetReceiptTracking();
+        clearAllEditConfirmTimers();
         for (const [clientMsgId, pending] of Array.from(pendingAcks.entries())) {
           clearPendingAck(clientMsgId);
           markPendingBubbleFailed(
@@ -2079,13 +2465,21 @@ export function createEncryptedTransport(
           markConversationForRefresh(snapshot.activeConversationId);
           void loadInitialMessages(snapshot.activeConversationId);
         }
+        if (sessionReady) {
+          void checkAllPendingEdits();
+        }
       }
     },
 
     setActiveConversation(conversationId: string | null): void {
       if (disposed) return;
-      if (snapshot.activeConversationId !== conversationId) {
-        updateSnapshot({ activeConversationId: conversationId });
+      const switchingAwayFromEdit =
+        snapshot.editingTarget && snapshot.editingTarget.conversationId !== conversationId;
+      if (snapshot.activeConversationId !== conversationId || switchingAwayFromEdit) {
+        updateSnapshot({
+          activeConversationId: conversationId,
+          ...(switchingAwayFromEdit ? { editingTarget: null } : {}),
+        });
       }
       if (!conversationId) return;
 
@@ -2498,6 +2892,234 @@ export function createEncryptedTransport(
     },
 
     markConversationRead,
+
+    startEdit(
+      conversationId: string,
+      messageId: string,
+      initialText?: string,
+    ): SaveEditResult {
+      if (disposed) {
+        return { ok: false, code: "send_failed", error: formatEditError("send_failed") };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          code: "missing_local_keys",
+          error: formatEditError("missing_local_keys"),
+        };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, code: "offline", error: formatEditError("offline") };
+      }
+      const peerId = getPeerIdForConversation(conversationId);
+      if (peerId && snapshot.peerTrustStates?.[peerId] === "KEY_CHANGED") {
+        bumpKeyChangeBanner(peerId);
+        return {
+          ok: false,
+          code: "identity_changed",
+          error: formatEditError("identity_changed"),
+        };
+      }
+      const msg = getTimeline(conversationId).messages.find((m) => m.id === messageId);
+      if (!msg || !msg.isOwn) {
+        return { ok: false, code: "not_sender", error: formatEditError("not_sender") };
+      }
+      if (msg.isDeleted) {
+        return { ok: false, code: "deleted", error: formatEditError("deleted") };
+      }
+      if (msg.isRetracted) {
+        return { ok: false, code: "retracted", error: formatEditError("retracted") };
+      }
+      if (msg.isEditPending) {
+        return { ok: false, code: "edit_pending", error: formatEditError("edit_pending") };
+      }
+      if (!msg.canEdit) {
+        return { ok: false, code: "not_text", error: formatEditError("not_text") };
+      }
+
+      editTargetSeq += 1;
+      const target: EditingTarget = {
+        conversationId,
+        messageId,
+        originalText: msg.text,
+        initialText: initialText !== undefined ? initialText : msg.text,
+        token: editTargetSeq,
+      };
+      updateSnapshot({ editingTarget: target });
+      return { ok: true };
+    },
+
+    cancelEdit(): void {
+      if (disposed || !snapshot.editingTarget) return;
+      updateSnapshot({ editingTarget: null });
+    },
+
+    async saveEdit(newText: string): Promise<SaveEditResult> {
+      const target = snapshot.editingTarget;
+      if (disposed || !target) {
+        return { ok: false, code: "not_found", error: formatEditError("not_found") };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          code: "missing_local_keys",
+          error: formatEditError("missing_local_keys"),
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, code: "send_failed", error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, code: "offline", error: formatEditError("offline") };
+      }
+      if (newText === target.originalText) {
+        updateSnapshot({ editingTarget: null });
+        return { ok: true, closed: true };
+      }
+      if (newText.trim().length === 0) {
+        return { ok: false, code: "empty", error: formatEditError("empty") };
+      }
+
+      const peerId = getPeerIdForConversation(target.conversationId);
+      if (!peerId) {
+        return { ok: false, code: "send_failed", error: formatEditError("send_failed") };
+      }
+
+      // Never accept a changed key automatically.
+      if (snapshot.peerTrustStates?.[peerId] === "KEY_CHANGED") {
+        bumpKeyChangeBanner(peerId);
+        return {
+          ok: false,
+          code: "identity_changed",
+          error: formatEditError("identity_changed"),
+        };
+      }
+
+      try {
+        const json = encodeMessagePayload({ type: "TEXT", text: newText });
+        if (textEncoder.encode(json).byteLength > MAX_BODY_BYTES) {
+          return {
+            ok: false,
+            code: "invalid_payload",
+            error: formatEditError("invalid_payload"),
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          code: "invalid_payload",
+          error: err instanceof MessagePayloadError ? err.message : formatEditError("invalid_payload"),
+        };
+      }
+
+      clearEditError(target.messageId);
+
+      try {
+        await session.messenger.sendEdit(
+          target.conversationId,
+          peerId,
+          target.messageId,
+          newText,
+        );
+      } catch (err) {
+        if (disposed) {
+          return { ok: false, code: "send_failed", error: formatEditError("send_failed") };
+        }
+        if (
+          err instanceof IdentityChangedError ||
+          (err instanceof Error && err.name === "IdentityChangedError")
+        ) {
+          await refreshPeerTrustState(peerId);
+          bumpKeyChangeBanner(peerId);
+          return {
+            ok: false,
+            code: "identity_changed",
+            error: formatEditError("identity_changed"),
+          };
+        }
+        if (err instanceof MessageActionError) {
+          if (err.code === "unchanged") {
+            updateSnapshot({ editingTarget: null });
+            return { ok: true, closed: true };
+          }
+          return { ok: false, code: err.code, error: formatEditError(err.code) };
+        }
+        if (err instanceof MessagePayloadError) {
+          return {
+            ok: false,
+            code: "invalid_payload",
+            error: formatEditError("invalid_payload"),
+          };
+        }
+        return {
+          ok: false,
+          code: "send_failed",
+          error: formatEditError("send_failed"),
+        };
+      }
+
+      if (disposed) {
+        return { ok: true };
+      }
+
+      // Close edit mode only if the user is still editing this exact edit token.
+      if (snapshot.editingTarget?.token === target.token) {
+        updateSnapshot({ editingTarget: null });
+      }
+      await hydrateTimeline(target.conversationId);
+      await refreshPreviewForConversation(target.conversationId);
+      notifyOtherTabs(target.conversationId);
+
+      // Start confirmation checks against server history (only if still pending).
+      const pending = await session.messageStore.getPendingEdit(target.messageId);
+      if (pending && !disposed && snapshot.connectionStatus === "authenticated") {
+        void runEditConfirmCheck(target.messageId, 0);
+      }
+
+      return { ok: true };
+    },
+
+    retryRejectedEdit(conversationId: string, messageId: string): SaveEditResult {
+      if (disposed) {
+        return { ok: false, code: "send_failed", error: formatEditError("send_failed") };
+      }
+      const err = snapshot.editErrors?.[messageId];
+      const peerId = getPeerIdForConversation(conversationId);
+      if (peerId && snapshot.peerTrustStates?.[peerId] === "KEY_CHANGED") {
+        bumpKeyChangeBanner(peerId);
+        return {
+          ok: false,
+          code: "identity_changed",
+          error: formatEditError("identity_changed"),
+        };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, code: "offline", error: formatEditError("offline") };
+      }
+      const msg = getTimeline(conversationId).messages.find((m) => m.id === messageId);
+      if (!msg || !msg.canEdit || msg.isDeleted || msg.isRetracted || msg.isEditPending) {
+        return {
+          ok: false,
+          code: msg?.isEditPending ? "edit_pending" : "not_text",
+          error: formatEditError(msg?.isEditPending ? "edit_pending" : "not_text"),
+        };
+      }
+
+      clearEditError(messageId);
+      editTargetSeq += 1;
+      updateSnapshot({
+        editingTarget: {
+          conversationId,
+          messageId,
+          originalText: msg.text,
+          initialText: err?.rejectedText ? err.rejectedText : msg.text,
+          token: editTargetSeq,
+        },
+      });
+      return { ok: true };
+    },
+
+    clearEditError,
 
     dispose(): void {
       if (disposed) return;

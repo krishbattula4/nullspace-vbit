@@ -327,9 +327,71 @@ describe("MessageStore Schema Migration & FailedEnvelope CRUD", () => {
     expect(updated?.sendErrorCode).toBe("bundle_not_found");
     expect(updated?.sendErrorMessage).toBe("No keys yet.");
 
-    // Verify DB version actually bumped to 3.
+    // Verify DB version actually bumped to 4 (latest schema adds pendingEdits).
     const checkDb = await openDB(dbName);
-    expect(checkDb.version).toBe(3);
+    expect(checkDb.version).toBe(4);
+    expect(checkDb.objectStoreNames.contains("pendingEdits")).toBe(true);
     checkDb.close();
+  });
+
+  it("Migration v3 -> v4 keeps existing messages/versions/meta/failedEnvelopes and creates pendingEdits", async () => {
+    const userId = createUserId();
+    const dbName = `nullspace-messages-${userId}`;
+
+    const v3Db = await openDB(dbName, 3, {
+      upgrade(database) {
+        const msgStore = database.createObjectStore("messages", { keyPath: "id" });
+        msgStore.createIndex("byConversationTime", ["conversationId", "createdAt", "id"]);
+        msgStore.createIndex("byClientMsgId", "clientMsgId", { unique: true });
+        const verStore = database.createObjectStore("versions", {
+          keyPath: ["messageId", "versionNo"],
+        });
+        verStore.createIndex("byMessage", "messageId");
+        database.createObjectStore("meta", { keyPath: "conversationId" });
+        const failedStore = database.createObjectStore("failedEnvelopes", {
+          keyPath: "messageId",
+        });
+        failedStore.createIndex("bySenderId", "senderId");
+        failedStore.createIndex("byConversationId", "conversationId");
+        failedStore.createIndex("byReceivedAt", "receivedAt");
+      },
+    });
+
+    const conversationId = crypto.randomUUID();
+    const messageId = crypto.randomUUID();
+    const msg: MessageRecord = {
+      id: messageId,
+      conversationId,
+      senderId: userId,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    };
+    const ver: VersionRecord = {
+      messageId,
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "kept" }),
+      action: "CREATE",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    };
+    await v3Db.put("messages", msg);
+    await v3Db.put("versions", ver);
+    v3Db.close();
+
+    const store = getStore(userId);
+    expect(await store.getMessage(messageId)).toEqual(msg);
+    expect(await store.getVersions(messageId)).toEqual([ver]);
+    expect(await store.listPendingEdits()).toEqual([]);
+
+    const saved = await store.savePendingEdit({
+      messageId,
+      conversationId,
+      sentBody: "AAEC",
+      newText: "edited",
+      plaintext: JSON.stringify({ type: "TEXT", text: "edited" }),
+      sentAt: "2026-12-01T10:01:00.000Z",
+    });
+    expect(saved.tempVersionNo).toBe(2);
+    expect(await store.getPendingEdit(messageId)).toEqual(saved);
   });
 });

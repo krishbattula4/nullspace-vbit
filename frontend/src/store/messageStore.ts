@@ -65,6 +65,19 @@ export interface ConversationMetaRecord {
   historyComplete: boolean;
 }
 
+export interface PendingEditRecord {
+  messageId: string;
+  conversationId: string;
+  tempVersionNo: number;
+  /** Exact base64 ciphertext body sent in the EDIT frame. Never logged; excluded from backups. */
+  sentBody: string;
+  /** Plaintext text the user typed, kept so a failed/rejected edit can offer "Try again". */
+  newText: string;
+  /** Encoded MessagePayload JSON stored under [messageId, tempVersionNo] while pending. */
+  plaintext: string;
+  sentAt: string; // ISO 8601 UTC
+}
+
 export interface LatestMessageEntry {
   message: MessageRecord;
   latestVersion?: VersionRecord;
@@ -105,6 +118,10 @@ export interface MessageDBSchema extends DBSchema {
       byReceivedAt: string;
     };
   };
+  pendingEdits: {
+    key: string;
+    value: PendingEditRecord;
+  };
 }
 
 const STATUS_RANK: Record<MessageStatus, number> = {
@@ -137,7 +154,7 @@ export class MessageStore {
     }
 
     const dbName = this.dbName;
-    const db = await openDB<MessageDBSchema>(dbName, 3, {
+    const db = await openDB<MessageDBSchema>(dbName, 4, {
       upgrade(database, oldVersion) {
         if (oldVersion < 1) {
           if (!database.objectStoreNames.contains("messages")) {
@@ -179,6 +196,13 @@ export class MessageStore {
           // Schema v3 adds optional sendErrorCode / sendErrorMessage fields on
           // MessageRecord objects in the `messages` store. Existing rows stay
           // intact and simply omit both fields (UI falls back to generic text).
+        }
+        if (oldVersion < 4) {
+          if (!database.objectStoreNames.contains("pendingEdits")) {
+            database.createObjectStore("pendingEdits", {
+              keyPath: "messageId",
+            });
+          }
         }
       },
       blocking() {
@@ -755,6 +779,196 @@ export class MessageStore {
     await db.delete("failedEnvelopes", messageId);
   }
 
+  /**
+   * Atomically persists a single unconfirmed edit for a message along with its
+   * optimistic temp version. Rejects if an unconfirmed edit already exists.
+   */
+  async savePendingEdit(
+    input: Omit<PendingEditRecord, "tempVersionNo">,
+  ): Promise<PendingEditRecord> {
+    const db = await this.getDb();
+    const tx = db.transaction(["versions", "messages", "pendingEdits"], "readwrite");
+    try {
+      const pendingStore = tx.objectStore("pendingEdits");
+      const existingPending = await pendingStore.get(input.messageId);
+      if (existingPending) {
+        void tx.done.catch(() => {});
+        tx.abort();
+        throw new Error("pending_edit_exists");
+      }
+
+      const verStore = tx.objectStore("versions");
+      const msgStore = tx.objectStore("messages");
+      const existingVersions = await verStore.index("byMessage").getAll(input.messageId);
+      const maxVer = existingVersions.reduce((max, v) => Math.max(max, v.versionNo), 0);
+      const tempVersionNo = maxVer + 1;
+
+      const msg = await msgStore.get(input.messageId);
+      await verStore.put({
+        messageId: input.messageId,
+        versionNo: tempVersionNo,
+        plaintext: msg?.deletedAt ? "" : input.plaintext,
+        action: "EDIT",
+        createdAt: input.sentAt,
+      });
+
+      if (msg && (msg.currentVersion === undefined || tempVersionNo > msg.currentVersion)) {
+        msg.currentVersion = tempVersionNo;
+        await msgStore.put(msg);
+      }
+
+      const record: PendingEditRecord = {
+        ...input,
+        tempVersionNo,
+      };
+      await pendingStore.put(record);
+      await tx.done;
+      return record;
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Transaction may already be aborted.
+      }
+      throw err;
+    }
+  }
+
+  async getPendingEdit(messageId: string): Promise<PendingEditRecord | undefined> {
+    const db = await this.getDb();
+    return db.get("pendingEdits", messageId);
+  }
+
+  async listPendingEdits(conversationId?: string): Promise<PendingEditRecord[]> {
+    const db = await this.getDb();
+    const all = await db.getAll("pendingEdits");
+    if (conversationId) {
+      return all.filter((rec) => rec.conversationId === conversationId);
+    }
+    return all;
+  }
+
+  /**
+   * Confirms a pending edit using the server-assigned version_no and timestamp.
+   * Removes the temporary version if its number differs from the server's.
+   */
+  async confirmPendingEdit(
+    messageId: string,
+    serverVersionNo: number,
+    serverCreatedAt: string,
+  ): Promise<boolean> {
+    const db = await this.getDb();
+    const tx = db.transaction(["versions", "messages", "pendingEdits"], "readwrite");
+    const pendingStore = tx.objectStore("pendingEdits");
+    const pending = await pendingStore.get(messageId);
+    if (!pending) {
+      await tx.done;
+      return false;
+    }
+
+    const verStore = tx.objectStore("versions");
+    const msgStore = tx.objectStore("messages");
+    const msg = await msgStore.get(messageId);
+
+    if (pending.tempVersionNo !== serverVersionNo && pending.tempVersionNo >= 2) {
+      await verStore.delete([messageId, pending.tempVersionNo]);
+    }
+
+    await verStore.put({
+      messageId,
+      versionNo: serverVersionNo,
+      plaintext: msg?.deletedAt ? "" : pending.plaintext,
+      action: "EDIT",
+      createdAt: serverCreatedAt,
+    });
+
+    if (msg) {
+      const remaining = await verStore.index("byMessage").getAll(messageId);
+      msg.currentVersion = remaining.reduce((max, v) => Math.max(max, v.versionNo), 0);
+      await msgStore.put(msg);
+    }
+
+    await pendingStore.delete(messageId);
+    await tx.done;
+    return true;
+  }
+
+  /**
+   * Removes a pending edit and its temporary version, restoring currentVersion
+   * to the highest remaining version. Never removes version 1 (CREATE).
+   */
+  async rejectPendingEdit(messageId: string): Promise<PendingEditRecord | undefined> {
+    const db = await this.getDb();
+    const tx = db.transaction(["versions", "messages", "pendingEdits"], "readwrite");
+    const pendingStore = tx.objectStore("pendingEdits");
+    const pending = await pendingStore.get(messageId);
+    if (!pending) {
+      await tx.done;
+      return undefined;
+    }
+
+    const verStore = tx.objectStore("versions");
+    const msgStore = tx.objectStore("messages");
+
+    if (pending.tempVersionNo >= 2) {
+      await verStore.delete([messageId, pending.tempVersionNo]);
+    }
+
+    const msg = await msgStore.get(messageId);
+    if (msg) {
+      const remaining = await verStore.index("byMessage").getAll(messageId);
+      msg.currentVersion = remaining.reduce((max, v) => Math.max(max, v.versionNo), 0);
+      await msgStore.put(msg);
+    }
+
+    await pendingStore.delete(messageId);
+    await tx.done;
+    return pending;
+  }
+
+  /**
+   * Returns the server id of the oldest confirmed message strictly newer than
+   * `messageId` in `conversationId`, or null if `messageId` is the newest confirmed.
+   */
+  async getNextNewerConfirmedId(
+    conversationId: string,
+    messageId: string,
+  ): Promise<string | null> {
+    const db = await this.getDb();
+    const tx = db.transaction("messages", "readonly");
+    const msg = await tx.store.get(messageId);
+    if (!msg || msg.conversationId !== conversationId) {
+      await tx.done;
+      return null;
+    }
+
+    const index = tx.store.index("byConversationTime");
+    const range = IDBKeyRange.bound(
+      [conversationId, msg.createdAt, msg.id],
+      [conversationId, []],
+      true,
+      false,
+    );
+    let cursor = await index.openCursor(range, "next");
+    while (cursor) {
+      const rec = cursor.value;
+      if (rec.conversationId !== conversationId) {
+        break;
+      }
+      const isUnconfirmed =
+        rec.status === "SENDING" ||
+        rec.status === "FAILED" ||
+        (rec.clientMsgId !== undefined && rec.id === rec.clientMsgId);
+      if (!isUnconfirmed) {
+        await tx.done;
+        return rec.id;
+      }
+      cursor = await cursor.continue();
+    }
+    await tx.done;
+    return null;
+  }
+
   async getHistoryState(
     conversationId: string,
   ): Promise<ConversationMetaRecord | undefined> {
@@ -779,24 +993,65 @@ export class MessageStore {
 
   async exportSnapshot(): Promise<MessageStoreSnapshot> {
     const db = await this.getDb();
-    const tx = db.transaction(["messages", "versions", "meta"], "readonly");
-    const [messages, versions, meta] = await Promise.all([
+    const tx = db.transaction(["messages", "versions", "meta", "pendingEdits"], "readonly");
+    const [rawMessages, rawVersions, meta, pendingEdits] = await Promise.all([
       tx.objectStore("messages").getAll(),
       tx.objectStore("versions").getAll(),
       tx.objectStore("meta").getAll(),
+      tx.objectStore("pendingEdits").getAll(),
     ]);
     await tx.done;
+
+    if (pendingEdits.length === 0) {
+      return { messages: rawMessages, versions: rawVersions, meta };
+    }
+
+    const pendingTempByMsg = new Map<string, number>();
+    for (const p of pendingEdits) {
+      pendingTempByMsg.set(p.messageId, p.tempVersionNo);
+    }
+
+    const versions = rawVersions.filter(
+      (v) => pendingTempByMsg.get(v.messageId) !== v.versionNo,
+    );
+
+    const maxVerByMsg = new Map<string, number>();
+    for (const v of versions) {
+      const prev = maxVerByMsg.get(v.messageId) ?? 0;
+      if (v.versionNo > prev) {
+        maxVerByMsg.set(v.messageId, v.versionNo);
+      }
+    }
+
+    const messages = rawMessages.map((msg) => {
+      const pendingTemp = pendingTempByMsg.get(msg.id);
+      if (pendingTemp === undefined) {
+        return msg;
+      }
+      const nextCurrent = maxVerByMsg.get(msg.id) ?? Math.max(1, pendingTemp - 1);
+      return {
+        ...msg,
+        currentVersion: nextCurrent,
+      };
+    });
+
     return { messages, versions, meta };
   }
 
   async restoreSnapshot(snapshot: MessageStoreSnapshot): Promise<void> {
     const db = await this.getDb();
-    const tx = db.transaction(["messages", "versions", "meta"], "readwrite");
+    const tx = db.transaction(["messages", "versions", "meta", "pendingEdits"], "readwrite");
     try {
       const msgStore = tx.objectStore("messages");
       const verStore = tx.objectStore("versions");
       const metaStore = tx.objectStore("meta");
-      await Promise.all([msgStore.clear(), verStore.clear(), metaStore.clear()]);
+      const pendingStore = tx.objectStore("pendingEdits");
+      await Promise.all([
+        msgStore.clear(),
+        verStore.clear(),
+        metaStore.clear(),
+        pendingStore.clear(),
+      ]);
       for (const msg of snapshot.messages) {
         await msgStore.put(msg);
       }

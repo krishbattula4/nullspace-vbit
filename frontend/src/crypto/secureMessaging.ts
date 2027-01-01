@@ -4,6 +4,7 @@ import type {
   MessageRecord,
   MessageStatus,
   DecryptErrorCode,
+  PendingEditRecord,
 } from "../store/messageStore";
 import {
   type ClientFrame,
@@ -41,6 +42,7 @@ export type MessageActionErrorCode =
   | "not_text"
   | "empty"
   | "unchanged"
+  | "edit_pending"
   | "already_read"
   | "not_read";
 
@@ -86,6 +88,8 @@ export class SecureMessenger {
 
   private peerLocks = new Map<string, Promise<void>>();
   private listeners = new Map<SecureMessengerEvent, Set<SecureMessengerEventHandler>>();
+  private inFlightEditSending = new Set<string>();
+  private inFlightEditRejected = new Set<string>();
   private lastMicros = 0;
 
   /**
@@ -154,7 +158,14 @@ export class SecureMessenger {
   ): () => void;
   on(
     event: "actionRejected",
-    handler: (data: { messageId: string; code: string; detail?: string }) => void | Promise<void>,
+    handler: (data: {
+      messageId: string;
+      code: string;
+      detail?: string;
+      action?: "EDIT";
+      rejectedVersionNo?: number;
+      rejectedText?: string;
+    }) => void | Promise<void>,
   ): () => void;
   on(
     event: "synced",
@@ -390,6 +401,9 @@ export class SecureMessenger {
     if (msg.retractedAt) {
       return { allowed: false, reason: "retracted" };
     }
+    if (await this.messages.getPendingEdit(messageId)) {
+      return { allowed: false, reason: "edit_pending" };
+    }
 
     const versions = await this.messages.getVersions(messageId);
     const latest = versions[versions.length - 1];
@@ -504,27 +518,112 @@ export class SecureMessenger {
       // Encrypt with sessions.encrypt(peerId, plaintext) (IdentityChangedError propagates untouched)
       const envelope = await this.sessions.encrypt(peerId, plaintext);
 
-      // Send edit frame over wire
+      const targetMsg = await this.messages.getMessage(messageId);
+      if (!targetMsg) {
+        throw new MessageActionError("not_found");
+      }
+
+      // Persist the single pending edit + exact sent ciphertext BEFORE calling send(),
+      // so reloads and re-entrant ERROR frames before send() resolves are handled cleanly.
+      const sentAt = this.nextCreatedAt();
+      let pending: PendingEditRecord;
+      try {
+        pending = await this.messages.savePendingEdit({
+          messageId,
+          conversationId: targetMsg.conversationId,
+          sentBody: envelope.body,
+          newText,
+          plaintext,
+          sentAt,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === "pending_edit_exists") {
+          throw new MessageActionError("edit_pending");
+        }
+        throw err;
+      }
+
       const frame = editFrame(messageId, envelope.type, envelope.body);
-      await this.send(frame);
+      this.inFlightEditSending.add(messageId);
+      this.inFlightEditRejected.delete(messageId);
+      try {
+        await this.send(frame);
+      } catch (err) {
+        this.inFlightEditRejected.delete(messageId);
+        await this.messages.rejectPendingEdit(messageId);
+        throw err;
+      } finally {
+        this.inFlightEditSending.delete(messageId);
+      }
 
-      // ONLY if send did not throw, add the new version locally
-      const currentVersions = await this.messages.getVersions(messageId);
-      const maxVer = currentVersions.reduce((max, v) => Math.max(max, v.versionNo), 0);
-      const versionNo = maxVer + 1;
-      const createdAt = this.nextCreatedAt();
-
-      await this.messages.addVersion({
-        messageId,
-        versionNo,
-        plaintext,
-        action: "EDIT",
-        createdAt,
-      });
-
-      this.emit("update", { messageId, versionNo });
-      return { versionNo };
+      const wasRejectedInFlight = this.inFlightEditRejected.delete(messageId);
+      if (!wasRejectedInFlight) {
+        this.emit("update", { messageId, versionNo: pending.tempVersionNo });
+      }
+      return { versionNo: pending.tempVersionNo };
     });
+  }
+
+  /**
+   * Reconciles a pending own edit against the authoritative server history entry
+   * for that message by matching the exact base64 ciphertext body that was sent.
+   */
+  async confirmEditFromHistory(
+    pending: PendingEditRecord,
+    serverMsg: ServerHistoryMessage,
+  ): Promise<"confirmed" | "deleted" | "retracted" | "not_found_yet"> {
+    const delVersion =
+      serverMsg.versions.find((v) => v.action === "DELETE") ??
+      serverMsg.versions.find((v) => v.erasedAt !== null);
+    if (delVersion) {
+      await this.messages.rejectPendingEdit(pending.messageId);
+      const local = await this.messages.getMessage(pending.messageId);
+      if (local && !local.deletedAt) {
+        await this.messages.markDeleted(pending.messageId, {
+          at: delVersion.createdAt,
+          by: delVersion.actorId,
+        });
+      }
+      this.emit("update", { messageId: pending.messageId, deleted: true });
+      return "deleted";
+    }
+
+    const retractVersion = serverMsg.versions.find((v) => v.action === "RETRACT");
+    if (retractVersion) {
+      await this.messages.rejectPendingEdit(pending.messageId);
+      const local = await this.messages.getMessage(pending.messageId);
+      if (local && !local.retractedAt && !local.deletedAt) {
+        await this.messages.markRetracted(pending.messageId, {
+          at: retractVersion.createdAt,
+          by: retractVersion.actorId,
+        });
+      }
+      this.emit("update", { messageId: pending.messageId, retracted: true });
+      return "retracted";
+    }
+
+    const matched = serverMsg.versions.find(
+      (v) =>
+        v.action === "EDIT" &&
+        v.erasedAt === null &&
+        v.ciphertext === pending.sentBody,
+    );
+    if (matched) {
+      const confirmed = await this.messages.confirmPendingEdit(
+        pending.messageId,
+        matched.versionNo,
+        matched.createdAt,
+      );
+      if (confirmed) {
+        this.emit("update", {
+          messageId: pending.messageId,
+          versionNo: matched.versionNo,
+        });
+      }
+      return "confirmed";
+    }
+
+    return "not_found_yet";
   }
 
   async sendDelete(peerId: string, messageId: string): Promise<void> {
@@ -1359,6 +1458,24 @@ export class SecureMessenger {
           });
         }
         if (frame.message_id) {
+          if (!frame.client_msg_id) {
+            const rejectedPending = await this.messages.rejectPendingEdit(frame.message_id);
+            if (rejectedPending) {
+              if (this.inFlightEditSending.has(frame.message_id)) {
+                this.inFlightEditRejected.add(frame.message_id);
+              }
+              this.emit("update", { messageId: frame.message_id });
+              this.emit("actionRejected", {
+                messageId: frame.message_id,
+                code: frame.code,
+                detail: frame.detail,
+                action: "EDIT",
+                rejectedVersionNo: rejectedPending.tempVersionNo,
+                rejectedText: rejectedPending.newText,
+              });
+              break;
+            }
+          }
           // An EDIT, DELETE or RETRACT of this message was refused. Nothing changed locally
           // (deletes and retracts are only applied when the server confirms them), so the UI
           // just needs to tell the user which message and why.

@@ -105,6 +105,8 @@ const IDLE_TRANSPORT_SNAPSHOT: MessagingTransportSnapshot = {
   drafts: {},
   peerTrustStates: {},
   peerKeyChangeTokens: {},
+  editingTarget: null,
+  editErrors: {},
 };
 
 const IDLE_TRANSPORT_STATE: InternalTransportState = {
@@ -442,6 +444,30 @@ export function MessagingProvider({
       markConversationRead: (conversationId: string) => {
         activeTransport?.markConversationRead(conversationId);
       },
+      startEdit: (conversationId: string, messageId: string, initialText?: string) => {
+        if (!activeTransport?.startEdit) {
+          return { ok: false as const, code: "send_failed", error: "Editing is not available." };
+        }
+        return activeTransport.startEdit(conversationId, messageId, initialText);
+      },
+      cancelEdit: () => {
+        activeTransport?.cancelEdit?.();
+      },
+      saveEdit: async (newText: string) => {
+        if (!activeTransport?.saveEdit) {
+          return { ok: false as const, code: "send_failed", error: "Editing is not available." };
+        }
+        return activeTransport.saveEdit(newText);
+      },
+      retryRejectedEdit: (conversationId: string, messageId: string) => {
+        if (!activeTransport?.retryRejectedEdit) {
+          return { ok: false as const, code: "send_failed", error: "Editing is not available." };
+        }
+        return activeTransport.retryRejectedEdit(conversationId, messageId);
+      },
+      clearEditError: (messageId: string) => {
+        activeTransport?.clearEditError?.(messageId);
+      },
       reloadSession: () => {
         setSessionRevision((n) => n + 1);
       },
@@ -473,6 +499,8 @@ export function MessagingProvider({
       drafts: snap.drafts,
       peerTrustStates: snap.peerTrustStates ?? {},
       peerKeyChangeTokens: snap.peerKeyChangeTokens ?? {},
+      editingTarget: snap.editingTarget ?? null,
+      editErrors: snap.editErrors ?? {},
       ...transportActions,
     };
   }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);

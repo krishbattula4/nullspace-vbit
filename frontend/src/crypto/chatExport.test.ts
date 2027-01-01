@@ -1646,4 +1646,157 @@ describe("Chat Export & Import (P7.5 + P7.6)", () => {
     const localIdsAscending = messages.map((m) => m.id).reverse();
     expect(localIdsAscending).toEqual(expectedIds);
   });
+
+  it("P5.3: exportChats skips unconfirmed pending edit versions and adjusts currentVersion", async () => {
+    const { store, userId } = createStore("pending_edit_skip");
+    const convId = "c5555555-5555-4555-8555-555555555555";
+    const msgId = "55555555-5555-4555-8555-555555555555";
+
+    await store.putMessage({
+      id: msgId,
+      conversationId: convId,
+      senderId: userId,
+      createdAt: "2026-03-01T10:00:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: msgId,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "confirmed v1" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T10:00:00.000000Z",
+    });
+    await store.savePendingEdit({
+      messageId: msgId,
+      conversationId: convId,
+      sentBody: "PENDING_BODY==",
+      newText: "unconfirmed v2",
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "unconfirmed v2" }),
+      sentAt: "2026-03-01T10:01:00.000000Z",
+    });
+
+    const exportRes = await exportChats({
+      messages: store,
+      userId,
+      conversations: [{ id: convId, peerId: "peer_p53" }],
+      passphrase: TEST_PASSPHRASE,
+      testOverrides: { kdfIterations: FAST_ITERATIONS },
+    });
+
+    expect(exportRes.counts.messages).toBe(1);
+    expect(exportRes.counts.versions).toBe(1);
+
+    const freshStore = createStore("pending_edit_skip_restore").store;
+    await importChats({
+      file: exportRes.bytes,
+      passphrase: TEST_PASSPHRASE,
+      messages: freshStore,
+      userId,
+      testOverrides: { minKdfIterations: FAST_ITERATIONS },
+    });
+
+    const restoredMsg = await freshStore.getMessage(msgId);
+    const restoredVersions = await freshStore.getVersions(msgId);
+    expect(restoredMsg?.currentVersion).toBe(1);
+    expect(restoredVersions).toHaveLength(1);
+    expect(restoredVersions[0].plaintext).toContain("confirmed v1");
+    expect(restoredVersions[0].plaintext).not.toContain("unconfirmed v2");
+  });
+
+  it("P5.3 coverage: exportChats adjusts currentVersion for a deleted message with a pending edit and handles stores without getPendingEdit", async () => {
+    const { store, userId } = createStore("pending_edit_deleted");
+    const convId = "c6666666-6666-4666-8666-666666666666";
+    const delMatchId = "66666666-6666-4666-8666-666666666661";
+    const delNoMatchId = "66666666-6666-4666-8666-666666666662";
+    const liveId = "66666666-6666-4666-8666-666666666663";
+
+    await store.putMessage({
+      id: delMatchId,
+      conversationId: convId,
+      senderId: userId,
+      createdAt: "2026-03-01T10:00:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+      deletedAt: "2026-03-01T10:02:00.000000Z",
+      deletedBy: userId,
+    });
+    await store.addVersion({
+      messageId: delMatchId,
+      versionNo: 1,
+      plaintext: "",
+      action: "CREATE",
+      createdAt: "2026-03-01T10:00:00.000000Z",
+    });
+    // Pending edit bumped currentVersion to 2 (= tempVersionNo)
+    await store.savePendingEdit({
+      messageId: delMatchId,
+      conversationId: convId,
+      sentBody: "DEL_PENDING==",
+      newText: "should be dropped",
+      plaintext: "",
+      sentAt: "2026-03-01T10:01:00.000000Z",
+    });
+
+    await store.putMessage({
+      id: delNoMatchId,
+      conversationId: convId,
+      senderId: userId,
+      createdAt: "2026-03-01T10:03:00.000000Z",
+      status: "SENT",
+      currentVersion: 3,
+      deletedAt: "2026-03-01T10:04:00.000000Z",
+      deletedBy: userId,
+    });
+
+    await store.putMessage({
+      id: liveId,
+      conversationId: convId,
+      senderId: userId,
+      createdAt: "2026-03-01T10:05:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: liveId,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "live text" }),
+      action: "CREATE",
+      createdAt: "2026-03-01T10:05:00.000000Z",
+    });
+
+    const exportRes = await exportChats({
+      messages: store,
+      userId,
+      conversations: [{ id: convId, peerId: "peer_del" }],
+      passphrase: TEST_PASSPHRASE,
+      testOverrides: { kdfIterations: FAST_ITERATIONS },
+    });
+    expect(exportRes.counts.tombstones).toBe(2);
+
+    const freshStore = createStore("pending_edit_deleted_restore").store;
+    await importChats({
+      file: exportRes.bytes,
+      passphrase: TEST_PASSPHRASE,
+      messages: freshStore,
+      userId,
+      testOverrides: { minKdfIterations: FAST_ITERATIONS },
+    });
+    expect((await freshStore.getMessage(delMatchId))?.currentVersion).toBe(1);
+    expect((await freshStore.getMessage(delNoMatchId))?.currentVersion).toBe(3);
+
+    // Also verify minimal store without getPendingEdit works for both deleted and live messages
+    const minimalStore = {
+      listMessages: store.listMessages.bind(store),
+      getVersions: store.getVersions.bind(store),
+    } as unknown as MessageStore;
+    const minRes = await exportChats({
+      messages: minimalStore,
+      userId,
+      conversations: [{ id: convId, peerId: "peer_del" }],
+      passphrase: TEST_PASSPHRASE,
+      testOverrides: { kdfIterations: FAST_ITERATIONS },
+    });
+    expect(minRes.counts.messages).toBe(3);
+  });
 });

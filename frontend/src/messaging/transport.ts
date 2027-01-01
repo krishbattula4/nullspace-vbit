@@ -72,7 +72,37 @@ export interface TimelineMessage {
   status: MessageDeliveryState;
   errorCode?: string;
   errorMessage?: string;
+  isDeleted?: boolean;
+  isRetracted?: boolean;
+  versionCount?: number;
+  latestVersionNo?: number;
+  canEdit?: boolean;
+  isEditPending?: boolean;
 }
+
+/**
+ * Lightweight edit session target stored in transport snapshot.
+ * Live keystroke text stays strictly local in `MessageComposer` so typing never re-renders the timeline.
+ */
+export interface EditingTarget {
+  conversationId: string;
+  messageId: string;
+  originalText: string;
+  initialText: string;
+  token: number;
+}
+
+export interface EditErrorState {
+  conversationId: string;
+  messageId: string;
+  code: string;
+  message: string;
+  rejectedText: string;
+}
+
+export type SaveEditResult =
+  | { ok: true; closed?: boolean }
+  | { ok: false; error: string; code?: string };
 
 export interface ConversationTimelineState {
   messages: TimelineMessage[];
@@ -96,6 +126,8 @@ export interface MessagingTransportSnapshot {
   drafts: Record<string, string>;
   peerTrustStates?: Record<string, VerificationState>;
   peerKeyChangeTokens?: Record<string, string>;
+  editingTarget?: EditingTarget | null;
+  editErrors?: Record<string, EditErrorState>;
 }
 
 export const EMPTY_TIMELINE_STATE: ConversationTimelineState = {
@@ -126,5 +158,10 @@ export interface MessagingTransport {
   continueWithNewKey(conversationId: string, clientMsgId: string): Promise<SendMessageResult>;
   setDraft(conversationId: string, text: string): void;
   markConversationRead(conversationId: string): void;
+  startEdit?(conversationId: string, messageId: string, initialText?: string): SaveEditResult;
+  cancelEdit?(): void;
+  saveEdit?(newText: string): Promise<SaveEditResult>;
+  retryRejectedEdit?(conversationId: string, messageId: string): SaveEditResult;
+  clearEditError?(messageId: string): void;
   dispose(): void;
 }

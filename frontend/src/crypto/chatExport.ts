@@ -522,6 +522,14 @@ export async function collectExportConversations(
         continue;
       }
       if (msg.deletedAt) {
+        const pendingEdit =
+          typeof messages.getPendingEdit === "function"
+            ? await messages.getPendingEdit(msg.id)
+            : undefined;
+        const currentVersion =
+          pendingEdit !== undefined && msg.currentVersion === pendingEdit.tempVersionNo
+            ? Math.max(1, pendingEdit.tempVersionNo - 1)
+            : (msg.currentVersion ?? 1);
         totalTombstones++;
         totalMessages++;
         exportMessages.push({
@@ -529,7 +537,7 @@ export async function collectExportConversations(
           senderId: msg.senderId,
           createdAt: msg.createdAt,
           status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
-          currentVersion: msg.currentVersion ?? 1,
+          currentVersion,
           deletedAt: msg.deletedAt,
           ...(msg.deletedBy ? { deletedBy: msg.deletedBy } : {}),
           ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
@@ -537,7 +545,14 @@ export async function collectExportConversations(
           versions: [],
         });
       } else {
-        const rawVersions = await messages.getVersions(msg.id);
+        const pendingEdit =
+          typeof messages.getPendingEdit === "function"
+            ? await messages.getPendingEdit(msg.id)
+            : undefined;
+        const allVersions = await messages.getVersions(msg.id);
+        const rawVersions = pendingEdit
+          ? allVersions.filter((v) => v.versionNo !== pendingEdit.tempVersionNo)
+          : allVersions;
         rawVersions.sort((a, b) => a.versionNo - b.versionNo);
         const versions: ExportVersion[] = rawVersions.map((v) => ({
           versionNo: v.versionNo,
@@ -545,6 +560,9 @@ export async function collectExportConversations(
           action: v.action,
           createdAt: v.createdAt,
         }));
+        const currentVersion = pendingEdit
+          ? versions.reduce((max, v) => Math.max(max, v.versionNo), 1)
+          : (msg.currentVersion ?? 1);
         totalVersions += versions.length;
         totalMessages++;
         exportMessages.push({
@@ -552,7 +570,7 @@ export async function collectExportConversations(
           senderId: msg.senderId,
           createdAt: msg.createdAt,
           status: msg.status as "SENT" | "QUEUED" | "DELIVERED" | "READ",
-          currentVersion: msg.currentVersion ?? 1,
+          currentVersion,
           ...(msg.retractedAt ? { retractedAt: msg.retractedAt } : {}),
           ...(msg.retractedBy ? { retractedBy: msg.retractedBy } : {}),
           versions,

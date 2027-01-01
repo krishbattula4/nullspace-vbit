@@ -5,6 +5,9 @@ import type {
   ConnectionStatus,
   ConversationItem,
   ConversationTimelineState,
+  EditErrorState,
+  EditingTarget,
+  SaveEditResult,
   SendMessageResult,
 } from "./transport";
 
@@ -25,6 +28,8 @@ export interface MessagingContextValue {
   drafts: Record<string, string>;
   peerTrustStates?: Record<string, VerificationState>;
   peerKeyChangeTokens?: Record<string, string>;
+  editingTarget?: EditingTarget | null;
+  editErrors?: Record<string, EditErrorState>;
   setActiveConversation: (conversationId: string | null) => void;
   refreshConversations: () => Promise<void>;
   startConversation: (peerId: string) => Promise<ConversationItem>;
@@ -36,6 +41,11 @@ export interface MessagingContextValue {
   continueWithNewKey: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;
   setDraft: (conversationId: string, text: string) => void;
   markConversationRead: (conversationId: string) => void;
+  startEdit?: (conversationId: string, messageId: string, initialText?: string) => SaveEditResult;
+  cancelEdit?: () => void;
+  saveEdit?: (newText: string) => Promise<SaveEditResult>;
+  retryRejectedEdit?: (conversationId: string, messageId: string) => SaveEditResult;
+  clearEditError?: (messageId: string) => void;
   reloadSession?: () => void;
 }
 
