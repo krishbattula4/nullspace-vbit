@@ -664,4 +664,417 @@ describe("MessageComposer", () => {
     createUrl.mockRestore();
     revokeUrl.mockRestore();
   });
+
+  it("P6.8: mic replaces Send when empty, enforces 500 ms cooldown, keeps recording on refused send, stops/keeps on edit, blocks double tap, and discards on chat switch", async () => {
+    const user = userEvent.setup();
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:voice-preview");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fakeWebm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
+    const stopTrack = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+      getAudioTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+    } as unknown as MediaStream;
+
+    const origMediaDevices = navigator.mediaDevices;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    const origPerfNow = performance.now.bind(performance);
+    let perfMs = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfMs);
+
+    const getUserMedia = vi.fn(async () => fakeStream);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    class MockMediaRecorder {
+      state = "inactive";
+      mimeType = "audio/webm;codecs=opus";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      start() { this.state = "recording"; }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob([fakeWebm], { type: "audio/webm" }) });
+        queueMicrotask(() => this.onstop?.());
+      }
+      static isTypeSupported() { return true; }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MockMediaRecorder;
+
+    try {
+      const sendVoice = vi.fn(
+        async (
+          _cid: string,
+          _rec: unknown,
+          _opts?: { onBubbleCreated?: () => void },
+        ): Promise<{ ok: true; clientMsgId: string } | { ok: false; error: string }> => {
+          void _opts;
+          return { ok: false, error: "Not connected. Wait for connection to send." };
+        },
+      );
+      const useMsgSpy = vi.spyOn(useMessagingModule, "useMessaging");
+      useMsgSpy.mockReturnValue(makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }));
+
+      const { rerender } = render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      const micBtn = screen.getByRole("button", { name: "Record voice message" });
+      expect(micBtn).toBeInTheDocument();
+
+      // Start recording -> focus moves to Stop
+      await user.click(micBtn);
+      const stopBtn = await screen.findByRole("button", { name: "Stop recording" });
+      expect(stopBtn).toHaveFocus();
+
+      // Starting edit while recording stops and keeps recording; preview hides during edit
+      useMsgSpy.mockReturnValue(
+        makeMessagingValue({
+          sendVoice,
+          drafts: { "c-1": "" },
+          editingTarget: { conversationId: "c-1", messageId: "m-1", originalText: "old", initialText: "old", token: 1 },
+        }),
+      );
+      perfMs = 3_500;
+      rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      await waitFor(() => expect(stopTrack).toHaveBeenCalled());
+      expect(screen.queryByRole("region", { name: "Voice message preview" })).not.toBeInTheDocument();
+
+      // Cancel edit -> preview returns intact!
+      useMsgSpy.mockReturnValue(makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }));
+      rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      expect(await screen.findByRole("region", { name: "Voice message preview" })).toBeInTheDocument();
+
+      // Pre-bubble refusal keeps the recording in preview! (wait past the 600 ms accidental-send guard)
+      const sendVoiceBtn = screen.getByRole("button", { name: "Send voice message" });
+      await new Promise((r) => setTimeout(r, 620));
+      await user.click(sendVoiceBtn);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Not connected");
+      expect(screen.getByRole("region", { name: "Voice message preview" })).toBeInTheDocument();
+
+      // Double-tap sends once; onBubbleCreated clears preview and returns focus to mic button
+      sendVoice.mockImplementationOnce(async (_cid, _rec, opts?: { onBubbleCreated?: () => void }) => {
+        opts?.onBubbleCreated?.();
+        return { ok: true as const, clientMsgId: "v-1" } as never;
+      });
+      const prevCalls = sendVoice.mock.calls.length;
+      fireEvent.click(sendVoiceBtn);
+      fireEvent.click(sendVoiceBtn);
+      expect(sendVoice).toHaveBeenCalledTimes(prevCalls + 1);
+      await waitFor(() => {
+        expect(screen.queryByRole("region", { name: "Voice message preview" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Record voice message" })).toHaveFocus();
+      });
+
+      // 500 ms cooldown blocks immediate mic tap after send
+      getUserMedia.mockClear();
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      // Cancel sends nothing; switching chats discards recording
+      await new Promise((r) => setTimeout(r, 520));
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      await screen.findByRole("button", { name: "Stop recording" });
+      await user.click(screen.getByRole("button", { name: "Cancel recording" }));
+      expect(screen.getByRole("button", { name: "Record voice message" })).toHaveFocus();
+
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      await screen.findByRole("button", { name: "Stop recording" });
+      rerender(<MessageComposer conversationId="c-2" peerDisplayName="Carol" />);
+      expect(screen.queryByRole("region", { name: "Recording voice message" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Voice message preview" })).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices });
+      (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+      vi.spyOn(performance, "now").mockImplementation(origPerfNow);
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
+
+  it("P6.8 review: Edit opened during permission prompt cancels request and stops late stream tracks", async () => {
+    const user = userEvent.setup();
+    const stopTrack = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+      getAudioTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+    } as unknown as MediaStream;
+
+    let resolvePermission!: (s: MediaStream) => void;
+    const getUserMedia = vi.fn(
+      () => new Promise<MediaStream>((resolve) => { resolvePermission = resolve; }),
+    );
+    const origMediaDevices = navigator.mediaDevices;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    class MockMediaRecorder {
+      state = "inactive";
+      mimeType = "audio/webm;codecs=opus";
+      ondataavailable = null;
+      onstop = null;
+      onerror = null;
+      start() { this.state = "recording"; }
+      stop() { this.state = "inactive"; }
+      static isTypeSupported() { return true; }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MockMediaRecorder;
+
+    try {
+      const sendVoice = vi.fn();
+      const useMsgSpy = vi.spyOn(useMessagingModule, "useMessaging");
+      useMsgSpy.mockReturnValue(makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }));
+
+      const { rerender } = render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      // Open Edit while permission prompt is still open ("requesting").
+      useMsgSpy.mockReturnValue(
+        makeMessagingValue({
+          sendVoice,
+          drafts: { "c-1": "" },
+          editingTarget: { conversationId: "c-1", messageId: "m-1", originalText: "old", initialText: "old", token: 1 },
+        }),
+      );
+      rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+
+      // User now grants mic permission after Edit opened: tracks MUST be stopped immediately, nothing recorded.
+      await act(async () => {
+        resolvePermission(fakeStream);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+
+      // Closing Edit must show neither recording bar nor preview.
+      useMsgSpy.mockReturnValue(makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }));
+      rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      expect(screen.queryByRole("region", { name: "Recording voice message" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Voice message preview" })).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices });
+      (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+    }
+  });
+
+  it("P6.8 review: double click on Stop does not send and keeps preview; Send works after 600 ms", async () => {
+    const user = userEvent.setup();
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:voice-guard");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fakeWebm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
+    const stopTrack = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+      getAudioTracks: () => [{ stop: stopTrack, addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+    } as unknown as MediaStream;
+
+    const origMediaDevices = navigator.mediaDevices;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    const origPerfNow = performance.now.bind(performance);
+    let perfMs = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfMs);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => fakeStream) },
+    });
+    class MockMediaRecorder {
+      state = "inactive";
+      mimeType = "audio/webm;codecs=opus";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror = null;
+      start() { this.state = "recording"; }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob([fakeWebm], { type: "audio/webm" }) });
+        queueMicrotask(() => this.onstop?.());
+      }
+      static isTypeSupported() { return true; }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MockMediaRecorder;
+
+    try {
+      const sendVoice = vi.fn(async (_cid, _rec, opts?: { onBubbleCreated?: () => void }) => {
+        opts?.onBubbleCreated?.();
+        return { ok: true as const, clientMsgId: "v-guard" };
+      });
+      vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
+        makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }),
+      );
+
+      render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      const stopBtn = await screen.findByRole("button", { name: "Stop recording" });
+      perfMs = 3_000;
+      fireEvent.click(stopBtn);
+
+      const sendVoiceBtn = await screen.findByRole("button", { name: "Send voice message" });
+      // Focus stays on Send and button is NOT disabled.
+      expect(sendVoiceBtn).toHaveFocus();
+      expect(sendVoiceBtn).toBeEnabled();
+
+      // Immediate second click (double click on Stop turning into Send) must NOT send.
+      fireEvent.click(sendVoiceBtn);
+      expect(sendVoice).not.toHaveBeenCalled();
+      expect(screen.getByRole("region", { name: "Voice message preview" })).toBeInTheDocument();
+
+      // After 600 ms, Send works cleanly.
+      await new Promise((r) => setTimeout(r, 620));
+      await user.click(sendVoiceBtn);
+      await waitFor(() => expect(sendVoice).toHaveBeenCalledTimes(1));
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices });
+      (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+      vi.spyOn(performance, "now").mockImplementation(origPerfNow);
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
+
+  it("P6.8 review: repeated Enter keydown on Stop, Send voice and mic does nothing", async () => {
+    const user = userEvent.setup();
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:voice-repeat");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fakeWebm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
+    const fakeStream = {
+      getTracks: () => [{ stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+      getAudioTracks: () => [{ stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+    } as unknown as MediaStream;
+
+    const origMediaDevices = navigator.mediaDevices;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    const origPerfNow = performance.now.bind(performance);
+    let perfMs = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfMs);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => fakeStream) },
+    });
+    class MockMediaRecorder {
+      state = "inactive";
+      mimeType = "audio/webm;codecs=opus";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror = null;
+      start() { this.state = "recording"; }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob([fakeWebm], { type: "audio/webm" }) });
+        queueMicrotask(() => this.onstop?.());
+      }
+      static isTypeSupported() { return true; }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MockMediaRecorder;
+
+    try {
+      const sendVoice = vi.fn();
+      vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
+        makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }),
+      );
+
+      render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      const micBtn = screen.getByRole("button", { name: "Record voice message" });
+
+      // Repeated Enter/Space on mic button must call preventDefault.
+      const micRepeatEnter = fireEvent.keyDown(micBtn, { key: "Enter", repeat: true });
+      const micRepeatSpace = fireEvent.keyDown(micBtn, { key: " ", repeat: true });
+      expect(micRepeatEnter).toBe(false);
+      expect(micRepeatSpace).toBe(false);
+
+      // Start recording normally.
+      await user.click(micBtn);
+      const stopBtn = await screen.findByRole("button", { name: "Stop recording" });
+      const stopRepeatEnter = fireEvent.keyDown(stopBtn, { key: "Enter", repeat: true });
+      const stopRepeatSpace = fireEvent.keyDown(stopBtn, { key: " ", repeat: true });
+      expect(stopRepeatEnter).toBe(false);
+      expect(stopRepeatSpace).toBe(false);
+
+      // Stop recording normally.
+      perfMs = 3_000;
+      await user.click(stopBtn);
+      const sendVoiceBtn = await screen.findByRole("button", { name: "Send voice message" });
+      const sendRepeatEnter = fireEvent.keyDown(sendVoiceBtn, { key: "Enter", repeat: true });
+      const sendRepeatSpace = fireEvent.keyDown(sendVoiceBtn, { key: " ", repeat: true });
+      expect(sendRepeatEnter).toBe(false);
+      expect(sendRepeatSpace).toBe(false);
+      expect(sendVoice).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices });
+      (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+      vi.spyOn(performance, "now").mockImplementation(origPerfNow);
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
+
+  it("P6.8 review: outside pause and outside play update the composer preview Play/Pause button", async () => {
+    const user = userEvent.setup();
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:voice-sync");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fakeWebm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
+    const fakeStream = {
+      getTracks: () => [{ stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+      getAudioTracks: () => [{ stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }],
+    } as unknown as MediaStream;
+
+    const origMediaDevices = navigator.mediaDevices;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+    const origPerfNow = performance.now.bind(performance);
+    let perfMs = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => perfMs);
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => fakeStream) },
+    });
+    class MockMediaRecorder {
+      state = "inactive";
+      mimeType = "audio/webm;codecs=opus";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror = null;
+      start() { this.state = "recording"; }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob([fakeWebm], { type: "audio/webm" }) });
+        queueMicrotask(() => this.onstop?.());
+      }
+      static isTypeSupported() { return true; }
+    }
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = MockMediaRecorder;
+
+    try {
+      const sendVoice = vi.fn();
+      vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
+        makeMessagingValue({ sendVoice, drafts: { "c-1": "" } }),
+      );
+
+      render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+      await user.click(screen.getByRole("button", { name: "Record voice message" }));
+      await screen.findByRole("button", { name: "Stop recording" });
+      perfMs = 3_000;
+      await user.click(screen.getByRole("button", { name: "Stop recording" }));
+      await screen.findByRole("region", { name: "Voice message preview" });
+
+      const previewAudio = document.querySelector("audio") as HTMLAudioElement;
+      await user.click(screen.getByRole("button", { name: "Play preview" }));
+      expect(screen.getByRole("button", { name: "Pause preview" })).toBeInTheDocument();
+
+      // Outside pause sets button back to Play preview.
+      Object.defineProperty(previewAudio, "paused", { configurable: true, get: () => true });
+      Object.defineProperty(previewAudio, "ended", { configurable: true, get: () => false });
+      fireEvent.pause(previewAudio);
+      expect(screen.getByRole("button", { name: "Play preview" })).toBeInTheDocument();
+
+      // Outside play sets button back to Pause preview.
+      fireEvent.play(previewAudio);
+      expect(screen.getByRole("button", { name: "Pause preview" })).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices });
+      (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+      vi.spyOn(performance, "now").mockImplementation(origPerfNow);
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+    }
+  });
 });

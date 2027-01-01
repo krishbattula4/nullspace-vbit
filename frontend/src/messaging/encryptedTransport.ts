@@ -26,6 +26,8 @@ import {
 } from "../lib/draftStore";
 import { normalizeTimestamp, type ServerHistoryMessage } from "../lib/history";
 import type { PreparedImage } from "../lib/imagePrep";
+import { getMessageMediaKind, type MediaKind } from "../lib/mediaKind";
+import type { RecordedVoice } from "../lib/voiceRecorder";
 import {
   clearMediaCache,
   deleteCachedMediaBlob,
@@ -258,40 +260,45 @@ function parseIsoMs(ts: string): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
-function mapUploadFailure(err: unknown): FailedSendReason {
+function mapUploadFailure(err: unknown, kind: MediaKind = "photo"): FailedSendReason {
+  const isVoice = kind === "voice";
+  const singular = isVoice ? "this voice message" : "this photo";
+  const plural = isVoice ? "voice messages" : "photos";
   if (err instanceof MediaUploadError) {
     if (err.status === 413) {
       return {
         errorCode: "media_too_large",
-        errorMessage: "This photo is too large to upload (max 5 MB).",
+        errorMessage: isVoice
+          ? "This voice message is too large to upload (max 5 MB)."
+          : "This photo is too large to upload (max 5 MB).",
       };
     }
     if (err.status === 429) {
       return {
         errorCode: "rate_limited",
-        errorMessage: "You're uploading photos too quickly. Please wait a moment and try again.",
+        errorMessage: `You're uploading ${plural} too quickly. Please wait a moment and try again.`,
       };
     }
     if (err.status === 403) {
       return {
         errorCode: "forbidden",
-        errorMessage: "You don't have permission to upload photos to this chat.",
+        errorMessage: `You don't have permission to upload ${plural} to this chat.`,
       };
     }
     if (err.status && err.status >= 500) {
       return {
         errorCode: "server_error",
-        errorMessage: "The server couldn't save this photo right now. Please try again.",
+        errorMessage: `The server couldn't save ${singular} right now. Please try again.`,
       };
     }
     return {
       errorCode: "upload_failed",
-      errorMessage: "Couldn't upload this photo. Check your connection and try again.",
+      errorMessage: `Couldn't upload ${singular}. Check your connection and try again.`,
     };
   }
   return {
     errorCode: "upload_failed",
-    errorMessage: "Couldn't encrypt or upload this photo. Please try again.",
+    errorMessage: `Couldn't encrypt or upload ${singular}. Please try again.`,
   };
 }
 
@@ -302,7 +309,9 @@ interface PendingMediaEntry {
   conversationId: string;
   peerId: string;
   createdAt: string;
-  prepared: PreparedImage;
+  kind: MediaKind;
+  prepared: { bytes: Uint8Array; blob: Blob; mime: string };
+  durationMs?: number;
   localPreviewUrl: string;
   encrypted?: EncryptedMedia;
   mediaId?: string;
@@ -319,16 +328,16 @@ function isMediaBlobExpired(createdAt: string, nowMs: number): boolean {
 }
 
 function buildOwnOutgoingPreview(input: {
-  isPhoto: boolean;
+  mediaKind?: MediaKind | null;
   text: string;
   isFailed: boolean;
   createdAt: string;
   isOwn?: boolean;
 }): ConversationPreview | null {
   const isOwn = input.isOwn ?? true;
-  if (input.isPhoto) {
+  if (input.mediaKind === "photo" || input.mediaKind === "voice") {
     return {
-      kind: "photo",
+      kind: input.mediaKind,
       text: "",
       isOwn,
       isFailed: input.isFailed,
@@ -382,7 +391,7 @@ function recordToPreview(
     if (payload.type === "TEXT") {
       return (
         buildOwnOutgoingPreview({
-          isPhoto: false,
+          mediaKind: null,
           text: payload.text,
           isOwn,
           isFailed: isOwn && record.status === "FAILED",
@@ -390,10 +399,10 @@ function recordToPreview(
         }) ?? { kind: "decrypt_failed", text: "", isOwn, createdAt }
       );
     }
-    if (payload.type === "IMAGE") {
+    if (payload.type === "IMAGE" || payload.type === "AUDIO") {
       return (
         buildOwnOutgoingPreview({
-          isPhoto: true,
+          mediaKind: payload.type === "AUDIO" ? "voice" : "photo",
           text: "",
           isOwn,
           isFailed: isOwn && record.status === "FAILED",
@@ -675,9 +684,11 @@ export function createEncryptedTransport(
     if (!newest) {
       return null;
     }
-    const isPhoto = Boolean(newest.mediaPayload || newest.mediaMime || newest.localPreviewUrl);
+    const mediaKind =
+      pendingMedia.get(newest.clientMsgId ?? newest.localKey)?.kind ??
+      getMessageMediaKind(newest);
     return buildOwnOutgoingPreview({
-      isPhoto,
+      mediaKind,
       text: newest.text,
       isFailed: newest.status === "FAILED",
       createdAt: newest.createdAt,
@@ -686,7 +697,7 @@ export function createEncryptedTransport(
 
   function syncPreviewForOwnMessage(
     conversationId: string,
-    message: { text: string; createdAt: string; isFailed: boolean; isPhoto?: boolean },
+    message: { text: string; createdAt: string; isFailed: boolean; mediaKind?: MediaKind | null },
   ): void {
     if (disposed) return;
     bumpPreviewSeq(conversationId);
@@ -701,7 +712,7 @@ export function createEncryptedTransport(
       return;
     }
     const preview = buildOwnOutgoingPreview({
-      isPhoto: Boolean(message.isPhoto),
+      mediaKind: message.mediaKind ?? null,
       text: message.text,
       isFailed: message.isFailed,
       createdAt: message.createdAt,
@@ -830,8 +841,10 @@ export function createEncryptedTransport(
     });
     if (failedMsg !== null) {
       const target = failedMsg as TimelineMessage;
+      const mediaKind =
+        pendingMedia.get(clientMsgId)?.kind ?? getMessageMediaKind(target);
       syncPreviewForOwnMessage(conversationId, {
-        isPhoto: Boolean(target.mediaPayload || target.mediaMime || target.localPreviewUrl || pendingMedia.has(clientMsgId)),
+        mediaKind,
         text: target.text,
         createdAt: target.createdAt,
         isFailed: true,
@@ -1110,7 +1123,7 @@ export function createEncryptedTransport(
               !record.importedAt &&
               record.status !== "SENDING" &&
               record.status !== "FAILED";
-          } else if (payload.type === "IMAGE") {
+          } else if (payload.type === "IMAGE" || payload.type === "AUDIO") {
             mediaPayload = payload;
             mediaMime = payload.mime;
             text = "";
@@ -1165,7 +1178,13 @@ export function createEncryptedTransport(
       latestVersionNo,
       canEdit,
       isEditPending,
-      ...(mediaPayload ? { mediaPayload, mediaMime } : {}),
+      ...(mediaPayload
+        ? {
+            mediaPayload,
+            mediaMime,
+            ...(mediaPayload.type === "AUDIO" ? { mediaDurationMs: mediaPayload.duration_ms } : {}),
+          }
+        : {}),
     };
   }
 
@@ -1284,12 +1303,10 @@ export function createEncryptedTransport(
               createdAt: latestRecord.createdAt,
             };
           } else {
-            const isPhoto = Boolean(
-              latestMapped.mediaPayload || latestMapped.mediaMime || latestMapped.localPreviewUrl,
-            );
+            const mediaKind = getMessageMediaKind(latestMapped);
             localPreview =
               buildOwnOutgoingPreview({
-                isPhoto,
+                mediaKind,
                 text: latestMapped.text,
                 isOwn,
                 isFailed: isOwn && latestRecord.status === "FAILED",
@@ -2669,11 +2686,12 @@ export function createEncryptedTransport(
     options: { useRetrySendFirst: boolean },
   ): Promise<SendMessageResult> {
     if (entry.inFlight || entry.cancelled || disposed || loggedOut) {
+      const label = entry.kind === "voice" ? "Voice message" : "Photo";
       return {
         ok: false,
         error: options.useRetrySendFirst
-          ? "Photo retry is already in progress."
-          : "Photo send already in progress or cancelled.",
+          ? `${label} retry is already in progress.`
+          : `${label} send already in progress or cancelled.`,
         hasBubble: true,
       };
     }
@@ -2698,7 +2716,7 @@ export function createEncryptedTransport(
           mediaStage: "uploading",
         }));
         syncPreviewForOwnMessage(entry.conversationId, {
-          isPhoto: true,
+          mediaKind: entry.kind,
           text: "",
           createdAt: entry.createdAt,
           isFailed: false,
@@ -2723,7 +2741,7 @@ export function createEncryptedTransport(
             return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
           }
           entry.stage = "upload_failed";
-          const mapped = mapUploadFailure(err);
+          const mapped = mapUploadFailure(err, entry.kind);
           markPendingBubbleFailed(
             entry.conversationId,
             entry.clientMsgId,
@@ -2737,8 +2755,13 @@ export function createEncryptedTransport(
         showUploadingState();
       }
 
-      // Seed the in-memory cache BEFORE sendPayload so the sender never flickers or GETs their own photo.
-      const payload = buildMediaPayload(entry.encrypted, entry.mediaId);
+      // Seed the in-memory cache BEFORE sendPayload so the sender never flickers or GETs their own media.
+      const payload =
+        entry.kind === "voice"
+          ? buildMediaPayload(entry.encrypted, entry.mediaId, {
+              durationMs: entry.durationMs ?? 1,
+            })
+          : buildMediaPayload(entry.encrypted, entry.mediaId);
       setCachedMediaBlob(entry.mediaId, entry.prepared.blob, getMediaCacheEpoch());
 
       try {
@@ -2794,7 +2817,7 @@ export function createEncryptedTransport(
         return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
       }
       entry.stage = "upload_failed";
-      const mapped = mapUploadFailure(err);
+      const mapped = mapUploadFailure(err, entry.kind);
       markPendingBubbleFailed(
         entry.conversationId,
         entry.clientMsgId,
@@ -2806,6 +2829,107 @@ export function createEncryptedTransport(
     } finally {
       entry.inFlight = false;
     }
+  }
+
+  async function startPendingMediaSend(
+    conversationId: string,
+    kind: MediaKind,
+    prepared: { bytes: Uint8Array; blob: Blob; mime: string },
+    options?: { onBubbleCreated?: () => void; durationMs?: number },
+  ): Promise<SendMessageResult> {
+    if (disposed || loggedOut) {
+      return { ok: false, error: "Messaging transport is closed." };
+    }
+    if (keysStatus === "missing_local_keys") {
+      return {
+        ok: false,
+        error: "Encryption keys are missing on this browser. Sending is disabled.",
+      };
+    }
+    if (!sessionReady) {
+      return { ok: false, error: "Encryption session is initializing. Please wait." };
+    }
+    if (snapshot.connectionStatus !== "authenticated") {
+      return { ok: false, error: "Not connected. Wait for connection to send." };
+    }
+    const peerId = getPeerIdForConversation(conversationId);
+    if (!peerId) {
+      return { ok: false, error: "Conversation peer is not available yet." };
+    }
+
+    const clientMsgId = newId();
+    const createdAt = nextCreatedAt();
+    const localPreviewUrl =
+      typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+        ? URL.createObjectURL(prepared.blob)
+        : "";
+
+    const entry: PendingMediaEntry = {
+      clientMsgId,
+      conversationId,
+      peerId,
+      createdAt,
+      kind,
+      prepared,
+      ...(kind === "voice" ? { durationMs: options?.durationMs } : {}),
+      localPreviewUrl,
+      stage: "encrypting",
+      inFlight: false,
+      releasedAfterSwap: false,
+      cancelled: false,
+    };
+    pendingMedia.set(clientMsgId, entry);
+
+    const optimistic: TimelineMessage = {
+      localKey: clientMsgId,
+      id: null,
+      clientMsgId,
+      conversationId,
+      senderId: userId,
+      isOwn: true,
+      text: "",
+      decodeFailed: false,
+      createdAt,
+      status: "SENDING",
+      mediaMime: prepared.mime,
+      ...(kind === "voice" ? { mediaDurationMs: options?.durationMs } : {}),
+      localPreviewUrl,
+      mediaStage: "encrypting",
+    };
+
+    let optMap = pendingOptimistic.get(conversationId);
+    if (!optMap) {
+      optMap = new Map();
+      pendingOptimistic.set(conversationId, optMap);
+    }
+    optMap.set(clientMsgId, optimistic);
+    bumpDisplayLimit(conversationId, 1);
+
+    bumpPreviewSeq(conversationId);
+    const optimisticPreview = buildOwnOutgoingPreview({
+      mediaKind: kind,
+      text: "",
+      isOwn: true,
+      isFailed: false,
+      createdAt,
+    })!;
+    const nextConversations = snapshot.conversations.map((conv) =>
+      conv.id === conversationId
+        ? { ...conv, lastMessagePreview: optimisticPreview }
+        : conv,
+    );
+    const timeline = getTimeline(conversationId);
+    const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
+    updateSnapshot({
+      conversations: nextConversations,
+      timelines: {
+        ...snapshot.timelines,
+        [conversationId]: { ...timeline, messages: nextMessages },
+      },
+    });
+
+    options?.onBubbleCreated?.();
+    return executePendingMediaSend(entry, { useRetrySendFirst: false });
   }
 
   return {
@@ -3134,7 +3258,7 @@ export function createEncryptedTransport(
 
       bumpPreviewSeq(conversationId);
       const optimisticPreview = buildOwnOutgoingPreview({
-        isPhoto: false,
+        mediaKind: null,
         text,
         isOwn: true,
         isFailed: false,
@@ -3191,11 +3315,13 @@ export function createEncryptedTransport(
         return { ok: false, error: "Failed message not found for retry." };
       }
 
-      const isPhoto = Boolean(
-        target.mediaPayload || target.mediaMime || target.localPreviewUrl || pendingMedia.has(clientMsgId),
-      );
-      if (isPhoto && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
-        const errMsg = "This photo has expired. Please pick it again to send.";
+      const mediaKind =
+        pendingMedia.get(clientMsgId)?.kind ?? getMessageMediaKind(target);
+      if (mediaKind && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
+        const errMsg =
+          mediaKind === "voice"
+            ? "This voice message has expired. Please record it again to send."
+            : "This photo has expired. Please pick it again to send.";
         markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg);
         return { ok: false, error: errMsg };
       }
@@ -3208,7 +3334,7 @@ export function createEncryptedTransport(
         errorMessage: undefined,
       }));
       syncPreviewForOwnMessage(conversationId, {
-        isPhoto,
+        mediaKind,
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,
@@ -3218,101 +3344,23 @@ export function createEncryptedTransport(
       return { ok: true, clientMsgId };
     },
 
-    async sendMedia(
+    sendMedia(
       conversationId: string,
       prepared: PreparedImage,
       options?: { onBubbleCreated?: () => void },
     ): Promise<SendMessageResult> {
-      if (disposed || loggedOut) {
-        return { ok: false, error: "Messaging transport is closed." };
-      }
-      if (keysStatus === "missing_local_keys") {
-        return {
-          ok: false,
-          error: "Encryption keys are missing on this browser. Sending is disabled.",
-        };
-      }
-      if (!sessionReady) {
-        return { ok: false, error: "Encryption session is initializing. Please wait." };
-      }
-      if (snapshot.connectionStatus !== "authenticated") {
-        return { ok: false, error: "Not connected. Wait for connection to send." };
-      }
-      const peerId = getPeerIdForConversation(conversationId);
-      if (!peerId) {
-        return { ok: false, error: "Conversation peer is not available yet." };
-      }
+      return startPendingMediaSend(conversationId, "photo", prepared, options);
+    },
 
-      const clientMsgId = newId();
-      const createdAt = nextCreatedAt();
-      const localPreviewUrl =
-        typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
-          ? URL.createObjectURL(prepared.blob)
-          : "";
-
-      const entry: PendingMediaEntry = {
-        clientMsgId,
-        conversationId,
-        peerId,
-        createdAt,
-        prepared,
-        localPreviewUrl,
-        stage: "encrypting",
-        inFlight: false,
-        releasedAfterSwap: false,
-        cancelled: false,
-      };
-      pendingMedia.set(clientMsgId, entry);
-
-      const optimistic: TimelineMessage = {
-        localKey: clientMsgId,
-        id: null,
-        clientMsgId,
-        conversationId,
-        senderId: userId,
-        isOwn: true,
-        text: "",
-        decodeFailed: false,
-        createdAt,
-        status: "SENDING",
-        mediaMime: prepared.mime,
-        localPreviewUrl,
-        mediaStage: "encrypting",
-      };
-
-      let optMap = pendingOptimistic.get(conversationId);
-      if (!optMap) {
-        optMap = new Map();
-        pendingOptimistic.set(conversationId, optMap);
-      }
-      optMap.set(clientMsgId, optimistic);
-      bumpDisplayLimit(conversationId, 1);
-
-      bumpPreviewSeq(conversationId);
-      const optimisticPreview = buildOwnOutgoingPreview({
-        isPhoto: true,
-        text: "",
-        isOwn: true,
-        isFailed: false,
-        createdAt,
-      })!;
-      const nextConversations = snapshot.conversations.map((conv) =>
-        conv.id === conversationId
-          ? { ...conv, lastMessagePreview: optimisticPreview }
-          : conv,
-      );
-      const timeline = getTimeline(conversationId);
-      const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
-      updateSnapshot({
-        conversations: nextConversations,
-        timelines: {
-          ...snapshot.timelines,
-          [conversationId]: { ...timeline, messages: nextMessages },
-        },
+    sendVoice(
+      conversationId: string,
+      recorded: RecordedVoice,
+      options?: { onBubbleCreated?: () => void },
+    ): Promise<SendMessageResult> {
+      return startPendingMediaSend(conversationId, "voice", recorded, {
+        ...options,
+        durationMs: recorded.durationMs,
       });
-
-      options?.onBubbleCreated?.();
-      return executePendingMediaSend(entry, { useRetrySendFirst: false });
     },
 
     async retryMedia(
@@ -3349,10 +3397,14 @@ export function createEncryptedTransport(
         (m) => m.clientMsgId === clientMsgId && m.status === "FAILED" && m.id === null,
       );
       if (!target || !target.mediaPayload) {
-        return { ok: false, error: "Failed photo message not found for retry." };
+        return { ok: false, error: "Failed media message not found for retry." };
       }
+      const mediaKind: MediaKind = target.mediaPayload.type === "AUDIO" ? "voice" : "photo";
       if (isMediaBlobExpired(target.createdAt, now().getTime())) {
-        const errMsg = "This photo has expired. Please pick it again to send.";
+        const errMsg =
+          mediaKind === "voice"
+            ? "This voice message has expired. Please record it again to send."
+            : "This photo has expired. Please pick it again to send.";
         markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg, {
           overwriteGenericFailure: true,
         });
@@ -3367,7 +3419,7 @@ export function createEncryptedTransport(
         errorMessage: undefined,
       }));
       syncPreviewForOwnMessage(conversationId, {
-        isPhoto: true,
+        mediaKind,
         text: "",
         createdAt: target.createdAt,
         isFailed: false,
@@ -3467,9 +3519,12 @@ export function createEncryptedTransport(
         return { ok: false, error: "Message is not waiting for key confirmation." };
       }
 
-      const isPhoto = Boolean(target.mediaPayload || target.mediaMime || target.localPreviewUrl);
-      if (isPhoto && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
-        const errMsg = "This photo has expired. Please pick it again to send.";
+      const mediaKind = getMessageMediaKind(target);
+      if (mediaKind && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
+        const errMsg =
+          mediaKind === "voice"
+            ? "This voice message has expired. Please record it again to send."
+            : "This photo has expired. Please pick it again to send.";
         markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg);
         return { ok: false, error: errMsg };
       }
@@ -3484,7 +3539,7 @@ export function createEncryptedTransport(
         errorMessage: undefined,
       }));
       syncPreviewForOwnMessage(conversationId, {
-        isPhoto,
+        mediaKind,
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,

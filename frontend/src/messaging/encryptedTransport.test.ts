@@ -5068,4 +5068,145 @@ describe("P6.3 encrypted photo messages", () => {
     reloaded.session.close();
   });
 });
+
+describe("P6.8 encrypted voice messages", () => {
+  const TINY_WEBM = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4, 5, 6]);
+
+  it("uses voice wording on failed upload, sets Voice message preview, blocks edit, retries without re-uploading, and evicts cache on delete", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const mediaId = "00000000-0000-4000-8000-0000000000f1";
+    let uploads = 0;
+    let failUpload = true;
+
+    const authFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/media" && init?.method === "POST") {
+        uploads += 1;
+        if (failUpload) return new Response(null, { status: 500 });
+        return new Response(JSON.stringify({ media_id: mediaId }), { status: 201 });
+      }
+      throw new Error(`Unexpected authFetch: ${path}`);
+    });
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      authFetch,
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+
+    const recorded = {
+      bytes: TINY_WEBM,
+      blob: new Blob([TINY_WEBM], { type: "audio/webm" }),
+      mime: "audio/webm" as const,
+      durationMs: 3_400,
+    };
+
+    // 1. Failed upload says "voice message" everywhere (never "photo"!)
+    const failRes = await transport.sendVoice!(CONV_1, recorded);
+    expect(failRes.ok).toBe(false);
+    expect(failRes.ok ? "" : failRes.error).toMatch(/voice message/i);
+    expect(failRes.ok ? "" : failRes.error).not.toMatch(/photo/i);
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "voice",
+      isOwn: true,
+      isFailed: true,
+    });
+    const failedId = transport.getSnapshot().timelines[CONV_1]?.messages[0]?.clientMsgId;
+    expect(failedId).toBeTruthy();
+    if (!failedId) throw new Error("expected failedId");
+    expect(transport.getSnapshot().timelines[CONV_1]?.messages[0]?.errorMessage).toMatch(/voice message/i);
+
+    // 2. Retry succeeds without re-uploading on subsequent send failure
+    failUpload = false;
+    const sendSpy = vi.spyOn(session.messenger, "sendPayload").mockRejectedValueOnce(new Error("drop"));
+    const retry1 = await transport.retryMedia!(CONV_1, failedId);
+    expect(retry1.ok).toBe(false);
+    expect(uploads).toBe(2);
+    sendSpy.mockRestore();
+
+    const retry2 = await transport.retryMedia!(CONV_1, failedId);
+    expect(retry2.ok).toBe(true);
+    expect(uploads).toBe(2);
+
+    await vi.waitFor(() => {
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.mediaPayload?.type === "AUDIO");
+      expect(m).toBeDefined();
+      expect(m?.canEdit).toBe(false);
+      expect(m?.mediaDurationMs).toBe(3_400);
+    });
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "voice",
+      isOwn: true,
+      isFailed: false,
+    });
+
+    // Zero GET /media requests by sender
+    expect(authFetch.mock.calls.filter(([p, i]) => (i?.method ?? "GET") === "GET" && p.startsWith("/media"))).toHaveLength(0);
+
+    // Delete evicts cache
+    const { getCachedMediaBlob } = await import("../lib/mediaCache");
+    expect(getCachedMediaBlob(mediaId)).toBeDefined();
+    const rec = await session.messageStore.getByClientMsgId(failedId);
+    transport.handleServerFrame({ v: 1, type: "DELETE", message_id: rec!.id, at: "2026-12-10T15:00:00.000Z" });
+    await vi.waitFor(() => expect(getCachedMediaBlob(mediaId)).toBeUndefined());
+
+    // Backup export + import round-trip preserves AUDIO payload
+    const { exportChats, importChats } = await import("../crypto/chatExport");
+    const enc2 = await (await import("../crypto/media")).encryptMedia(TINY_WEBM, "audio/webm");
+    const audioPayload2 = (await import("../crypto/media")).buildMediaPayload(
+      enc2,
+      "00000000-0000-4000-8000-0000000000f2",
+      { durationMs: 2_000 },
+    );
+    const msgId2 = "00000000-0000-4000-8000-0000000000f3";
+    await session.messageStore.putMessage({
+      id: msgId2,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T16:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: msgId2,
+      versionNo: 1,
+      plaintext: encodeMessagePayload(audioPayload2),
+      action: "CREATE",
+      createdAt: "2026-12-10T16:00:00.000Z",
+    });
+
+    const exported = await exportChats({
+      userId: aliceId,
+      messages: session.messageStore,
+      passphrase: "Backup-Pass-123!",
+      conversations: [{ id: CONV_1, peerId: bobId, peerName: "Bob" }],
+      testOverrides: { kdfIterations: 10_000 },
+    });
+    const alice2 = newUserId();
+    const { MessageStore: MS } = await import("../store/messageStore");
+    const { decodeMessagePayload } = await import("../crypto/messagePayload");
+    const store2 = new MS(newUserId());
+    await importChats({
+      file: exported.bytes,
+      passphrase: "Backup-Pass-123!",
+      messages: store2,
+      userId: aliceId,
+      testOverrides: { minKdfIterations: 10_000 },
+    });
+    const importedVers = await store2.getVersions(msgId2);
+    expect(importedVers).toHaveLength(1);
+    expect(decodeMessagePayload(importedVers[0].plaintext!)).toEqual(audioPayload2);
+    store2.close();
+    void alice2;
+
+    transport.dispose();
+    session.close();
+  });
+});
 });

@@ -653,6 +653,27 @@ interface MediaPayload {
 - **In-memory cache & pending uploads**: Decrypted photos are held only in a byte-limited in-memory LRU cache (never written to IndexedDB or `localStorage`) and cleared on logout. Photos that have not finished uploading live in memory only and are lost on page reload (never leaving a stuck bubble).
 - **Retention & deletion**: Encrypted blobs expire on the server after **7 days** (returning `404`). Because media rows are not linked to message rows, deleting a photo message removes the chat reference and local cache entry, while the encrypted blob remains on the server until expiry. A failed or unsent upload may also leave an encrypted blob on the server until it expires.
 
+### Encrypted voice messages (`AUDIO`, P6.8)
+
+Voice messages reuse the exact same WebCrypto AES-256-GCM encryption, `POST /media` upload, `GET /media/{id}` download, `Content-Length` + `size + 16` verification, SHA-256 pre-decryption check, in-memory LRU cache, and 7-day retention rules as images.
+
+```typescript
+interface AudioPayload {
+  type: "AUDIO";
+  media_id: string;    // Canonical lowercase UUID of the ciphertext blob on server
+  key: string;         // Base64 encoding of 32-byte AES-256-GCM symmetric key
+  iv: string;          // Base64 encoding of 12-byte initialization vector (96-bit)
+  sha256: string;      // Lowercase hex SHA-256 hash of the ciphertext (64 chars)
+  mime: string;        // Base MIME without codec params: audio/mp4, audio/webm, or audio/ogg
+  size: number;        // Plaintext size in bytes (1 to 5242880)
+  duration_ms: number; // Integer duration in milliseconds (1 to 61000)
+}
+```
+
+- **Strict field & MIME validation**: Exactly 8 fields (unknown fields refused). `IMAGE` payloads refuse audio MIME types; `AUDIO` payloads refuse image MIME types.
+- **Magic-byte checks**: Verified both **before encrypting** and **after decrypting** for `AUDIO` only (`audio/mp4`: ASCII `ftyp` at byte 4; `audio/webm`: `1A 45 DF A3` at byte 0; `audio/ogg`: ASCII `OggS` at byte 0). `IMAGE` keeps its existing encrypt-time magic-byte check.
+- **Recording**: Preferred formats in order are `audio/mp4;codecs=mp4a.40.2`, `audio/mp4`, `audio/webm;codecs=opus`, `audio/webm`, `audio/ogg;codecs=opus`. Codec parameters are stripped before storing `mime`. Mono, target `32 kbps`, max `60 s` (clamped to `1..61000 ms` on late stop), minimum `0.5 s`.
+
 
 
 ## Prekey maintenance

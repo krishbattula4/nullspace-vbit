@@ -540,4 +540,86 @@ describe("Media Encryption Helper (P6.1)", () => {
       }),
     ).rejects.toMatchObject({ code: "size_mismatch" });
   });
+
+  // -------------------------------------------------------------------------
+  // k. P6.8 AUDIO payload validation, codec stripping, magic bytes, round-trip
+  // -------------------------------------------------------------------------
+  it("k. validates AUDIO payloads (8 fields, swapped types, bad duration, codec stripping, magic bytes pre/post decrypt)", async () => {
+    const mp4 = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
+    const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+    const ogg = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]);
+    const mediaId = "00000000-0000-4000-8000-0000000000bb";
+
+    // Codec params stripped, base mime stored
+    const encWebm = await encryptMedia(webm, "audio/webm;codecs=opus");
+    expect(encWebm.mime).toBe("audio/webm");
+    const encMp4 = await encryptMedia(mp4, "audio/mp4;codecs=mp4a.40.2");
+    expect(encMp4.mime).toBe("audio/mp4");
+    const encOgg = await encryptMedia(ogg, "audio/ogg;codecs=opus");
+    expect(encOgg.mime).toBe("audio/ogg");
+
+    // Wrong magic bytes rejected before encrypting
+    await expect(encryptMedia(ogg, "audio/webm")).rejects.toThrow(/WebM/i);
+    await expect(encryptMedia(webm, "audio/mp4")).rejects.toThrow(/MP4/i);
+    await expect(encryptMedia(mp4, "audio/ogg")).rejects.toThrow(/Ogg/i);
+
+    // Build AUDIO payload requires integer durationMs in 1..61000
+    expect(() => buildMediaPayload(encWebm, mediaId)).toThrow(/duration_ms/i);
+    expect(() => buildMediaPayload(encWebm, mediaId, { durationMs: 0 })).toThrow(/duration_ms/i);
+    expect(() => buildMediaPayload(encWebm, mediaId, { durationMs: 61_001 })).toThrow(/duration_ms/i);
+    const audioPayload = buildMediaPayload(encWebm, mediaId, { durationMs: 3_500 });
+    expect(audioPayload.type).toBe("AUDIO");
+    expect(audioPayload.duration_ms).toBe(3_500);
+
+    // Reject IMAGE with audio mime, AUDIO with image mime, extra field, and bad duration
+    expect(() => parseMediaPayload({ ...audioPayload, extra: 1 })).toThrow(/incorrect field count|unknown/i);
+    expect(() => parseMediaPayload({ ...audioPayload, mime: "image/png" })).toThrow(/not allowed/i);
+    expect(() => parseMediaPayload({ ...audioPayload, duration_ms: 1.5 })).toThrow(/duration_ms/i);
+    const pngEnc = await encryptMedia(makePngData([1, 2, 3, 4]), "image/png");
+    const imgPayload = buildMediaPayload(pngEnc, mediaId);
+    expect(() => buildMediaPayload(pngEnc, mediaId, { durationMs: 1_000 })).toThrow(/IMAGE/i);
+    expect(() => parseMediaPayload({ ...imgPayload, mime: "audio/webm" })).toThrow(/not allowed/i);
+
+    // Round trip encode/decode messagePayload + downloadMedia
+    const { encodeMessagePayload, decodeMessagePayload } = await import("./messagePayload");
+    const encoded = encodeMessagePayload(audioPayload);
+    expect(decodeMessagePayload(encoded)).toEqual(audioPayload);
+
+    const downloaded = await downloadMedia({
+      payload: audioPayload,
+      authFetch: async () =>
+        new Response(encWebm.ciphertext, {
+          status: 200,
+          headers: { "Content-Length": String(encWebm.ciphertext.byteLength) },
+        }),
+    });
+    expect(Array.from(downloaded)).toEqual(Array.from(webm));
+
+    // Post-decrypt magic-byte check rejects AUDIO whose decrypted bytes don't match declared mime
+    const badDecryptedPayload = buildMediaPayload(encOgg, mediaId, { durationMs: 1_000 });
+    await expect(
+      downloadMedia({
+        payload: { ...badDecryptedPayload, mime: "audio/webm" },
+        authFetch: async () =>
+          new Response(encOgg.ciphertext, {
+            status: 200,
+            headers: { "Content-Length": String(encOgg.ciphertext.byteLength) },
+          }),
+      }),
+    ).rejects.toThrow(/WebM/i);
+
+    // Tampered AUDIO ciphertext refused before decrypting
+    const tampered = new Uint8Array(encWebm.ciphertext);
+    tampered[0] ^= 0xff;
+    await expect(
+      downloadMedia({
+        payload: audioPayload,
+        authFetch: async () =>
+          new Response(tampered, {
+            status: 200,
+            headers: { "Content-Length": String(tampered.byteLength) },
+          }),
+      }),
+    ).rejects.toBeInstanceOf(MediaIntegrityError);
+  });
 });

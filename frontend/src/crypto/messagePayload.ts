@@ -53,13 +53,13 @@ export function encodeMessagePayload(p: MessagePayload): string {
     return JSON.stringify(validated);
   }
 
-  if (candidate.type === "IMAGE") {
+  if (candidate.type === "IMAGE" || candidate.type === "AUDIO") {
     try {
       const validated = parseMediaPayload(candidate);
       return JSON.stringify(validated);
     } catch (err) {
       throw new MessagePayloadError(
-        `Invalid IMAGE payload: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid ${candidate.type} payload: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -92,12 +92,12 @@ export function decodeMessagePayload(plaintext: string): MessagePayload {
     return validateTextPayload(candidate);
   }
 
-  if (candidate.type === "IMAGE") {
+  if (candidate.type === "IMAGE" || candidate.type === "AUDIO") {
     try {
       return parseMediaPayload(candidate);
     } catch (err) {
       throw new MessagePayloadError(
-        `Invalid IMAGE payload: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid ${candidate.type} payload: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

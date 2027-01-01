@@ -43,9 +43,9 @@ Every HTTP response receives `X-Content-Type-Options: nosniff`, `X-Frame-Options
 - **Backend CSP**: `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` locks down JSON API responses (skipped only on `/docs`, `/redoc`, and `/openapi.json` when `APP_ENV=development` so Swagger UI can load scripts).
 - **Frontend Host CSP & Permissions-Policy (Deployment Requirement)**: The API CSP and headers apply only to API responses; the static frontend host (Vercel/nginx/CDN/reverse proxy) **must** serve its own CSP and security headers for the React + libsignal app:
   ```text
-  default-src 'self'; connect-src 'self' <api> <ws>; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'
+  default-src 'self'; connect-src 'self' <api> <ws>; img-src 'self' blob: data:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'
   ```
-  - On the **frontend host**, `Permissions-Policy` must allow `camera=(self)` (`Permissions-Policy: camera=(self), microphone=(), geolocation=()`) so the in-browser safety-number QR scanner (`QrScanner.tsx`, `getUserMedia`) works on the app's own origin while still denying microphone, geolocation, and third-party camera access. The API continues to send `camera=()`.
+  - On the **frontend host**, `Permissions-Policy` must allow `camera=(self)` and `microphone=(self)` (`Permissions-Policy: camera=(self), microphone=(self), geolocation=()`) so the in-browser safety-number QR scanner (`QrScanner.tsx`) and encrypted voice messages (`voiceRecorder.ts`, `getUserMedia`) work on the app's own origin while still denying geolocation and third-party camera/microphone access. The CSP must include `media-src 'self' blob:` for decrypted voice message playback. The API continues to send `camera=(), microphone=()`.
   - The pre-paint theme script lives in `frontend/public/theme-init.js` (`<script src="/theme-init.js"></script>`) rather than inline in `index.html` so `script-src 'self'` remains strict.
 - **Cache-Control**: `no-store` is added on `/auth/*`, `/keys/*`, `/conversations/*`, and `/users/*`.
 - **HSTS**: `Strict-Transport-Security: max-age=31536000; includeSubDomains` is emitted only when `ENABLE_HSTS=true` (default `false` for local plain HTTP development; enable in HTTPS production).

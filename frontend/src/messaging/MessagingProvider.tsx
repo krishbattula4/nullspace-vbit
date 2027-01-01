@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { authFetch, getAccessToken } from "../lib/auth";
 import type { PreparedImage } from "../lib/imagePrep";
+import type { RecordedVoice } from "../lib/voiceRecorder";
 import { useAuth } from "../lib/AuthContext";
 import {
   clearUserSessionStorage,
@@ -437,6 +438,16 @@ export function MessagingProvider({
           return { ok: false as const, error: "Photo sending is not available." };
         }
         return activeTransport.sendMedia(conversationId, prepared, options);
+      },
+      sendVoice: async (
+        conversationId: string,
+        recorded: RecordedVoice,
+        options?: SendMediaOptions,
+      ) => {
+        if (!activeTransport?.sendVoice) {
+          return { ok: false as const, error: "Voice message sending is not available." };
+        }
+        return activeTransport.sendVoice(conversationId, recorded, options);
       },
       retryMedia: async (conversationId: string, clientMsgId: string) => {
         if (!activeTransport?.retryMedia) {

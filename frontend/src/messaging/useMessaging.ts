@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import type { VerificationState } from "../crypto/verification";
 import type { PreparedImage } from "../lib/imagePrep";
+import type { RecordedVoice } from "../lib/voiceRecorder";
 import type { MessagingSession } from "./session";
 import type {
   ConnectionStatus,
@@ -42,6 +43,11 @@ export interface MessagingContextValue {
   sendMedia?: (
     conversationId: string,
     prepared: PreparedImage,
+    options?: SendMediaOptions,
+  ) => Promise<SendMessageResult>;
+  sendVoice?: (
+    conversationId: string,
+    recorded: RecordedVoice,
     options?: SendMediaOptions,
   ) => Promise<SendMessageResult>;
   retryMedia?: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;

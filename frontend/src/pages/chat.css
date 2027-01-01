@@ -2284,3 +2284,193 @@
   object-fit: contain;
   border-radius: 8px;
 }
+
+/* ===== P6.8 Encrypted Voice Messages ===== */
+
+.composer-mic-btn,
+.composer-voice-cancel-btn,
+.composer-voice-delete-btn,
+.composer-voice-stop-btn,
+.audio-bubble-play-btn {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  cursor: pointer;
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+
+.composer-mic-btn,
+.composer-voice-cancel-btn,
+.composer-voice-delete-btn {
+  border: 1px solid var(--muted);
+  background: var(--btn-secondary-bg);
+  color: var(--text);
+}
+
+.composer-mic-btn:hover:not(:disabled),
+.composer-voice-cancel-btn:hover,
+.composer-voice-delete-btn:hover {
+  background: var(--surface-hover);
+}
+
+.composer-mic-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.composer-voice-stop-btn {
+  border: none;
+  background: var(--red);
+  color: var(--accent-contrast);
+}
+
+.audio-bubble-play-btn {
+  border: none;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.audio-bubble-play-btn:hover {
+  background: var(--accent-hover);
+}
+
+.composer-mic-btn:focus-visible,
+.composer-voice-cancel-btn:focus-visible,
+.composer-voice-delete-btn:focus-visible,
+.composer-voice-stop-btn:focus-visible,
+.audio-bubble-play-btn:focus-visible,
+.audio-bubble-seek:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.composer-voice-recording,
+.composer-voice-preview {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 44px;
+  min-width: 0;
+}
+
+.composer-voice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: var(--red);
+  flex-shrink: 0;
+  animation: voice-dot-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes voice-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.composer-voice-timer {
+  flex: 1 1 auto;
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.composer-voice-seek-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.composer-voice-duration {
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.timeline-bubble-voice {
+  padding: 6px;
+  max-width: min(260px, 76vw);
+}
+
+.audio-bubble-frame {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 240px;
+  max-width: 100%;
+  height: 64px;
+  padding: 0 0.55rem;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.audio-bubble-controls {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.audio-bubble-seek {
+  width: 100%;
+  min-height: 24px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.audio-bubble-times {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.audio-bubble-stage {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.audio-bubble-placeholder,
+.audio-bubble-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  line-height: 1.25;
+  color: var(--muted);
+  text-align: center;
+}
+
+.audio-bubble-error-text {
+  color: var(--text);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-voice-dot {
+    animation: none;
+  }
+}

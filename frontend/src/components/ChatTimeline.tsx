@@ -9,8 +9,11 @@ import {
 import { useMessaging } from "../messaging/useMessaging";
 import type { VersionRecord } from "../store/messageStore";
 import { Avatar } from "./Avatar";
+import { AudioBubble } from "./AudioBubble";
+import { stopActiveAudioPlayback } from "../lib/activeAudio";
 import { EditHistoryPopover } from "./EditHistoryPopover";
 import { ImageBubble } from "./ImageBubble";
+import { getMessageMediaKind } from "../lib/mediaKind";
 import "../pages/chat.css";
 
 export const NEAR_BOTTOM_THRESHOLD_PX = 80;
@@ -216,7 +219,7 @@ interface TimelineMessageRowProps {
   isHistoryOpen: boolean;
   editError: EditErrorState | undefined;
   canStartEdit: boolean;
-  onRetryMessage: (messageClientId: string, isPhoto: boolean) => void;
+  onRetryMessage: (messageClientId: string, isMedia: boolean) => void;
   onContinueWithNewKey: (messageClientId: string) => void;
   onStartEdit: (messageId: string) => void;
   onRetryRejectedEdit: (messageId: string) => void;
@@ -259,18 +262,19 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
   const isSending = msg.status === "SENDING";
   const isDeleted = Boolean(msg.isDeleted);
   const isDeletedOrRetracted = Boolean(msg.isDeleted || msg.isRetracted);
-  const isPhoto =
-    !isDeletedOrRetracted &&
-    Boolean(msg.mediaPayload || msg.mediaMime || msg.localPreviewUrl);
+  const mediaKind = getMessageMediaKind(msg);
+  const isPhoto = mediaKind === "photo";
+  const isVoice = mediaKind === "voice";
+  const isMedia = mediaKind !== null;
   const latestVersionNo = Math.max(1, msg.latestVersionNo ?? 1);
   const isEdited =
     !isDeletedOrRetracted &&
-    !isPhoto &&
+    !isMedia &&
     msg.id !== null &&
     (latestVersionNo > 1 || (msg.versionCount ?? 0) > 1);
   const showEditButton =
     canStartEdit &&
-    !isPhoto &&
+    !isMedia &&
     msg.isOwn &&
     Boolean(msg.canEdit) &&
     !isDeletedOrRetracted &&
@@ -299,6 +303,13 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
     : timeLabel
       ? `Photo from ${peer.display_name}, ${timeLabel}`
       : `Photo from ${peer.display_name}`;
+  const voiceAriaLabel = msg.isOwn
+    ? timeLabel
+      ? `Your voice message, ${timeLabel}`
+      : "Your voice message"
+    : timeLabel
+      ? `Voice message from ${peer.display_name}, ${timeLabel}`
+      : `Voice message from ${peer.display_name}`;
   const checkLive = useCallback(
     () => (msg.id ? isMessageStillLive(msg.id) : true),
     [isMessageStillLive, msg.id],
@@ -365,7 +376,7 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
             <div
               className={`timeline-bubble ${
                 msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
-              }${isPhoto ? " timeline-bubble-photo" : ""}${isFailed ? " timeline-bubble-failed" : ""}${
+              }${isPhoto ? " timeline-bubble-photo" : ""}${isVoice ? " timeline-bubble-voice" : ""}${isFailed ? " timeline-bubble-failed" : ""}${
                 isDeleted
                   ? " timeline-bubble-deleted"
                   : msg.decodeFailed
@@ -381,6 +392,17 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
                   localPreviewUrl={msg.localPreviewUrl}
                   mediaStage={msg.mediaStage}
                   altText={photoAltText}
+                  authFetch={authFetch}
+                  isMessageStillLive={checkLive}
+                  isDeleted={isDeleted}
+                />
+              ) : isVoice ? (
+                <AudioBubble
+                  mediaPayload={msg.mediaPayload}
+                  localPreviewUrl={msg.localPreviewUrl}
+                  durationMs={msg.mediaDurationMs}
+                  mediaStage={msg.mediaStage}
+                  ariaLabel={voiceAriaLabel}
                   authFetch={authFetch}
                   isMessageStillLive={checkLive}
                   isDeleted={isDeleted}
@@ -461,7 +483,7 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
                   className="timeline-retry-btn"
                   disabled={!isConnected}
                   aria-label="Retry sending message"
-                  onClick={() => onRetryMessage(msg.clientMsgId!, isPhoto)}
+                  onClick={() => onRetryMessage(msg.clientMsgId!, isMedia)}
                 >
                   Retry
                 </button>
@@ -527,6 +549,7 @@ export function ChatTimeline({
   // (never clobbering prevLastKeyRef after the initial mount's useLayoutEffect).
   useEffect(() => {
     if (prevConvIdRef.current !== conversationId) {
+      stopActiveAudioPlayback();
       prevConvIdRef.current = conversationId;
       isNearBottomRef.current = true;
       prevLastKeyRef.current = null;
@@ -536,6 +559,12 @@ export function ChatTimeline({
       setEditStartNotice(null);
     }
   }, [conversationId]);
+
+  useEffect(() => {
+    return () => {
+      stopActiveAudioPlayback();
+    };
+  }, []);
 
   // Immediately close history popover if the open message becomes deleted or retracted.
   useEffect(() => {
@@ -712,8 +741,8 @@ export function ChatTimeline({
   );
 
   const handleRetryMessage = useCallback(
-    (clientMsgId: string, isPhoto: boolean) => {
-      if (isPhoto && retryMedia) {
+    (clientMsgId: string, isMedia: boolean) => {
+      if (isMedia && retryMedia) {
         void retryMedia(conversationId, clientMsgId);
         return;
       }

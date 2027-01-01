@@ -1,6 +1,7 @@
 import type { MediaPayload } from "../crypto/media";
 import type { VerificationState } from "../crypto/verification";
 import type { PreparedImage } from "../lib/imagePrep";
+import type { RecordedVoice } from "../lib/voiceRecorder";
 import type { ChatApi } from "../lib/chatApi";
 import type { ServerFrame } from "../lib/protocol";
 import type { WsConnectionStatus } from "../lib/wsClient";
@@ -33,6 +34,7 @@ export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
 export type ConversationPreviewKind =
   | "message"
   | "photo"
+  | "voice"
   | "deleted"
   | "retracted"
   | "decrypt_failed"
@@ -84,6 +86,7 @@ export interface TimelineMessage {
   isEditPending?: boolean;
   mediaPayload?: MediaPayload;
   mediaMime?: string;
+  mediaDurationMs?: number;
   localPreviewUrl?: string;
   mediaStage?: "encrypting" | "uploading" | "upload_failed" | "send_failed";
 }
@@ -169,6 +172,11 @@ export interface MessagingTransport {
   sendMedia?(
     conversationId: string,
     prepared: PreparedImage,
+    options?: SendMediaOptions,
+  ): Promise<SendMessageResult>;
+  sendVoice?(
+    conversationId: string,
+    recorded: RecordedVoice,
     options?: SendMediaOptions,
   ): Promise<SendMessageResult>;
   retryMedia?(conversationId: string, clientMsgId: string): Promise<SendMessageResult>;
