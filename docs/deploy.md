@@ -102,7 +102,7 @@ Rate-limit counts/windows (`RATE_LIMIT_*`) are also configurable via env vars; s
 2. `GET https://<your-backend-domain>/health` returns `200` with `{"status":"ok","db":"ok"}`.
 3. Open `https://<your-frontend-domain>` in DevTools with no CSP violations in the console.
 4. Register two accounts, confirm WebSocket connects (`wss://`), send and receive an encrypted message.
-5. Switch to light theme, reload, and verify `data-theme="light"` is set on first paint without CSP errors.
+5. Verify a first visit shows the light theme (`data-theme="light"`); then switch to dark theme, reload, and verify `data-theme="dark"` is set on first paint without CSP errors.
 6. Open **Share my ID** and verify the invite QR renders (`data:image/png;base64,...`).
 7. Open `/chat/<conversationId>/verify` and verify the safety-number QR renders.
 8. Open `https://<your-frontend-domain>/invite/<username>` directly in a new tab (hard load) and verify it loads the invite screen instead of a 404.

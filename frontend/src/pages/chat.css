@@ -84,7 +84,7 @@
   width: 100%;
   min-height: 44px;
   padding: 0.55rem 2.75rem 0.55rem 1rem;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--muted);
   border-radius: 9999px;
   font-family: var(--font-sans);
   font-size: 0.94rem;
@@ -733,7 +733,7 @@
   min-height: 44px;
   max-height: 140px;
   padding: 0.62rem 1.05rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--muted);
   border-radius: 22px;
   background: var(--input-bg-subtle);
   color: var(--text);
@@ -1531,7 +1531,7 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  opacity: 0.45;
+  opacity: 0.72;
   transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease,
     border-color 150ms ease;
 }

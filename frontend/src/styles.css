@@ -449,7 +449,7 @@ h3 {
 .form-group input {
   min-height: 44px;
   padding: 0.6rem 0.85rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--muted);
   border-radius: 10px;
   font-family: var(--font-sans);
   font-size: 1rem;
@@ -916,7 +916,7 @@ h3 {
 
 .verify-manual-textarea {
   padding: 0.65rem 0.8rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--muted);
   background: var(--input-bg);
   color: var(--text);
   border-radius: 10px;
@@ -1485,7 +1485,7 @@ h3 {
   padding: 0.55rem 0.75rem;
   box-sizing: border-box;
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--muted);
   background: var(--input-bg);
   color: var(--text);
   font-family: var(--font-sans);
