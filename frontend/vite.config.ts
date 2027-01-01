@@ -21,6 +21,10 @@ export default defineConfig({
     // 5 second default is too close on a slow CI runner and caused random failures.
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    // Limit local workers: each one uses a lot of memory, and 8 workers left a 16 GB laptop
+    // with 0.2 GB free, which made crypto tests time out under coverage. 4 passed reliably.
+    // CI defaults are untouched.
+    ...(process.env.CI ? {} : { maxWorkers: 4 }),
     coverage: {
       provider: "v8",
       reporter: ["text-summary", "text", "json-summary", "html"],
