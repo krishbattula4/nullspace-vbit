@@ -1,4 +1,6 @@
+import type { MediaPayload } from "../crypto/media";
 import type { VerificationState } from "../crypto/verification";
+import type { PreparedImage } from "../lib/imagePrep";
 import type { ChatApi } from "../lib/chatApi";
 import type { ServerFrame } from "../lib/protocol";
 import type { WsConnectionStatus } from "../lib/wsClient";
@@ -30,6 +32,7 @@ export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
 
 export type ConversationPreviewKind =
   | "message"
+  | "photo"
   | "deleted"
   | "retracted"
   | "decrypt_failed"
@@ -79,6 +82,10 @@ export interface TimelineMessage {
   latestVersionNo?: number;
   canEdit?: boolean;
   isEditPending?: boolean;
+  mediaPayload?: MediaPayload;
+  mediaMime?: string;
+  localPreviewUrl?: string;
+  mediaStage?: "encrypting" | "uploading" | "upload_failed" | "send_failed";
 }
 
 /**
@@ -115,7 +122,11 @@ export interface ConversationTimelineState {
 
 export type SendMessageResult =
   | { ok: true; clientMsgId: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; hasBubble?: boolean };
+
+export interface SendMediaOptions {
+  onBubbleCreated?: () => void;
+}
 
 export interface MessagingTransportSnapshot {
   connectionStatus: ConnectionStatus;
@@ -155,6 +166,12 @@ export interface MessagingTransport {
   retryLoadMessages(conversationId: string): Promise<void>;
   sendMessage(conversationId: string, text: string): SendMessageResult;
   retryMessage(conversationId: string, clientMsgId: string): SendMessageResult;
+  sendMedia?(
+    conversationId: string,
+    prepared: PreparedImage,
+    options?: SendMediaOptions,
+  ): Promise<SendMessageResult>;
+  retryMedia?(conversationId: string, clientMsgId: string): Promise<SendMessageResult>;
   markPeerVerified(peerId: string, conversationId?: string): Promise<void>;
   continueWithNewKey(conversationId: string, clientMsgId: string): Promise<SendMessageResult>;
   setDraft(conversationId: string, text: string): void;

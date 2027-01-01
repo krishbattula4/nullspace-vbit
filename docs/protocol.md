@@ -646,6 +646,13 @@ interface MediaPayload {
 3. **Decryption error handling**: Any failure during key/IV decoding or AES-GCM decryption (e.g. authentication tag mismatch, bad key, bad IV) throws `MediaDecryptError`. Partial data is never returned.
 4. **Server isolation (Asset A6)**: The server receives only multipart form data containing `conversation_id` and the encrypted `file` (`blob.bin`). It is structurally impossible for encryption keys or IVs to reach the server.
 
+### Client-side preparation, download, and lifecycle (P6.3)
+
+- **Image preparation**: Before encrypting, `JPEG`, `PNG`, and `WebP` files (max 25 MiB original) are oriented (`imageOrientation: "from-image"`), shrunk so the longest side is at most `2048 px`, and re-encoded via `<canvas>` to strip EXIF/GPS metadata while preserving alpha transparency. If a browser cannot encode WebP and silently returns PNG from `canvas.toBlob`, the client uses the returned `blob.type` as the MIME and downscales further (`1600 px`, then `1280 px`) when needed. **Animated WebP becomes a still image** because canvas draws a single frame. **GIFs are sent unchanged** so animation is preserved; their metadata is **not** removed.
+- **Download verification**: `downloadMedia` requests `GET /media/{media_id}` with only the media ID. If `Content-Length` is present and does not equal `payload.size + 16`, the response body is cancelled immediately before buffering. After reading, the actual byte length is verified against `payload.size + 16` before calling `decryptMedia`.
+- **In-memory cache & pending uploads**: Decrypted photos are held only in a byte-limited in-memory LRU cache (never written to IndexedDB or `localStorage`) and cleared on logout. Photos that have not finished uploading live in memory only and are lost on page reload (never leaving a stuck bubble).
+- **Retention & deletion**: Encrypted blobs expire on the server after **7 days** (returning `404`). Because media rows are not linked to message rows, deleting a photo message removes the chat reference and local cache entry, while the encrypted blob remains on the server until expiry. A failed or unsent upload may also leave an encrypted blob on the server until it expires.
+
 
 
 ## Prekey maintenance

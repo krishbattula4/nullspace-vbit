@@ -105,6 +105,18 @@ function resolveConversationRowSubtitle(conv: ConversationItem): ConversationRow
         isStatus: false,
       };
     }
+    case "photo": {
+      const prefix = preview.isOwn
+        ? preview.isFailed
+          ? "Not sent: "
+          : "You: "
+        : "";
+      return {
+        text: `${prefix}Photo`,
+        isPreview: true,
+        isStatus: false,
+      };
+    }
     case "deleted":
       return {
         text: "Message deleted",
