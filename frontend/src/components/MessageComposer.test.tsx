@@ -505,4 +505,163 @@ describe("MessageComposer", () => {
     });
     expect(screen.getByLabelText("Message Bob")).toHaveValue("My unsent draft");
   });
+
+  it("P6.3: photo button hides while editing, disables offline/missing keys, keeps draft untouched, and allows picking same file twice", async () => {
+    const user = userEvent.setup();
+    const sendMedia = vi.fn(async () => ({ ok: true as const, clientMsgId: "cm-photo" }));
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:preview-1");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x3b]);
+    const gifFile = new File([gifBytes], "cat.gif", { type: "image/gif" });
+
+    // Offline disables photo button
+    const useMsgSpy = vi.spyOn(useMessagingModule, "useMessaging");
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "keep this draft" },
+        connectionStatus: "disconnected",
+        sendMedia,
+      }),
+    );
+    const { rerender } = render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+    expect(screen.getByRole("button", { name: "Attach photo" })).toBeDisabled();
+
+    // Missing local keys disables photo button
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "keep this draft" },
+        keysStatus: "missing_local_keys",
+        sendMedia,
+      }),
+    );
+    rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+    expect(screen.getByRole("button", { name: "Attach photo" })).toBeDisabled();
+
+    // Editing hides photo button
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "keep this draft" },
+        editingTarget: {
+          conversationId: "c-1",
+          messageId: "m-1",
+          originalText: "old",
+          initialText: "old",
+          token: 1,
+        },
+        sendMedia,
+      }),
+    );
+    rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+    expect(screen.queryByRole("button", { name: "Attach photo" })).not.toBeInTheDocument();
+
+    // Authenticated normal state: pick GIF -> preview shown -> Remove -> pick SAME file again -> Send photo
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "keep this draft" },
+        sendMedia,
+      }),
+    );
+    rerender(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+
+    await user.upload(fileInput, gifFile);
+    expect(await screen.findByRole("button", { name: "Send photo" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Message Bob")).toHaveValue("keep this draft");
+
+    // Remove revokes preview URL and keeps draft
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.queryByRole("button", { name: "Send photo" })).not.toBeInTheDocument();
+    expect(revokeUrl).toHaveBeenCalled();
+
+    // Pick the exact same file again
+    await user.upload(fileInput, gifFile);
+    expect(await screen.findByRole("button", { name: "Send photo" })).toBeInTheDocument();
+
+    // Send photo does NOT clear or send the typed draft
+    await user.click(screen.getByRole("button", { name: "Send photo" }));
+    await waitFor(() => {
+      expect(sendMedia).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByLabelText("Message Bob")).toHaveValue("keep this draft");
+    createUrl.mockRestore();
+    revokeUrl.mockRestore();
+  });
+
+  it("P6.3 review: resets isSendingPhoto on bubble creation, blocks double taps, keeps post-bubble errors out of composer and other chats, and shows pre-bubble errors", async () => {
+    const user = userEvent.setup();
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:preview-2");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x3b]);
+    const gifFile1 = new File([gifBytes], "one.gif", { type: "image/gif" });
+    const gifFile2 = new File([gifBytes], "two.gif", { type: "image/gif" });
+
+    let rejectFirst!: (err: unknown) => void;
+    let resolveSecond!: (res: { ok: true; clientMsgId: string }) => void;
+    const sendMedia = vi.fn(
+      (
+        _cid: string,
+        _prepared: unknown,
+        options?: { onBubbleCreated?: () => void },
+      ) => {
+        options?.onBubbleCreated?.();
+        if (sendMedia.mock.calls.length === 1) {
+          return new Promise<{ ok: true; clientMsgId: string }>((_res, rej) => {
+            rejectFirst = rej;
+          });
+        }
+        return new Promise<{ ok: true; clientMsgId: string }>((res) => {
+          resolveSecond = res;
+        });
+      },
+    );
+
+    const useMsgSpy = vi.spyOn(useMessagingModule, "useMessaging");
+    useMsgSpy.mockReturnValue(makeMessagingValue({ sendMedia }));
+    const { rerender } = render(<MessageComposer conversationId="c-a" peerDisplayName="Ann" />);
+    const fileInput = () => document.querySelector('input[type="file"]') as HTMLInputElement;
+
+    // Double-tap on Send photo sends only once.
+    await user.upload(fileInput(), gifFile1);
+    const sendBtn1 = await screen.findByRole("button", { name: "Send photo" });
+    fireEvent.click(sendBtn1);
+    fireEvent.click(sendBtn1);
+    expect(sendMedia).toHaveBeenCalledTimes(1);
+
+    // While upload #1 is STILL PENDING, picking and sending photo #2 works immediately!
+    await user.upload(fileInput(), gifFile2);
+    const sendBtn2 = await screen.findByRole("button", { name: "Send photo" });
+    expect(sendBtn2).toBeEnabled();
+    await user.click(sendBtn2);
+    expect(sendMedia).toHaveBeenCalledTimes(2);
+
+    // Switch to chat B, then let upload #1 fail -> NO error in chat B composer!
+    rerender(<MessageComposer conversationId="c-b" peerDisplayName="Bob" />);
+    await act(async () => {
+      rejectFirst(new Error("Upload exploded"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Finish upload #2 cleanly.
+    await act(async () => {
+      resolveSecond({ ok: true, clientMsgId: "cm-2" });
+      await Promise.resolve();
+    });
+
+    // Pre-bubble refusal (no onBubbleCreated, no hasBubble) DOES show in the composer of that chat.
+    sendMedia.mockResolvedValueOnce({
+      ok: false,
+      error: "Not connected. Wait for connection to send.",
+    } as never);
+    await user.upload(fileInput(), gifFile1);
+    await user.click(await screen.findByRole("button", { name: "Send photo" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Not connected. Wait for connection to send.",
+    );
+
+    createUrl.mockRestore();
+    revokeUrl.mockRestore();
+  });
 });

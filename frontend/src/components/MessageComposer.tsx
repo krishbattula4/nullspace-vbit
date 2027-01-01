@@ -4,10 +4,12 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
 import { MAX_TEXT_CHARS } from "../crypto/messagePayload";
+import { ImagePrepError, prepareImage, type PreparedImage } from "../lib/imagePrep";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
 import "../pages/chat.css";
@@ -48,6 +50,7 @@ export function MessageComposer({
     keysStatus,
     editingTarget,
     sendMessage,
+    sendMedia,
     setDraft,
     saveEdit,
     cancelEdit,
@@ -63,9 +66,51 @@ export function MessageComposer({
   const [editText, setEditText] = useState("");
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  // Staged photo (prepared on pick, never touches the text draft).
+  const [preparedPhoto, setPreparedPhoto] = useState<PreparedImage | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [isPreparingPhoto, setIsPreparingPhoto] = useState(false);
+  const [isSendingPhoto, setIsSendingPhoto] = useState(false);
+  const photoPreviewUrlRef = useRef<string | null>(null);
+  const prepAbortRef = useRef<AbortController | null>(null);
+  const prepSeqRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
+  const activeConvRef = useRef(conversationId);
+  activeConvRef.current = conversationId;
+  const sendingPhotoGuardRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
+
+  const clearStagedPhoto = () => {
+    prepSeqRef.current += 1;
+    prepAbortRef.current?.abort();
+    prepAbortRef.current = null;
+    setIsPreparingPhoto(false);
+    setPreparedPhoto(null);
+    if (photoPreviewUrlRef.current) {
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(photoPreviewUrlRef.current);
+      }
+      photoPreviewUrlRef.current = null;
+    }
+    setPhotoPreviewUrl(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      prepSeqRef.current += 1;
+      prepAbortRef.current?.abort();
+      prepAbortRef.current = null;
+      if (photoPreviewUrlRef.current) {
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(photoPreviewUrlRef.current);
+        }
+        photoPreviewUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const textareaId = useId();
   const errorId = useId();
@@ -76,6 +121,7 @@ export function MessageComposer({
   useEffect(() => {
     setSendError(null);
     isComposingRef.current = false;
+    clearStagedPhoto();
   }, [conversationId]);
 
   // Seed local edit buffer and focus textarea whenever a new edit target opens.
@@ -120,6 +166,95 @@ export function MessageComposer({
   const connectionNotice = missingLocalKeys
     ? "Encryption keys are missing on this browser. Sending is disabled."
     : getConnectionNotice(connectionStatus);
+
+  const handlePickPhoto = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // Reset immediately so picking the exact same file twice works.
+    event.target.value = "";
+    if (!file || isEditing || !isAuthenticated || missingLocalKeys) {
+      return;
+    }
+    clearStagedPhoto();
+    setSendError(null);
+    setIsPreparingPhoto(true);
+    const controller = new AbortController();
+    prepAbortRef.current = controller;
+    const seq = ++prepSeqRef.current;
+
+    void prepareImage(file, { signal: controller.signal })
+      .then((prepared) => {
+        if (seq !== prepSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        const url =
+          typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(prepared.blob)
+            : null;
+        photoPreviewUrlRef.current = url;
+        setPhotoPreviewUrl(url);
+        setPreparedPhoto(prepared);
+        setIsPreparingPhoto(false);
+      })
+      .catch((err) => {
+        if (seq !== prepSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        setIsPreparingPhoto(false);
+        if (err instanceof ImagePrepError && err.code === "aborted") {
+          return;
+        }
+        setSendError(
+          err instanceof Error
+            ? err.message
+            : "This photo couldn't be read. Try a JPEG, PNG, WebP, or GIF image.",
+        );
+      });
+  };
+
+  const handleSendPhoto = () => {
+    if (
+      !preparedPhoto ||
+      !sendMedia ||
+      sendingPhotoGuardRef.current ||
+      isSendingPhoto ||
+      isPreparingPhoto ||
+      !isAuthenticated ||
+      missingLocalKeys
+    ) {
+      return;
+    }
+    const photoToSend = preparedPhoto;
+    const targetConvId = conversationId;
+    let bubbleCreated = false;
+    sendingPhotoGuardRef.current = true;
+    setIsSendingPhoto(true);
+    setSendError(null);
+    clearStagedPhoto();
+    // Never clear or send the typed text draft.
+    void sendMedia(targetConvId, photoToSend, {
+      onBubbleCreated: () => {
+        bubbleCreated = true;
+        sendingPhotoGuardRef.current = false;
+        setIsSendingPhoto(false);
+      },
+    })
+      .then((result) => {
+        if (!result.ok && !bubbleCreated && !result.hasBubble && activeConvRef.current === targetConvId) {
+          setSendError(result.error);
+        }
+      })
+      .catch(() => {
+        if (!bubbleCreated && activeConvRef.current === targetConvId) {
+          setSendError("Couldn't send this photo. Please try again.");
+        }
+      })
+      .finally(() => {
+        if (!bubbleCreated) {
+          sendingPhotoGuardRef.current = false;
+          setIsSendingPhoto(false);
+        }
+      });
+  };
 
   const handleCancelEdit = () => {
     setSendError(null);
@@ -237,7 +372,85 @@ export function MessageComposer({
         </p>
       )}
 
+      {!isEditing && (isPreparingPhoto || preparedPhoto) && (
+        <div className="composer-photo-preview" role="region" aria-label="Selected photo preview">
+          {isPreparingPhoto ? (
+            <span className="composer-photo-preparing" role="status">
+              Preparing photo&hellip;
+            </span>
+          ) : (
+            <>
+              {photoPreviewUrl && (
+                <img
+                  className="composer-photo-thumb"
+                  src={photoPreviewUrl}
+                  alt="Selected photo preview"
+                />
+              )}
+              <div className="composer-photo-actions">
+                <button
+                  type="button"
+                  className="btn-primary composer-photo-send-btn"
+                  disabled={!isAuthenticated || missingLocalKeys || isSendingPhoto}
+                  onClick={handleSendPhoto}
+                >
+                  Send photo
+                </button>
+                <button
+                  type="button"
+                  className="composer-photo-remove-btn"
+                  onClick={() => {
+                    clearStagedPhoto();
+                    setSendError(null);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  Remove
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       <form className="composer-form" onSubmit={handleFormSubmit} noValidate>
+        {!isEditing && sendMedia && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              className="sr-only"
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={handlePickPhoto}
+            />
+            <button
+              type="button"
+              className="composer-photo-btn"
+              aria-label="Attach photo"
+              title="Attach photo"
+              disabled={!isAuthenticated || missingLocalKeys}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </button>
+          </>
+        )}
         <label className="sr-only" htmlFor={textareaId}>
           {labelText}
         </label>

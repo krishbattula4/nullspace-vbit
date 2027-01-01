@@ -79,6 +79,34 @@ export class MediaUploadError extends Error {
   }
 }
 
+export type MediaDownloadErrorCode =
+  | "not_found"
+  | "forbidden"
+  | "rate_limited"
+  | "network"
+  | "server"
+  | "size_mismatch"
+  | "invalid_id";
+
+export class MediaDownloadError extends Error {
+  readonly code: MediaDownloadErrorCode;
+  readonly status?: number;
+
+  constructor(
+    message: string,
+    code: MediaDownloadErrorCode,
+    status?: number,
+  ) {
+    super(message);
+    this.name = "MediaDownloadError";
+    this.code = code;
+    this.status = status;
+    Object.setPrototypeOf(this, MediaDownloadError.prototype);
+  }
+}
+
+export const AES_GCM_TAG_BYTES = 16;
+
 const BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -502,4 +530,117 @@ export function parseMediaPayload(value: unknown): MediaPayload {
     mime: obj.mime,
     size: obj.size,
   };
+}
+
+/**
+ * Downloads an encrypted media blob via GET /media/{id} using ONLY the media ID.
+ * Checks Content-Length (when present) and cancels the body before reading if it does not
+ * equal payload.size + 16. Always verifies the real byte length before calling decryptMedia
+ * (which verifies SHA-256 in constant time before decrypting).
+ */
+export async function downloadMedia(args: {
+  payload: MediaPayload;
+  authFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  signal?: AbortSignal;
+}): Promise<Uint8Array> {
+  const { payload, authFetch, signal } = args;
+  const mediaId = payload.media_id;
+  if (typeof mediaId !== "string" || !UUID_REGEX.test(mediaId)) {
+    throw new MediaDownloadError("Invalid media ID.", "invalid_id");
+  }
+
+  const expectedCiphertextSize = payload.size + AES_GCM_TAG_BYTES;
+  let res: Response;
+  try {
+    res = await authFetch(`/media/${mediaId}`, {
+      method: "GET",
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw err;
+    }
+    throw new MediaDownloadError(
+      `Network error downloading media: ${err instanceof Error ? err.message : String(err)}`,
+      "network",
+    );
+  }
+
+  if (!res.ok) {
+    if (res.body && typeof res.body.cancel === "function") {
+      try {
+        await res.body.cancel();
+      } catch {
+        // Ignore cancel errors on non-2xx responses.
+      }
+    }
+    if (res.status === 404) {
+      throw new MediaDownloadError("Image no longer available.", "not_found", 404);
+    }
+    if (res.status === 403) {
+      throw new MediaDownloadError("You don't have access to this image.", "forbidden", 403);
+    }
+    if (res.status === 429) {
+      throw new MediaDownloadError(
+        "Too many downloads right now. Please try again in a moment.",
+        "rate_limited",
+        429,
+      );
+    }
+    throw new MediaDownloadError(
+      `Download failed with status ${res.status}.`,
+      "server",
+      res.status,
+    );
+  }
+
+  // Reject oversized or wrong-sized responses immediately from Content-Length before buffering.
+  const rawContentLength = res.headers?.get?.("content-length");
+  if (rawContentLength !== null && rawContentLength !== undefined && rawContentLength.trim() !== "") {
+    const parsedLength = Number(rawContentLength.trim());
+    if (!Number.isInteger(parsedLength) || parsedLength !== expectedCiphertextSize) {
+      if (res.body && typeof res.body.cancel === "function") {
+        try {
+          await res.body.cancel();
+        } catch {
+          // Ignore cancel error after rejecting bad length.
+        }
+      }
+      throw new MediaDownloadError(
+        "Image failed its integrity check (unexpected size).",
+        "size_mismatch",
+        res.status,
+      );
+    }
+  }
+
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await res.arrayBuffer();
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw err;
+    }
+    throw new MediaDownloadError(
+      `Network error reading media: ${err instanceof Error ? err.message : String(err)}`,
+      "network",
+      res.status,
+    );
+  }
+
+  const ciphertext = new Uint8Array(buffer);
+  if (ciphertext.byteLength !== expectedCiphertextSize) {
+    throw new MediaDownloadError(
+      "Image failed its integrity check (unexpected size).",
+      "size_mismatch",
+      res.status,
+    );
+  }
+
+  return decryptMedia({
+    ciphertext,
+    key: payload.key,
+    iv: payload.iv,
+    sha256: payload.sha256,
+  });
 }

@@ -759,4 +759,78 @@ describe("MessagingProvider & useMessaging", () => {
     unmount();
     expect(customTransport.dispose).toHaveBeenCalledTimes(1);
   });
+
+  it("P6.3: forwards sendMedia options (onBubbleCreated) through the real MessagingProvider", async () => {
+    const aliceId = trackUserId("fwd-alice");
+    authMock.user = makeAuthUser(aliceId, "alice");
+    const customSnapshot: MessagingTransportSnapshot = {
+      connectionStatus: "authenticated",
+      conversations: [],
+      conversationsLoading: false,
+      conversationsError: null,
+      activeConversationId: null,
+      timelines: {},
+      drafts: {},
+    };
+    const sendMedia = vi.fn(
+      async (
+        _cid: string,
+        _prepared: unknown,
+        options?: { onBubbleCreated?: () => void },
+      ) => {
+        options?.onBubbleCreated?.();
+        return { ok: true as const, clientMsgId: "cm-forwarded" };
+      },
+    );
+    const customTransport: MessagingTransport = {
+      getSnapshot: () => customSnapshot,
+      subscribe: () => () => {},
+      handleServerFrame: vi.fn(),
+      handleConnectionStatus: vi.fn(),
+      setActiveConversation: vi.fn(),
+      refreshConversations: vi.fn().mockResolvedValue(undefined),
+      startConversation: vi.fn(),
+      loadOlderMessages: vi.fn().mockResolvedValue(undefined),
+      retryLoadMessages: vi.fn().mockResolvedValue(undefined),
+      sendMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "x" }),
+      retryMessage: vi.fn().mockReturnValue({ ok: true, clientMsgId: "x" }),
+      sendMedia,
+      markPeerVerified: vi.fn().mockResolvedValue(undefined),
+      continueWithNewKey: vi.fn().mockResolvedValue({ ok: true, clientMsgId: "x" }),
+      setDraft: vi.fn(),
+      markConversationRead: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    let ctxRef!: ReturnType<typeof useMessaging>;
+    function Probe() {
+      ctxRef = useMessaging();
+      return null;
+    }
+
+    render(
+      <MessagingProvider createTransport={() => customTransport}>
+        <Probe />
+      </MessagingProvider>,
+    );
+
+    const onBubbleCreated = vi.fn();
+    const res = await ctxRef.sendMedia!(
+      "c-1",
+      {
+        bytes: new Uint8Array([1, 2, 3]),
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/gif" }),
+        mime: "image/gif",
+      },
+      { onBubbleCreated },
+    );
+
+    expect(res).toEqual({ ok: true, clientMsgId: "cm-forwarded" });
+    expect(onBubbleCreated).toHaveBeenCalledTimes(1);
+    expect(sendMedia).toHaveBeenCalledWith(
+      "c-1",
+      expect.objectContaining({ mime: "image/gif" }),
+      { onBubbleCreated },
+    );
+  });
 });

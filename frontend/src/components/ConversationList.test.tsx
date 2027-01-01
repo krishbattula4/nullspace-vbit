@@ -623,4 +623,74 @@ describe("ConversationList", () => {
     );
     expect(screen.getByText("Latest message in chat 1")).toHaveClass("conv-item-preview");
   });
+
+  it("P6.3: renders Photo previews for peer, own sending/sent, and own failed photo messages", () => {
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        conversations: [
+          {
+            id: "c-peer-photo",
+            peer: {
+              user_id: "u-1",
+              username: "ann",
+              display_name: "Ann",
+              created_at: "2026-12-01T00:00:00.000000Z",
+            },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-12T10:00:00.000000Z",
+            unreadCount: 1,
+            lastMessagePreview: {
+              kind: "photo",
+              text: "",
+              isOwn: false,
+              createdAt: "2026-12-12T10:00:00.000000Z",
+            },
+          },
+          {
+            id: "c-own-photo",
+            peer: {
+              user_id: "u-2",
+              username: "bob",
+              display_name: "Bob",
+              created_at: "2026-12-01T00:00:00.000000Z",
+            },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-12T10:01:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: {
+              kind: "photo",
+              text: "",
+              isOwn: true,
+              isFailed: false,
+              createdAt: "2026-12-12T10:01:00.000000Z",
+            },
+          },
+          {
+            id: "c-failed-photo",
+            peer: {
+              user_id: "u-3",
+              username: "carol",
+              display_name: "Carol",
+              created_at: "2026-12-01T00:00:00.000000Z",
+            },
+            createdAt: "2026-12-01T00:00:00.000000Z",
+            lastMessageAt: "2026-12-12T10:02:00.000000Z",
+            unreadCount: 0,
+            lastMessagePreview: {
+              kind: "photo",
+              text: "",
+              isOwn: true,
+              isFailed: true,
+              createdAt: "2026-12-12T10:02:00.000000Z",
+            },
+          },
+        ],
+      }),
+    );
+    renderList();
+
+    expect(screen.getByText("Photo")).toHaveClass("conv-item-preview-unread");
+    expect(screen.getByText("You: Photo")).toBeInTheDocument();
+    expect(screen.getByText("Not sent: Photo")).toBeInTheDocument();
+  });
 });

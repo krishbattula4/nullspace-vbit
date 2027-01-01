@@ -166,6 +166,7 @@ describe("createEncryptedTransport", () => {
     receiptPaceMs?: number;
     receiptMaxRetries?: number;
     receiptRetryBaseMs?: number;
+    authFetch?: (path: string, init?: RequestInit) => Promise<Response>;
   }) {
     const rawSend = opts.sendFrame ?? (() => {});
     const holder: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
@@ -181,7 +182,7 @@ describe("createEncryptedTransport", () => {
     const transport = createEncryptedTransport({
       userId: opts.userId,
       session,
-      authFetch: keyServer.createAuthFetch(opts.userId),
+      authFetch: opts.authFetch ?? keyServer.createAuthFetch(opts.userId),
       api: opts.api,
       timer: opts.timer,
       ackTimeoutMs: opts.ackTimeoutMs,
@@ -4635,6 +4636,436 @@ describe("P5.4 delete before read (unread badge, pending edits, disconnect)", ()
 
     transport.dispose();
     session.close();
+  });
+});
+
+describe("P6.3 encrypted photo messages", () => {
+  const TINY_GIF = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x3b]);
+
+  it("uploads before sendPayload, seeds cache so zero GET /media happen, retries upload without re-encrypting, and retries send without re-uploading", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+    const uploadedBodies: Blob[] = [];
+    let uploadAttempts = 0;
+    let shouldFailUpload = true;
+    const mediaId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    const authFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/media" && init?.method === "POST") {
+        uploadAttempts += 1;
+        const form = init.body as FormData;
+        uploadedBodies.push(form.get("file") as Blob);
+        if (shouldFailUpload) {
+          return new Response(JSON.stringify({ detail: "boom" }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ media_id: mediaId }), { status: 201 });
+      }
+      throw new Error(`Unexpected authFetch call: ${init?.method ?? "GET"} ${path}`);
+    });
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      authFetch,
+      sendFrame: (f) => {
+        sentFrames.push(f);
+      },
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+
+    const prepared = {
+      bytes: TINY_GIF,
+      blob: new Blob([TINY_GIF], { type: "image/gif" }),
+      mime: "image/gif" as const,
+    };
+
+    // 1. Upload fails -> NEVER calls sendPayload, preview is failed Photo
+    const first = await transport.sendMedia!(CONV_1, prepared);
+    expect(first.ok).toBe(false);
+    expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(0);
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "photo",
+      isOwn: true,
+      isFailed: true,
+    });
+    const failedMsgId = transport.getSnapshot().timelines[CONV_1]?.messages[0]?.clientMsgId;
+    expect(failedMsgId).toBeTruthy();
+    if (!failedMsgId) throw new Error("expected failedMsgId");
+
+    // 2. Upload retry -> MUST upload the EXACT same encrypted ciphertext (no re-encryption!)
+    shouldFailUpload = false;
+    const sendPayloadSpy = vi
+      .spyOn(session.messenger, "sendPayload")
+      .mockRejectedValueOnce(new Error("socket dropped before store"));
+    const retry1 = await transport.retryMedia!(CONV_1, failedMsgId);
+    expect(retry1.ok).toBe(false);
+    expect(uploadAttempts).toBe(2);
+    const toBytes = async (b: Blob): Promise<Uint8Array> =>
+      typeof b.arrayBuffer === "function"
+        ? new Uint8Array(await b.arrayBuffer())
+        : new Uint8Array(await new Response(b).arrayBuffer());
+    const bytes1 = await toBytes(uploadedBodies[0]);
+    const bytes2 = await toBytes(uploadedBodies[1]);
+    expect(Array.from(bytes2)).toEqual(Array.from(bytes1));
+
+    // 3. Send retry after sendPayload threw before storing locally -> MUST fall back to sendPayload without re-uploading!
+    sendPayloadSpy.mockRestore();
+    const retry2 = await transport.retryMedia!(CONV_1, failedMsgId);
+    expect(retry2.ok).toBe(true);
+    expect(uploadAttempts).toBe(2); // NO re-upload!
+    expect(sentFrames.filter((f) => f.type === "MESSAGE")).toHaveLength(1);
+    // Zero GET /media requests were ever made!
+    expect(authFetch.mock.calls.filter(([p, i]) => (i?.method ?? "GET") === "GET" && p.startsWith("/media"))).toHaveLength(0);
+
+    // Preview stays kind: "photo"
+    expect(transport.getSnapshot().conversations[0]?.lastMessagePreview).toMatchObject({
+      kind: "photo",
+      isOwn: true,
+      isFailed: false,
+    });
+
+    // Double-tap guard: calling retryMedia again after send succeeded does not re-upload
+    const retryDup = await transport.retryMedia!(CONV_1, failedMsgId);
+    expect(retryDup.ok).toBe(false);
+    expect(uploadAttempts).toBe(2);
+
+    // Deleting the photo clears cached blob cleanly
+    const { getCachedMediaBlob } = await import("../lib/mediaCache");
+    expect(getCachedMediaBlob(mediaId)).toBeDefined();
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages.some((m) => m.mediaPayload?.media_id === mediaId)).toBe(true);
+    });
+    const rec = await session.messageStore.getByClientMsgId(failedMsgId);
+    expect(rec).toBeDefined();
+    transport.handleServerFrame({
+      v: 1,
+      type: "DELETE",
+      message_id: rec!.id,
+      at: "2026-12-10T15:00:00.000Z",
+    });
+    await vi.waitFor(() => {
+      expect(getCachedMediaBlob(mediaId)).toBeUndefined();
+    });
+
+    transport.dispose();
+    session.close();
+  });
+
+  it("refuses retrying a post-reload failed photo older than 7 days and keeps switching chats / logout safe during upload", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date(nowMs),
+      authFetch: async () => new Response(JSON.stringify({ media_id: "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee" }), { status: 201 }),
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+
+    // Seed an 8-day-old failed IMAGE message in IndexedDB (no pendingMedia entry).
+    const oldId = "cccccccc-1111-4222-8333-444444444444";
+    const { buildMediaPayload, encryptMedia } = await import("../crypto/media");
+    const enc = await encryptMedia(TINY_GIF, "image/gif");
+    const oldPayload = buildMediaPayload(enc, "dddddddd-1111-4222-8333-444444444444");
+    await session.messageStore.putMessage({
+      id: oldId,
+      clientMsgId: oldId,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T12:00:00.000Z", // 10 days old (> 7 days)
+      status: "FAILED",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: oldId,
+      versionNo: 1,
+      plaintext: encodeMessagePayload(oldPayload),
+      action: "CREATE",
+      createdAt: "2026-12-10T12:00:00.000Z",
+    });
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages.some((m) => m.clientMsgId === oldId)).toBe(true);
+    });
+
+    const expiredRes = await transport.retryMedia!(CONV_1, oldId);
+    expect(expiredRes.ok).toBe(false);
+    expect(expiredRes.ok ? "" : expiredRes.error).toMatch(/expired/i);
+
+    transport.dispose();
+    session.close();
+
+    // Logout / dispose mid-upload must stop and send NOTHING.
+    let resolveUpload!: (res: Response) => void;
+    let markUploadStarted!: () => void;
+    const uploadStarted = new Promise<void>((resolve) => {
+      markUploadStarted = resolve;
+    });
+    const sentAfterLogout: ClientFrame[] = [];
+    const second = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      authFetch: () =>
+        new Promise<Response>((resolve) => {
+          resolveUpload = resolve;
+          markUploadStarted();
+        }),
+      sendFrame: (f) => {
+        sentAfterLogout.push(f);
+      },
+    });
+    await second.session.publishKeys();
+    second.transport.handleConnectionStatus("authenticated");
+    await second.transport.refreshConversations();
+    second.transport.setActiveConversation(CONV_1);
+
+    const pendingPromise = second.transport.sendMedia!(CONV_1, {
+      bytes: TINY_GIF,
+      blob: new Blob([TINY_GIF], { type: "image/gif" }),
+      mime: "image/gif",
+    });
+    // Wait until encryptMedia finishes and authFetch (upload) is genuinely in flight.
+    await uploadStarted;
+    // Switch chat to CONV_2 while uploading — bubble must stay in CONV_1
+    second.transport.setActiveConversation(CONV_2);
+    expect(second.transport.getSnapshot().timelines[CONV_1]?.messages.some((m) => Boolean(m.localPreviewUrl))).toBe(true);
+    expect(second.transport.getSnapshot().timelines[CONV_2]?.messages ?? []).toHaveLength(0);
+
+    // Dispose / logout before upload resolves
+    second.transport.dispose();
+    resolveUpload(new Response(JSON.stringify({ media_id: "eeeeeeee-1111-4222-8333-444444444444" }), { status: 201 }));
+    const res = await pendingPromise;
+    expect(res.ok).toBe(false);
+    expect(sentAfterLogout.filter((f) => f.type === "MESSAGE")).toHaveLength(0);
+    second.session.close();
+  });
+
+  it("P6.3 review: preserves real failure reason after hydrate swap (key bundle failure, identity changed, socket closed) across hydrates and reload", async () => {
+    const { IdentityChangedError } = await import("../crypto/session");
+    const { BundleFetchError } = await import("../crypto/bundleProvider");
+    const mediaIdFor = (n: number) => `00000000-0000-4000-8000-0000000000a${n}`;
+    const prepared = {
+      bytes: TINY_GIF,
+      blob: new Blob([TINY_GIF], { type: "image/gif" }),
+      mime: "image/gif" as const,
+    };
+
+    const cases: Array<{
+      name: string;
+      makeError: () => unknown;
+      expectedCode: string;
+      expectedMatch: RegExp;
+      expectKeyChanged?: boolean;
+    }> = [
+      {
+        name: "key bundle failure",
+        makeError: () => new BundleFetchError("Key bundle unavailable", 503),
+        expectedCode: "bundle_fetch_failed",
+        expectedMatch: /couldn't reach this person's secure keys/i,
+      },
+      {
+        name: "identity changed",
+        makeError: () => new IdentityChangedError("peer-x"),
+        expectedCode: "identity_changed",
+        expectedMatch: /encryption key changed/i,
+        expectKeyChanged: true,
+      },
+      {
+        name: "socket closed",
+        makeError: () => new Error("WebSocket is not open"),
+        expectedCode: "send_failed",
+        expectedMatch: /message could not be sent/i,
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const tc = cases[i];
+      const aliceId = newUserId();
+      const bobId = newUserId();
+      await createPublishedPeer(bobId);
+      const api = createApiMock(bobId, CONV_1);
+
+      let uploadIdx = 0;
+      const authFetch = async (path: string, init?: RequestInit) => {
+        if (path === "/media" && init?.method === "POST") {
+          uploadIdx += 1;
+          return new Response(JSON.stringify({ media_id: mediaIdFor(i * 2 + uploadIdx) }), { status: 201 });
+        }
+        throw new Error(`Unexpected authFetch ${path}`);
+      };
+
+      const { session, transport } = createSessionAndTransport({
+        userId: aliceId,
+        api,
+        authFetch,
+        sendFrame: () => {},
+      });
+      await session.publishKeys();
+      transport.handleConnectionStatus("authenticated");
+      await transport.refreshConversations();
+      transport.setActiveConversation(CONV_1);
+
+      // Force sessions.encrypt to fail AFTER sendPayload persists SENDING (and hydrateTimeline swaps out localPreviewUrl).
+      if (tc.expectKeyChanged) {
+        await session.verificationStore.recordFirstUse(bobId, new Uint8Array(33).fill(1).buffer);
+        await session.verificationStore.observeIdentity(bobId, new Uint8Array(33).fill(2).buffer);
+      }
+      const encryptSpy = vi
+        .spyOn(session.sessions, "encrypt")
+        .mockRejectedValueOnce(tc.makeError());
+
+      let bubbleCreatedCalled = false;
+      const res = await transport.sendMedia!(CONV_1, prepared, {
+        onBubbleCreated: () => {
+          bubbleCreatedCalled = true;
+        },
+      });
+      expect(bubbleCreatedCalled).toBe(true);
+      expect(res.ok).toBe(false);
+      expect(res.ok ? false : res.hasBubble).toBe(true);
+      expect(res.ok ? "" : res.error).not.toMatch(/closed/i);
+
+      // Wait for all pending hydrates to settle and verify real reason persists.
+      await new Promise((r) => setTimeout(r, 80));
+      await vi.waitFor(() => {
+        const msg = transport.getSnapshot().timelines[CONV_1]?.messages.find((m) => Boolean(m.mediaPayload));
+        expect(msg?.status).toBe("FAILED");
+        expect(msg?.errorCode).toBe(tc.expectedCode);
+        expect(msg?.errorMessage ?? "").toMatch(tc.expectedMatch);
+        expect(msg?.errorMessage ?? "").not.toMatch(/closed/i);
+        if (tc.expectKeyChanged) {
+          expect(transport.getSnapshot().peerTrustStates?.[bobId]).toBe("KEY_CHANGED");
+        }
+      });
+
+      // Reload: create a brand-new transport on the same IndexedDB stores and confirm real reason survived!
+      encryptSpy.mockRestore();
+      transport.dispose();
+      session.close();
+
+      const reloaded = createSessionAndTransport({
+        userId: aliceId,
+        api,
+        authFetch,
+        sendFrame: () => {},
+      });
+      await reloaded.session.publishKeys();
+      reloaded.transport.handleConnectionStatus("authenticated");
+      await reloaded.transport.refreshConversations();
+      reloaded.transport.setActiveConversation(CONV_1);
+
+      await vi.waitFor(() => {
+        const msg = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages.find((m) => Boolean(m.mediaPayload));
+        expect(msg?.status).toBe("FAILED");
+        expect(msg?.errorCode).toBe(tc.expectedCode);
+        expect(msg?.errorMessage ?? "").toMatch(tc.expectedMatch);
+      });
+
+      reloaded.transport.dispose();
+      reloaded.session.close();
+    }
+  });
+
+  it("P6.3 review: post-swap Retry failing with IdentityChangedError shows real reason and identity_changed across hydrates and reload", async () => {
+    const { IdentityChangedError } = await import("../crypto/session");
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const mediaId = "00000000-0000-4000-8000-0000000000b1";
+
+    const authFetch = async (path: string, init?: RequestInit) => {
+      if (path === "/media" && init?.method === "POST") {
+        return new Response(JSON.stringify({ media_id: mediaId }), { status: 201 });
+      }
+      throw new Error(`Unexpected authFetch ${path}`);
+    };
+
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      authFetch,
+      sendFrame: () => {},
+    });
+    await session.publishKeys();
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+
+    // 1. First send fails with key bundle failure (503) AFTER swap removes pendingMedia.
+    const { BundleFetchError } = await import("../crypto/bundleProvider");
+    const encryptSpy = vi
+      .spyOn(session.sessions, "encrypt")
+      .mockRejectedValueOnce(new BundleFetchError("bundle down", 503));
+    await transport.sendMedia!(CONV_1, {
+      bytes: TINY_GIF,
+      blob: new Blob([TINY_GIF], { type: "image/gif" }),
+      mime: "image/gif",
+    });
+    await vi.waitFor(() => {
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => Boolean(x.mediaPayload));
+      expect(m?.status).toBe("FAILED");
+      expect(m?.errorCode).toBe("bundle_fetch_failed");
+      expect(m?.errorMessage ?? "").toMatch(/couldn't reach this person's secure keys/i);
+    });
+    const failedClientMsgId = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => Boolean(x.mediaPayload))?.clientMsgId;
+    expect(failedClientMsgId).toBeTruthy();
+
+    // 2. Post-swap Retry hits IdentityChangedError (uses post-reload branch of retryMedia).
+    await session.verificationStore.recordFirstUse(bobId, new Uint8Array(33).fill(1).buffer);
+    await session.verificationStore.observeIdentity(bobId, new Uint8Array(33).fill(2).buffer);
+    encryptSpy.mockRejectedValueOnce(new IdentityChangedError(bobId));
+    const retryRes = await transport.retryMedia!(CONV_1, failedClientMsgId!);
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.ok ? false : retryRes.hasBubble).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 80));
+    await vi.waitFor(() => {
+      const m = transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.clientMsgId === failedClientMsgId);
+      expect(m?.status).toBe("FAILED");
+      expect(m?.errorCode).toBe("identity_changed");
+      expect(m?.errorMessage ?? "").toMatch(/encryption key changed/i);
+      expect(transport.getSnapshot().peerTrustStates?.[bobId]).toBe("KEY_CHANGED");
+    });
+
+    // 3. Reload confirms identity_changed survives in IndexedDB too.
+    encryptSpy.mockRestore();
+    transport.dispose();
+    session.close();
+
+    const reloaded = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      authFetch,
+      sendFrame: () => {},
+    });
+    await reloaded.session.publishKeys();
+    reloaded.transport.handleConnectionStatus("authenticated");
+    await reloaded.transport.refreshConversations();
+    reloaded.transport.setActiveConversation(CONV_1);
+
+    await vi.waitFor(() => {
+      const m = reloaded.transport.getSnapshot().timelines[CONV_1]?.messages.find((x) => x.clientMsgId === failedClientMsgId);
+      expect(m?.status).toBe("FAILED");
+      expect(m?.errorCode).toBe("identity_changed");
+      expect(m?.errorMessage ?? "").toMatch(/encryption key changed/i);
+    });
+
+    reloaded.transport.dispose();
+    reloaded.session.close();
   });
 });
 });

@@ -10,6 +10,7 @@ import { useMessaging } from "../messaging/useMessaging";
 import type { VersionRecord } from "../store/messageStore";
 import { Avatar } from "./Avatar";
 import { EditHistoryPopover } from "./EditHistoryPopover";
+import { ImageBubble } from "./ImageBubble";
 import "../pages/chat.css";
 
 export const NEAR_BOTTOM_THRESHOLD_PX = 80;
@@ -215,7 +216,7 @@ interface TimelineMessageRowProps {
   isHistoryOpen: boolean;
   editError: EditErrorState | undefined;
   canStartEdit: boolean;
-  onRetryMessage: (messageClientId: string) => void;
+  onRetryMessage: (messageClientId: string, isPhoto: boolean) => void;
   onContinueWithNewKey: (messageClientId: string) => void;
   onStartEdit: (messageId: string) => void;
   onRetryRejectedEdit: (messageId: string) => void;
@@ -223,6 +224,8 @@ interface TimelineMessageRowProps {
   onToggleHistory: (messageId: string) => void;
   onCloseHistory: () => void;
   getVersions: (messageId: string) => Promise<VersionRecord[]>;
+  authFetch?: (path: string, init?: RequestInit) => Promise<Response>;
+  isMessageStillLive: (messageId: string) => Promise<boolean>;
   now: () => Date;
 }
 
@@ -248,19 +251,26 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
   onToggleHistory,
   onCloseHistory,
   getVersions,
+  authFetch,
+  isMessageStillLive,
   now,
 }: TimelineMessageRowProps) {
   const isFailed = msg.status === "FAILED";
   const isSending = msg.status === "SENDING";
   const isDeleted = Boolean(msg.isDeleted);
   const isDeletedOrRetracted = Boolean(msg.isDeleted || msg.isRetracted);
+  const isPhoto =
+    !isDeletedOrRetracted &&
+    Boolean(msg.mediaPayload || msg.mediaMime || msg.localPreviewUrl);
   const latestVersionNo = Math.max(1, msg.latestVersionNo ?? 1);
   const isEdited =
     !isDeletedOrRetracted &&
+    !isPhoto &&
     msg.id !== null &&
     (latestVersionNo > 1 || (msg.versionCount ?? 0) > 1);
   const showEditButton =
     canStartEdit &&
+    !isPhoto &&
     msg.isOwn &&
     Boolean(msg.canEdit) &&
     !isDeletedOrRetracted &&
@@ -281,6 +291,17 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
     Boolean(msg.isEditPending && !isDeletedOrRetracted);
   const timeLabel = formatMessageTime(
     isDeleted && msg.deletedAt ? msg.deletedAt : msg.createdAt,
+  );
+  const photoAltText = msg.isOwn
+    ? timeLabel
+      ? `Your photo, ${timeLabel}`
+      : "Your photo"
+    : timeLabel
+      ? `Photo from ${peer.display_name}, ${timeLabel}`
+      : `Photo from ${peer.display_name}`;
+  const checkLive = useCallback(
+    () => (msg.id ? isMessageStillLive(msg.id) : true),
+    [isMessageStillLive, msg.id],
   );
 
   return (
@@ -344,7 +365,7 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
             <div
               className={`timeline-bubble ${
                 msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
-              }${isFailed ? " timeline-bubble-failed" : ""}${
+              }${isPhoto ? " timeline-bubble-photo" : ""}${isFailed ? " timeline-bubble-failed" : ""}${
                 isDeleted
                   ? " timeline-bubble-deleted"
                   : msg.decodeFailed
@@ -352,11 +373,23 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
                     : ""
               }`}
             >
-              {isDeleted
-                ? "Message deleted"
-                : msg.decodeFailed
-                  ? "Message can't be displayed"
-                  : msg.text}
+              {isDeleted ? (
+                "Message deleted"
+              ) : isPhoto ? (
+                <ImageBubble
+                  mediaPayload={msg.mediaPayload}
+                  localPreviewUrl={msg.localPreviewUrl}
+                  mediaStage={msg.mediaStage}
+                  altText={photoAltText}
+                  authFetch={authFetch}
+                  isMessageStillLive={checkLive}
+                  isDeleted={isDeleted}
+                />
+              ) : msg.decodeFailed ? (
+                "Message can't be displayed"
+              ) : (
+                msg.text
+              )}
             </div>
           </div>
 
@@ -420,13 +453,15 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
                   {isContinuing ? "Retrying..." : "Continue with new key"}
                 </button>
               )}
-              {msg.clientMsgId && msg.errorCode !== "identity_changed" && (
+              {msg.clientMsgId &&
+                msg.errorCode !== "identity_changed" &&
+                msg.errorCode !== "media_expired" && (
                 <button
                   type="button"
                   className="timeline-retry-btn"
                   disabled={!isConnected}
                   aria-label="Retry sending message"
-                  onClick={() => onRetryMessage(msg.clientMsgId!)}
+                  onClick={() => onRetryMessage(msg.clientMsgId!, isPhoto)}
                 >
                   Retry
                 </button>
@@ -450,9 +485,11 @@ export function ChatTimeline({
     keysStatus,
     session,
     editErrors,
+    authFetch,
     loadOlderMessages,
     retryLoadMessages,
     retryMessage,
+    retryMedia,
     continueWithNewKey,
     startEdit,
     retryRejectedEdit,
@@ -651,10 +688,23 @@ export function ChatTimeline({
   );
 
   const handleRetryMessage = useCallback(
-    (clientMsgId: string) => {
+    (clientMsgId: string, isPhoto: boolean) => {
+      if (isPhoto && retryMedia) {
+        void retryMedia(conversationId, clientMsgId);
+        return;
+      }
       retryMessage(conversationId, clientMsgId);
     },
-    [retryMessage, conversationId],
+    [retryMedia, retryMessage, conversationId],
+  );
+
+  const isMessageStillLive = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      if (!session?.messageStore) return false;
+      const rec = await session.messageStore.getMessage(messageId);
+      return Boolean(rec && !rec.deletedAt);
+    },
+    [session],
   );
 
   const handleStartEdit = useCallback(
@@ -853,6 +903,8 @@ export function ChatTimeline({
                   onToggleHistory={handleToggleHistory}
                   onCloseHistory={handleCloseHistory}
                   getVersions={getVersions}
+                  authFetch={authFetch}
+                  isMessageStillLive={isMessageStillLive}
                   now={now}
                 />
               );

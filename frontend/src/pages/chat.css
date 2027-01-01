@@ -1922,7 +1922,241 @@
 
 @media (prefers-reduced-motion: reduce) {
   .timeline-edit-icon-btn,
-  .timeline-edited-btn {
+  .timeline-edited-btn,
+  .lightbox-backdrop,
+  .lightbox-image {
     transition: none;
+    animation: none;
   }
+}
+
+/* ===== P6.3 Encrypted Photo Messages ===== */
+
+.composer-photo-btn {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1px solid var(--muted);
+  border-radius: 9999px;
+  background: var(--btn-secondary-bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+
+.composer-photo-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.composer-photo-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.composer-photo-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.composer-photo-preview {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0.75rem;
+  margin-bottom: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--raised);
+}
+
+.composer-photo-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.composer-photo-preparing {
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.composer-photo-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.composer-photo-send-btn {
+  min-height: 40px;
+  padding: 0.45rem 0.95rem;
+  font-size: 0.9rem;
+}
+
+.composer-photo-remove-btn {
+  min-height: 40px;
+  padding: 0.45rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--btn-secondary-bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.composer-photo-remove-btn:hover {
+  background: var(--surface-hover);
+}
+
+.composer-photo-remove-btn:focus-visible,
+.composer-photo-send-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.timeline-bubble-photo {
+  padding: 4px;
+  overflow: hidden;
+  max-width: min(260px, 72vw);
+}
+
+.image-bubble-frame {
+  position: relative;
+  width: 240px;
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--raised);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.image-bubble-trigger {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  line-height: 0;
+}
+
+.image-bubble-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 12px;
+}
+
+.image-bubble-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: var(--surface-subtle);
+}
+
+.image-bubble-stage {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 0.2rem 0.55rem;
+  border-radius: 9999px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.image-bubble-placeholder,
+.image-bubble-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 0.85rem;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--muted);
+  background: var(--surface);
+  border-radius: 10px;
+}
+
+.image-bubble-error-text {
+  color: var(--text);
+  font-size: 0.86rem;
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  box-sizing: border-box;
+}
+
+.lightbox-dialog {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightbox-close-btn {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 1201;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid var(--muted);
+  border-radius: 9999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightbox-close-btn:hover {
+  background: var(--surface-hover);
+}
+
+.lightbox-close-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.lightbox-image {
+  max-width: 96vw;
+  max-height: 92vh;
+  object-fit: contain;
+  border-radius: 8px;
 }

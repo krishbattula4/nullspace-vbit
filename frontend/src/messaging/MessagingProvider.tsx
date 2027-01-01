@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { authFetch, getAccessToken } from "../lib/auth";
+import type { PreparedImage } from "../lib/imagePrep";
 import { useAuth } from "../lib/AuthContext";
 import {
   clearUserSessionStorage,
@@ -17,6 +18,7 @@ import type {
   MessagingApi,
   MessagingTransport,
   MessagingTransportSnapshot,
+  SendMediaOptions,
 } from "./transport";
 import {
   MessagingContext,
@@ -426,6 +428,22 @@ export function MessagingProvider({
         }
         return activeTransport.retryMessage(conversationId, clientMsgId);
       },
+      sendMedia: async (
+        conversationId: string,
+        prepared: PreparedImage,
+        options?: SendMediaOptions,
+      ) => {
+        if (!activeTransport?.sendMedia) {
+          return { ok: false as const, error: "Photo sending is not available." };
+        }
+        return activeTransport.sendMedia(conversationId, prepared, options);
+      },
+      retryMedia: async (conversationId: string, clientMsgId: string) => {
+        if (!activeTransport?.retryMedia) {
+          return { ok: false as const, error: "Photo retry is not available." };
+        }
+        return activeTransport.retryMedia(conversationId, clientMsgId);
+      },
       markPeerVerified: async (peerId: string, conversationId?: string) => {
         if (!activeTransport) {
           throw new Error("Messaging transport is not ready");
@@ -501,6 +519,7 @@ export function MessagingProvider({
       peerKeyChangeTokens: snap.peerKeyChangeTokens ?? {},
       editingTarget: snap.editingTarget ?? null,
       editErrors: snap.editErrors ?? {},
+      authFetch,
       ...transportActions,
     };
   }, [userId, state, activeSession, activeTransport, transportState.snapshot, transportActions]);

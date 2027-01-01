@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { VerificationState } from "../crypto/verification";
+import type { PreparedImage } from "../lib/imagePrep";
 import type { MessagingSession } from "./session";
 import type {
   ConnectionStatus,
@@ -8,6 +9,7 @@ import type {
   EditErrorState,
   EditingTarget,
   SaveEditResult,
+  SendMediaOptions,
   SendMessageResult,
 } from "./transport";
 
@@ -37,6 +39,13 @@ export interface MessagingContextValue {
   retryLoadMessages: (conversationId: string) => Promise<void>;
   sendMessage: (conversationId: string, text: string) => SendMessageResult;
   retryMessage: (conversationId: string, clientMsgId: string) => SendMessageResult;
+  sendMedia?: (
+    conversationId: string,
+    prepared: PreparedImage,
+    options?: SendMediaOptions,
+  ) => Promise<SendMessageResult>;
+  retryMedia?: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;
+  authFetch?: (path: string, init?: RequestInit) => Promise<Response>;
   markPeerVerified: (peerId: string, conversationId?: string) => Promise<void>;
   continueWithNewKey: (conversationId: string, clientMsgId: string) => Promise<SendMessageResult>;
   setDraft: (conversationId: string, text: string) => void;

@@ -8,6 +8,7 @@ import {
   MediaUploadError,
   buildMediaPayload,
   decryptMedia,
+  downloadMedia,
   encryptMedia,
   fromBase64,
   parseMediaPayload,
@@ -411,5 +412,132 @@ describe("Media Encryption Helper (P6.1)", () => {
 
     const keySet = new Set(encryptions.map((e) => e.key));
     expect(keySet.size).toBe(20);
+  });
+
+  // -------------------------------------------------------------------------
+  // j. P6.3 downloadMedia (Content-Length pre-check, status mapping, zero key leakage)
+  // -------------------------------------------------------------------------
+  it("j. downloadMedia verifies Content-Length, cancels wrong-sized streams, checks real size, maps errors, and never leaks key/iv/sha256", async () => {
+    const plain = makePngData([10, 20, 30, 40]);
+    const enc = await encryptMedia(plain, "image/png");
+    const mediaId = "00000000-0000-4000-8000-0000000000aa";
+    const payload = buildMediaPayload(enc, mediaId);
+
+    // Invalid UUID rejected before fetch
+    const neverFetch = vi.fn();
+    await expect(
+      downloadMedia({
+        payload: { ...payload, media_id: "NOT-A-UUID" },
+        authFetch: neverFetch,
+      }),
+    ).rejects.toMatchObject({ name: "MediaDownloadError", code: "invalid_id" });
+    expect(neverFetch).not.toHaveBeenCalled();
+
+    // Happy path: key/iv/sha256 absent from URL, headers, and request body
+    const authFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe(`/media/${mediaId}`);
+      expect(init?.body).toBeUndefined();
+      const serialized = JSON.stringify({ path, headers: init?.headers ?? {} });
+      expect(serialized).not.toContain(enc.key);
+      expect(serialized).not.toContain(enc.iv);
+      expect(serialized).not.toContain(enc.sha256);
+      return new Response(enc.ciphertext, {
+        status: 200,
+        headers: { "Content-Length": String(enc.ciphertext.byteLength) },
+      });
+    });
+    const decrypted = await downloadMedia({ payload, authFetch });
+    expect(Array.from(decrypted)).toEqual(Array.from(plain));
+
+    // Wrong Content-Length cancels stream before buffering
+    const cancelSpy = vi.fn(async () => {});
+    const arrayBufferSpy = vi.fn();
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Length": String(enc.ciphertext.byteLength + 100) }),
+            body: { cancel: cancelSpy },
+            arrayBuffer: arrayBufferSpy,
+          }) as unknown as Response,
+      }),
+    ).rejects.toMatchObject({ code: "size_mismatch" });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    // Missing Content-Length still catches wrong actual byte length
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () =>
+          new Response(enc.ciphertext.slice(0, enc.ciphertext.byteLength - 1), { status: 200 }),
+      }),
+    ).rejects.toMatchObject({ code: "size_mismatch" });
+
+    // Status code mapping (404, 403, 429, 500, network)
+    for (const [status, expectedCode] of [
+      [404, "not_found"],
+      [403, "forbidden"],
+      [429, "rate_limited"],
+      [500, "server"],
+      [503, "server"],
+    ] as const) {
+      await expect(
+        downloadMedia({
+          payload,
+          authFetch: async () => new Response(null, { status }),
+        }),
+      ).rejects.toMatchObject({ name: "MediaDownloadError", code: expectedCode, status });
+    }
+
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "network" });
+
+    // AbortError propagates cleanly
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () => {
+          throw abortErr;
+        },
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // Hash mismatch throws MediaIntegrityError without decrypting
+    const badCt = new Uint8Array(enc.ciphertext);
+    badCt[0] ^= 0x01;
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () =>
+          new Response(badCt, {
+            status: 200,
+            headers: { "Content-Length": String(badCt.byteLength) },
+          }),
+      }),
+    ).rejects.toBeInstanceOf(MediaIntegrityError);
+
+    // Non-numeric Content-Length is rejected before reading
+    await expect(
+      downloadMedia({
+        payload,
+        authFetch: async () =>
+          new Response(enc.ciphertext, {
+            status: 200,
+            headers: { "Content-Length": "bogus" },
+          }),
+      }),
+    ).rejects.toMatchObject({ code: "size_mismatch" });
   });
 });

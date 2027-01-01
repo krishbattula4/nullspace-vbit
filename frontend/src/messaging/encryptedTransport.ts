@@ -1,4 +1,12 @@
 import { BundleFetchError } from "../crypto/bundleProvider";
+import {
+  buildMediaPayload,
+  encryptMedia,
+  MediaUploadError,
+  uploadMedia,
+  type EncryptedMedia,
+  type MediaPayload,
+} from "../crypto/media";
 import { decodeMessagePayload, encodeMessagePayload, MessagePayloadError } from "../crypto/messagePayload";
 import { MessageActionError } from "../crypto/secureMessaging";
 import { IdentityChangedError } from "../crypto/session";
@@ -17,6 +25,13 @@ import {
   type StorageLike,
 } from "../lib/draftStore";
 import { normalizeTimestamp, type ServerHistoryMessage } from "../lib/history";
+import type { PreparedImage } from "../lib/imagePrep";
+import {
+  clearMediaCache,
+  deleteCachedMediaBlob,
+  getMediaCacheEpoch,
+  setCachedMediaBlob,
+} from "../lib/mediaCache";
 import {
   MAX_BODY_BYTES,
   deliveredFrame,
@@ -243,6 +258,96 @@ function parseIsoMs(ts: string): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+function mapUploadFailure(err: unknown): FailedSendReason {
+  if (err instanceof MediaUploadError) {
+    if (err.status === 413) {
+      return {
+        errorCode: "media_too_large",
+        errorMessage: "This photo is too large to upload (max 5 MB).",
+      };
+    }
+    if (err.status === 429) {
+      return {
+        errorCode: "rate_limited",
+        errorMessage: "You're uploading photos too quickly. Please wait a moment and try again.",
+      };
+    }
+    if (err.status === 403) {
+      return {
+        errorCode: "forbidden",
+        errorMessage: "You don't have permission to upload photos to this chat.",
+      };
+    }
+    if (err.status && err.status >= 500) {
+      return {
+        errorCode: "server_error",
+        errorMessage: "The server couldn't save this photo right now. Please try again.",
+      };
+    }
+    return {
+      errorCode: "upload_failed",
+      errorMessage: "Couldn't upload this photo. Check your connection and try again.",
+    };
+  }
+  return {
+    errorCode: "upload_failed",
+    errorMessage: "Couldn't encrypt or upload this photo. Please try again.",
+  };
+}
+
+const MEDIA_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface PendingMediaEntry {
+  clientMsgId: string;
+  conversationId: string;
+  peerId: string;
+  createdAt: string;
+  prepared: PreparedImage;
+  localPreviewUrl: string;
+  encrypted?: EncryptedMedia;
+  mediaId?: string;
+  stage: "encrypting" | "uploading" | "upload_failed" | "send_failed";
+  inFlight: boolean;
+  releasedAfterSwap: boolean;
+  cancelled: boolean;
+}
+
+function isMediaBlobExpired(createdAt: string, nowMs: number): boolean {
+  const createdMs = Date.parse(sortableTimestamp(createdAt));
+  if (Number.isNaN(createdMs)) return false;
+  return nowMs - createdMs > MEDIA_EXPIRY_MS;
+}
+
+function buildOwnOutgoingPreview(input: {
+  isPhoto: boolean;
+  text: string;
+  isFailed: boolean;
+  createdAt: string;
+  isOwn?: boolean;
+}): ConversationPreview | null {
+  const isOwn = input.isOwn ?? true;
+  if (input.isPhoto) {
+    return {
+      kind: "photo",
+      text: "",
+      isOwn,
+      isFailed: input.isFailed,
+      createdAt: input.createdAt,
+    };
+  }
+  const formatted = formatPreviewText(input.text);
+  if (formatted.length === 0) {
+    return null;
+  }
+  return {
+    kind: "message",
+    text: formatted,
+    isOwn,
+    isFailed: input.isFailed,
+    createdAt: input.createdAt,
+  };
+}
+
 function isUnconfirmedOwnRecord(userId: string, record: MessageRecord): boolean {
   if (record.senderId !== userId) {
     return false;
@@ -275,17 +380,26 @@ function recordToPreview(
   try {
     const payload = decodeMessagePayload(latestVersion.plaintext);
     if (payload.type === "TEXT") {
-      const formatted = formatPreviewText(payload.text);
-      if (formatted.length === 0) {
-        return { kind: "decrypt_failed", text: "", isOwn, createdAt };
-      }
-      return {
-        kind: "message",
-        text: formatted,
-        isOwn,
-        isFailed: isOwn && record.status === "FAILED",
-        createdAt,
-      };
+      return (
+        buildOwnOutgoingPreview({
+          isPhoto: false,
+          text: payload.text,
+          isOwn,
+          isFailed: isOwn && record.status === "FAILED",
+          createdAt,
+        }) ?? { kind: "decrypt_failed", text: "", isOwn, createdAt }
+      );
+    }
+    if (payload.type === "IMAGE") {
+      return (
+        buildOwnOutgoingPreview({
+          isPhoto: true,
+          text: "",
+          isOwn,
+          isFailed: isOwn && record.status === "FAILED",
+          createdAt,
+        }) as ConversationPreview
+      );
     }
     return { kind: "decrypt_failed", text: "", isOwn, createdAt };
   } catch {
@@ -392,6 +506,8 @@ export function createEncryptedTransport(
   const pendingConversationActivity = new Map<string, PendingConversationActivity>();
   const failedSendReasons = new Map<string, FailedSendReason>();
   const pendingOptimistic = new Map<string, Map<string, TimelineMessage>>();
+  const pendingMedia = new Map<string, PendingMediaEntry>();
+  const previousMediaByConv = new Map<string, Map<string, string>>();
   const displayLimits = new Map<string, number>();
   const hydrateSeq = new Map<string, number>();
   const previewSeq = new Map<string, number>();
@@ -559,19 +675,18 @@ export function createEncryptedTransport(
     if (!newest) {
       return null;
     }
-    const formatted = formatPreviewText(newest.text);
-    return {
-      kind: "message",
-      text: formatted,
-      isOwn: true,
+    const isPhoto = Boolean(newest.mediaPayload || newest.mediaMime || newest.localPreviewUrl);
+    return buildOwnOutgoingPreview({
+      isPhoto,
+      text: newest.text,
       isFailed: newest.status === "FAILED",
       createdAt: newest.createdAt,
-    };
+    });
   }
 
   function syncPreviewForOwnMessage(
     conversationId: string,
-    message: { text: string; createdAt: string; isFailed: boolean },
+    message: { text: string; createdAt: string; isFailed: boolean; isPhoto?: boolean },
   ): void {
     if (disposed) return;
     bumpPreviewSeq(conversationId);
@@ -585,14 +700,13 @@ export function createEncryptedTransport(
     ) {
       return;
     }
-    const preview: ConversationPreview = {
-      kind: "message",
-      text: formatPreviewText(message.text),
-      isOwn: true,
+    const preview = buildOwnOutgoingPreview({
+      isPhoto: Boolean(message.isPhoto),
+      text: message.text,
       isFailed: message.isFailed,
       createdAt: message.createdAt,
-    };
-    if (previewsEqual(existing, preview)) {
+    });
+    if (!preview || previewsEqual(existing, preview)) {
       return;
     }
     const nextConversations = [...snapshot.conversations];
@@ -651,19 +765,58 @@ export function createEncryptedTransport(
     await refreshPreviewsForConversations([conversationId]);
   }
 
+  function revokeLocalPreviewUrl(url: string): void {
+    if (url && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors.
+      }
+    }
+  }
+
+  /** Called only when hydrateTimeline swaps an optimistic photo for the persisted IMAGE record. */
+  function releasePendingMediaAfterSwap(clientMsgId: string): void {
+    const entry = pendingMedia.get(clientMsgId);
+    if (!entry) return;
+    entry.releasedAfterSwap = true;
+    pendingMedia.delete(clientMsgId);
+    revokeLocalPreviewUrl(entry.localPreviewUrl);
+  }
+
+  /** Called only on logout, dispose, or message deletion to abort in-flight work. */
+  function cancelPendingMedia(clientMsgId: string): void {
+    const entry = pendingMedia.get(clientMsgId);
+    if (!entry) return;
+    entry.cancelled = true;
+    pendingMedia.delete(clientMsgId);
+    revokeLocalPreviewUrl(entry.localPreviewUrl);
+  }
+
   function markPendingBubbleFailed(
     conversationId: string,
     clientMsgId: string,
     errorCode: string,
     errorMessage: string,
+    options?: {
+      skipStoreWrite?: boolean;
+      mediaStage?: "upload_failed" | "send_failed";
+      overwriteGenericFailure?: boolean;
+    },
   ): void {
     failedSendReasons.set(clientMsgId, { errorCode, errorMessage });
-    void session.messageStore
-      .setSendFailure(clientMsgId, { errorCode, errorMessage })
-      .catch(() => {});
+    if (!options?.skipStoreWrite) {
+      void session.messageStore
+        .setSendFailure(clientMsgId, { errorCode, errorMessage })
+        .catch(() => {});
+    }
     let failedMsg: TimelineMessage | null = null;
     updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => {
-      if (msg.id !== null || msg.status !== "SENDING") {
+      const canOverwriteGeneric =
+        Boolean(options?.overwriteGenericFailure) &&
+        msg.status === "FAILED" &&
+        msg.errorCode === "send_failed";
+      if (msg.id !== null || (msg.status !== "SENDING" && !canOverwriteGeneric)) {
         return msg;
       }
       failedMsg = {
@@ -671,12 +824,14 @@ export function createEncryptedTransport(
         status: "FAILED",
         errorCode,
         errorMessage,
+        ...(options?.mediaStage ? { mediaStage: options.mediaStage } : {}),
       };
       return failedMsg;
     });
     if (failedMsg !== null) {
       const target = failedMsg as TimelineMessage;
       syncPreviewForOwnMessage(conversationId, {
+        isPhoto: Boolean(target.mediaPayload || target.mediaMime || target.localPreviewUrl || pendingMedia.has(clientMsgId)),
         text: target.text,
         createdAt: target.createdAt,
         isFailed: true,
@@ -920,6 +1075,8 @@ export function createEncryptedTransport(
     let latestVersionNo = 1;
     let canEdit = false;
     let isEditPending = false;
+    let mediaPayload: MediaPayload | undefined;
+    let mediaMime: string | undefined;
 
     if (isDeleted || isRetracted || record.decryptFailed) {
       text = UNDISPLAYABLE_MESSAGE_TEXT;
@@ -953,6 +1110,11 @@ export function createEncryptedTransport(
               !record.importedAt &&
               record.status !== "SENDING" &&
               record.status !== "FAILED";
+          } else if (payload.type === "IMAGE") {
+            mediaPayload = payload;
+            mediaMime = payload.mime;
+            text = "";
+            canEdit = false;
           } else {
             text = UNDISPLAYABLE_MESSAGE_TEXT;
             decodeFailed = true;
@@ -1003,6 +1165,7 @@ export function createEncryptedTransport(
       latestVersionNo,
       canEdit,
       isEditPending,
+      ...(mediaPayload ? { mediaPayload, mediaMime } : {}),
     };
   }
 
@@ -1050,6 +1213,8 @@ export function createEncryptedTransport(
       for (const [cid, opt] of Array.from(optMap.entries())) {
         if (seenClientIds.has(cid)) {
           optMap.delete(cid);
+          // Safe swap: the real IMAGE record is now hydrated and cache-seeded, so revoke the local URL without marking cancelled.
+          releasePendingMediaAfterSwap(cid);
         } else {
           mapped.push(opt);
         }
@@ -1058,6 +1223,31 @@ export function createEncryptedTransport(
         pendingOptimistic.delete(conversationId);
       }
     }
+
+    // Single place for deleted photo cache & pending-media cleanup (covers live DELETE, other tabs, and sync).
+    let prevMediaMap = previousMediaByConv.get(conversationId);
+    if (!prevMediaMap) {
+      prevMediaMap = new Map();
+      previousMediaByConv.set(conversationId, prevMediaMap);
+    }
+    const nextMediaMap = new Map<string, string>();
+    for (const m of mapped) {
+      if (m.isDeleted) {
+        const knownMediaId = prevMediaMap.get(m.localKey) ?? m.mediaPayload?.media_id;
+        if (knownMediaId) {
+          deleteCachedMediaBlob(knownMediaId);
+        }
+        if (m.clientMsgId && pendingMedia.has(m.clientMsgId)) {
+          cancelPendingMedia(m.clientMsgId);
+        }
+        if (pendingMedia.has(m.localKey)) {
+          cancelPendingMedia(m.localKey);
+        }
+      } else if (m.mediaPayload?.media_id) {
+        nextMediaMap.set(m.localKey, m.mediaPayload.media_id);
+      }
+    }
+    previousMediaByConv.set(conversationId, nextMediaMap);
 
     mapped.sort(compareTimelineMessages);
 
@@ -1094,22 +1284,22 @@ export function createEncryptedTransport(
               createdAt: latestRecord.createdAt,
             };
           } else {
-            const formatted = formatPreviewText(latestMapped.text);
+            const isPhoto = Boolean(
+              latestMapped.mediaPayload || latestMapped.mediaMime || latestMapped.localPreviewUrl,
+            );
             localPreview =
-              formatted.length > 0
-                ? {
-                    kind: "message",
-                    text: formatted,
-                    isOwn,
-                    isFailed: isOwn && latestRecord.status === "FAILED",
-                    createdAt: latestRecord.createdAt,
-                  }
-                : {
-                    kind: "decrypt_failed",
-                    text: "",
-                    isOwn,
-                    createdAt: latestRecord.createdAt,
-                  };
+              buildOwnOutgoingPreview({
+                isPhoto,
+                text: latestMapped.text,
+                isOwn,
+                isFailed: isOwn && latestRecord.status === "FAILED",
+                createdAt: latestRecord.createdAt,
+              }) ?? {
+                kind: "decrypt_failed",
+                text: "",
+                isOwn,
+                createdAt: latestRecord.createdAt,
+              };
           }
         }
       }
@@ -2386,6 +2576,11 @@ export function createEncryptedTransport(
     pendingAcks.clear();
     pendingConversationActivity.clear();
     pendingOptimistic.clear();
+    for (const id of Array.from(pendingMedia.keys())) {
+      cancelPendingMedia(id);
+    }
+    previousMediaByConv.clear();
+    clearMediaCache();
     failedSendReasons.clear();
     pendingFrames.length = 0;
     pendingDelivered.clear();
@@ -2412,6 +2607,11 @@ export function createEncryptedTransport(
     unreadMap = {};
     previewSeq.clear();
     pendingOptimistic.clear();
+    for (const id of Array.from(pendingMedia.keys())) {
+      cancelPendingMedia(id);
+    }
+    previousMediaByConv.clear();
+    clearMediaCache();
     snapshot = {
       ...snapshot,
       drafts: {},
@@ -2458,6 +2658,154 @@ export function createEncryptedTransport(
           void refreshPeerTrustState(peerId);
         }
       });
+  }
+
+  /**
+   * Shared upload -> cache seed -> sendPayload/retrySend pipeline for both `sendMedia` and `retryMedia`.
+   * Checks `entry.cancelled` (logout/dispose/delete), never `entry.releasedAfterSwap` (normal hydrate swap).
+   */
+  async function executePendingMediaSend(
+    entry: PendingMediaEntry,
+    options: { useRetrySendFirst: boolean },
+  ): Promise<SendMessageResult> {
+    if (entry.inFlight || entry.cancelled || disposed || loggedOut) {
+      return {
+        ok: false,
+        error: options.useRetrySendFirst
+          ? "Photo retry is already in progress."
+          : "Photo send already in progress or cancelled.",
+        hasBubble: true,
+      };
+    }
+    entry.inFlight = true;
+    failedSendReasons.delete(entry.clientMsgId);
+    try {
+      if (!entry.encrypted) {
+        entry.stage = "encrypting";
+        const encrypted = await encryptMedia(entry.prepared.bytes, entry.prepared.mime);
+        if (entry.cancelled || disposed || loggedOut) {
+          return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
+        }
+        entry.encrypted = encrypted;
+      }
+
+      const showUploadingState = () => {
+        updateOptimisticInSnapshot(entry.conversationId, entry.clientMsgId, (msg) => ({
+          ...msg,
+          status: "SENDING",
+          errorCode: undefined,
+          errorMessage: undefined,
+          mediaStage: "uploading",
+        }));
+        syncPreviewForOwnMessage(entry.conversationId, {
+          isPhoto: true,
+          text: "",
+          createdAt: entry.createdAt,
+          isFailed: false,
+        });
+      };
+
+      if (!entry.mediaId) {
+        entry.stage = "uploading";
+        showUploadingState();
+        try {
+          const { mediaId } = await uploadMedia({
+            ciphertext: entry.encrypted.ciphertext,
+            conversationId: entry.conversationId,
+            authFetch,
+          });
+          if (entry.cancelled || disposed || loggedOut) {
+            return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
+          }
+          entry.mediaId = mediaId;
+        } catch (err) {
+          if (entry.cancelled || disposed || loggedOut) {
+            return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
+          }
+          entry.stage = "upload_failed";
+          const mapped = mapUploadFailure(err);
+          markPendingBubbleFailed(
+            entry.conversationId,
+            entry.clientMsgId,
+            mapped.errorCode,
+            mapped.errorMessage,
+            { skipStoreWrite: true, mediaStage: "upload_failed", overwriteGenericFailure: true },
+          );
+          return { ok: false, error: mapped.errorMessage, hasBubble: true };
+        }
+      } else if (options.useRetrySendFirst) {
+        showUploadingState();
+      }
+
+      // Seed the in-memory cache BEFORE sendPayload so the sender never flickers or GETs their own photo.
+      const payload = buildMediaPayload(entry.encrypted, entry.mediaId);
+      setCachedMediaBlob(entry.mediaId, entry.prepared.blob, getMediaCacheEpoch());
+
+      try {
+        if (options.useRetrySendFirst) {
+          try {
+            await session.messenger.retrySend(entry.clientMsgId, entry.peerId);
+          } catch (retryErr) {
+            if (retryErr instanceof MessageActionError && retryErr.code === "not_found") {
+              await session.messenger.sendPayload(
+                entry.conversationId,
+                entry.peerId,
+                payload,
+                { clientMsgId: entry.clientMsgId },
+              );
+            } else {
+              throw retryErr;
+            }
+          }
+        } else {
+          await session.messenger.sendPayload(
+            entry.conversationId,
+            entry.peerId,
+            payload,
+            { clientMsgId: entry.clientMsgId },
+          );
+        }
+        if (!disposed && !loggedOut) {
+          notifyOtherTabs(entry.conversationId);
+          void refreshPeerTrustState(entry.peerId);
+        }
+        return { ok: true, clientMsgId: entry.clientMsgId };
+      } catch (err) {
+        clearPendingAck(entry.clientMsgId);
+        if (entry.cancelled || disposed || loggedOut) {
+          return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
+        }
+        entry.stage = "send_failed";
+        const mapped = mapEncryptOrSendFailure(err);
+        markPendingBubbleFailed(
+          entry.conversationId,
+          entry.clientMsgId,
+          mapped.errorCode,
+          mapped.errorMessage,
+          { mediaStage: "send_failed", overwriteGenericFailure: true },
+        );
+        if (mapped.errorCode === "identity_changed") {
+          void refreshPeerTrustState(entry.peerId);
+        }
+        return { ok: false, error: mapped.errorMessage, hasBubble: true };
+      }
+    } catch (err) {
+      if (entry.cancelled || disposed || loggedOut) {
+        return { ok: false, error: "Messaging transport is closed.", hasBubble: true };
+      }
+      entry.stage = "upload_failed";
+      const mapped = mapUploadFailure(err);
+      markPendingBubbleFailed(
+        entry.conversationId,
+        entry.clientMsgId,
+        mapped.errorCode,
+        mapped.errorMessage,
+        { skipStoreWrite: true, mediaStage: "upload_failed", overwriteGenericFailure: true },
+      );
+      return { ok: false, error: mapped.errorMessage, hasBubble: true };
+    } finally {
+      entry.inFlight = false;
+    }
   }
 
   return {
@@ -2785,13 +3133,13 @@ export function createEncryptedTransport(
       bumpDisplayLimit(conversationId, 1);
 
       bumpPreviewSeq(conversationId);
-      const optimisticPreview: ConversationPreview = {
-        kind: "message",
-        text: formatPreviewText(text),
+      const optimisticPreview = buildOwnOutgoingPreview({
+        isPhoto: false,
+        text,
         isOwn: true,
         isFailed: false,
         createdAt: optimistic.createdAt,
-      };
+      })!;
       const nextConversations = snapshot.conversations.map((conv) =>
         conv.id === conversationId
           ? { ...conv, lastMessagePreview: optimisticPreview }
@@ -2843,6 +3191,15 @@ export function createEncryptedTransport(
         return { ok: false, error: "Failed message not found for retry." };
       }
 
+      const isPhoto = Boolean(
+        target.mediaPayload || target.mediaMime || target.localPreviewUrl || pendingMedia.has(clientMsgId),
+      );
+      if (isPhoto && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
+        const errMsg = "This photo has expired. Please pick it again to send.";
+        markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg);
+        return { ok: false, error: errMsg };
+      }
+
       failedSendReasons.delete(clientMsgId);
       updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => ({
         ...msg,
@@ -2851,6 +3208,7 @@ export function createEncryptedTransport(
         errorMessage: undefined,
       }));
       syncPreviewForOwnMessage(conversationId, {
+        isPhoto,
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,
@@ -2858,6 +3216,184 @@ export function createEncryptedTransport(
 
       sendOptimisticViaMessenger(conversationId, peerId, clientMsgId, target.text, true);
       return { ok: true, clientMsgId };
+    },
+
+    async sendMedia(
+      conversationId: string,
+      prepared: PreparedImage,
+      options?: { onBubbleCreated?: () => void },
+    ): Promise<SendMessageResult> {
+      if (disposed || loggedOut) {
+        return { ok: false, error: "Messaging transport is closed." };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          error: "Encryption keys are missing on this browser. Sending is disabled.",
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, error: "Not connected. Wait for connection to send." };
+      }
+      const peerId = getPeerIdForConversation(conversationId);
+      if (!peerId) {
+        return { ok: false, error: "Conversation peer is not available yet." };
+      }
+
+      const clientMsgId = newId();
+      const createdAt = nextCreatedAt();
+      const localPreviewUrl =
+        typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+          ? URL.createObjectURL(prepared.blob)
+          : "";
+
+      const entry: PendingMediaEntry = {
+        clientMsgId,
+        conversationId,
+        peerId,
+        createdAt,
+        prepared,
+        localPreviewUrl,
+        stage: "encrypting",
+        inFlight: false,
+        releasedAfterSwap: false,
+        cancelled: false,
+      };
+      pendingMedia.set(clientMsgId, entry);
+
+      const optimistic: TimelineMessage = {
+        localKey: clientMsgId,
+        id: null,
+        clientMsgId,
+        conversationId,
+        senderId: userId,
+        isOwn: true,
+        text: "",
+        decodeFailed: false,
+        createdAt,
+        status: "SENDING",
+        mediaMime: prepared.mime,
+        localPreviewUrl,
+        mediaStage: "encrypting",
+      };
+
+      let optMap = pendingOptimistic.get(conversationId);
+      if (!optMap) {
+        optMap = new Map();
+        pendingOptimistic.set(conversationId, optMap);
+      }
+      optMap.set(clientMsgId, optimistic);
+      bumpDisplayLimit(conversationId, 1);
+
+      bumpPreviewSeq(conversationId);
+      const optimisticPreview = buildOwnOutgoingPreview({
+        isPhoto: true,
+        text: "",
+        isOwn: true,
+        isFailed: false,
+        createdAt,
+      })!;
+      const nextConversations = snapshot.conversations.map((conv) =>
+        conv.id === conversationId
+          ? { ...conv, lastMessagePreview: optimisticPreview }
+          : conv,
+      );
+      const timeline = getTimeline(conversationId);
+      const nextMessages = [...timeline.messages, optimistic].sort(compareTimelineMessages);
+      updateSnapshot({
+        conversations: nextConversations,
+        timelines: {
+          ...snapshot.timelines,
+          [conversationId]: { ...timeline, messages: nextMessages },
+        },
+      });
+
+      options?.onBubbleCreated?.();
+      return executePendingMediaSend(entry, { useRetrySendFirst: false });
+    },
+
+    async retryMedia(
+      conversationId: string,
+      clientMsgId: string,
+    ): Promise<SendMessageResult> {
+      if (disposed || loggedOut) {
+        return { ok: false, error: "Messaging transport is closed." };
+      }
+      if (keysStatus === "missing_local_keys") {
+        return {
+          ok: false,
+          error: "Encryption keys are missing on this browser. Sending is disabled.",
+        };
+      }
+      if (!sessionReady) {
+        return { ok: false, error: "Encryption session is initializing. Please wait." };
+      }
+      if (snapshot.connectionStatus !== "authenticated") {
+        return { ok: false, error: "Not connected. Wait for connection to retry." };
+      }
+      const peerId = getPeerIdForConversation(conversationId);
+      if (!peerId) {
+        return { ok: false, error: "Conversation peer is not available yet." };
+      }
+
+      const entry = pendingMedia.get(clientMsgId);
+      if (entry) {
+        return executePendingMediaSend(entry, { useRetrySendFirst: true });
+      }
+
+      // Post-swap / post-reload case: message already persisted in IndexedDB with mediaPayload (no re-upload).
+      const target = getTimeline(conversationId).messages.find(
+        (m) => m.clientMsgId === clientMsgId && m.status === "FAILED" && m.id === null,
+      );
+      if (!target || !target.mediaPayload) {
+        return { ok: false, error: "Failed photo message not found for retry." };
+      }
+      if (isMediaBlobExpired(target.createdAt, now().getTime())) {
+        const errMsg = "This photo has expired. Please pick it again to send.";
+        markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg, {
+          overwriteGenericFailure: true,
+        });
+        return { ok: false, error: errMsg, hasBubble: true };
+      }
+
+      failedSendReasons.delete(clientMsgId);
+      updateOptimisticInSnapshot(conversationId, clientMsgId, (msg) => ({
+        ...msg,
+        status: "SENDING",
+        errorCode: undefined,
+        errorMessage: undefined,
+      }));
+      syncPreviewForOwnMessage(conversationId, {
+        isPhoto: true,
+        text: "",
+        createdAt: target.createdAt,
+        isFailed: false,
+      });
+
+      try {
+        await session.messenger.retrySend(clientMsgId, peerId);
+        if (!disposed && !loggedOut) {
+          notifyOtherTabs(conversationId);
+          void refreshPeerTrustState(peerId);
+        }
+        return { ok: true, clientMsgId };
+      } catch (err) {
+        clearPendingAck(clientMsgId);
+        const mapped = mapEncryptOrSendFailure(err);
+        if (!disposed && !loggedOut) {
+          markPendingBubbleFailed(conversationId, clientMsgId, mapped.errorCode, mapped.errorMessage, {
+            mediaStage: "send_failed",
+            overwriteGenericFailure: true,
+          });
+          if (mapped.errorCode === "identity_changed") {
+            void refreshPeerTrustState(peerId);
+          }
+        }
+        return { ok: false, error: mapped.errorMessage, hasBubble: true };
+      }
     },
 
     async markPeerVerified(peerId: string, conversationId?: string): Promise<void> {
@@ -2931,6 +3467,13 @@ export function createEncryptedTransport(
         return { ok: false, error: "Message is not waiting for key confirmation." };
       }
 
+      const isPhoto = Boolean(target.mediaPayload || target.mediaMime || target.localPreviewUrl);
+      if (isPhoto && target.mediaPayload && isMediaBlobExpired(target.createdAt, now().getTime())) {
+        const errMsg = "This photo has expired. Please pick it again to send.";
+        markPendingBubbleFailed(conversationId, clientMsgId, "media_expired", errMsg);
+        return { ok: false, error: errMsg };
+      }
+
       continuingIdentityMsgIds.add(clientMsgId);
       retriedIdentityMsgIds.add(clientMsgId);
       failedSendReasons.delete(clientMsgId);
@@ -2941,6 +3484,7 @@ export function createEncryptedTransport(
         errorMessage: undefined,
       }));
       syncPreviewForOwnMessage(conversationId, {
+        isPhoto,
         text: target.text,
         createdAt: target.createdAt,
         isFailed: false,
