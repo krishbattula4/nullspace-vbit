@@ -33,6 +33,7 @@ export const UNDISPLAYABLE_MESSAGE_TEXT = "Message can't be displayed";
 
 export type ConversationPreviewKind =
   | "message"
+  | "sticker"
   | "photo"
   | "voice"
   | "deleted"
@@ -84,6 +85,7 @@ export interface TimelineMessage {
   latestVersionNo?: number;
   canEdit?: boolean;
   isEditPending?: boolean;
+  stickerId?: string;
   mediaPayload?: MediaPayload;
   mediaMime?: string;
   mediaDurationMs?: number;
@@ -168,6 +170,7 @@ export interface MessagingTransport {
   loadOlderMessages(conversationId: string): Promise<void>;
   retryLoadMessages(conversationId: string): Promise<void>;
   sendMessage(conversationId: string, text: string): SendMessageResult;
+  sendSticker?(conversationId: string, stickerId: string): SendMessageResult;
   retryMessage(conversationId: string, clientMsgId: string): SendMessageResult;
   sendMedia?(
     conversationId: string,

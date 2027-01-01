@@ -21,6 +21,7 @@ import {
 } from "../lib/voiceRecorder";
 import type { ConnectionStatus } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import { StickerPicker } from "./StickerPicker";
 import {
   claimActiveAudio,
   releaseActiveAudio,
@@ -66,6 +67,7 @@ export function MessageComposer({
     keysStatus,
     editingTarget,
     sendMessage,
+    sendSticker,
     sendMedia,
     sendVoice,
     setDraft,
@@ -115,6 +117,9 @@ export function MessageComposer({
   const micBtnRef = useRef<HTMLButtonElement | null>(null);
   const stopBtnRef = useRef<HTMLButtonElement | null>(null);
   const sendVoiceBtnRef = useRef<HTMLButtonElement | null>(null);
+  const stickerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [isStickerOpen, setIsStickerOpen] = useState(false);
+  const stickerPanelId = useId();
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
@@ -288,6 +293,7 @@ export function MessageComposer({
     isComposingRef.current = false;
     clearStagedPhoto();
     cancelAndClearVoice();
+    setIsStickerOpen(false);
     setVoiceAnnouncement("");
   }, [conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -330,6 +336,19 @@ export function MessageComposer({
 
   const isAuthenticated = connectionStatus === "authenticated";
   const missingLocalKeys = keysStatus === "missing_local_keys";
+  const showStickerButton =
+    Boolean(sendSticker) &&
+    !isEditing &&
+    !isRecordingVoice &&
+    !recordedVoice;
+
+  // Close the sticker panel on edit, recording, preview, lost connection, or missing keys
+  // (unmounting StickerPicker cancels its 250 ms post-send close timer automatically).
+  useEffect(() => {
+    if (!showStickerButton || !isAuthenticated || missingLocalKeys) {
+      setIsStickerOpen(false);
+    }
+  }, [showStickerButton, isAuthenticated, missingLocalKeys]);
   const isOverLimit = currentValue.length > MAX_TEXT_CHARS;
   const isNearLimit = currentValue.length >= CHAR_WARNING_THRESHOLD;
   const hasNonEmptyText = currentValue.trim().length > 0;
@@ -439,6 +458,39 @@ export function MessageComposer({
           setIsSendingPhoto(false);
         }
       });
+  };
+
+  const handleCloseStickerPicker = useCallback((restoreFocus: boolean) => {
+    setIsStickerOpen(false);
+    if (restoreFocus) {
+      stickerBtnRef.current?.focus();
+    }
+  }, []);
+
+  const handleToggleStickerPicker = () => {
+    if (!showStickerButton || !isAuthenticated || missingLocalKeys) {
+      return;
+    }
+    setIsStickerOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        // Hide the on-screen keyboard on phones when opening the sticker panel.
+        textareaRef.current?.blur();
+      }
+      return next;
+    });
+  };
+
+  const handleSendSticker = (stickerId: string) => {
+    if (!sendSticker || !isAuthenticated || missingLocalKeys) {
+      return;
+    }
+    const result = sendSticker(conversationId, stickerId);
+    if (result.ok) {
+      setSendError(null);
+    } else {
+      setSendError(result.error);
+    }
   };
 
   const handleStartVoice = () => {
@@ -722,6 +774,15 @@ export function MessageComposer({
         </div>
       )}
 
+      {isStickerOpen && showStickerButton && isAuthenticated && !missingLocalKeys && (
+        <StickerPicker
+          id={stickerPanelId}
+          toggleButtonRef={stickerBtnRef}
+          onSelect={handleSendSticker}
+          onClose={handleCloseStickerPicker}
+        />
+      )}
+
       {!isEditing && isRecordingVoice ? (
         <div className="composer-voice-recording" role="region" aria-label="Recording voice message">
           <button
@@ -884,37 +945,70 @@ export function MessageComposer({
           <label className="sr-only" htmlFor={textareaId}>
             {labelText}
           </label>
-          <textarea
-            ref={textareaRef}
-            id={textareaId}
-            className="composer-textarea"
-            rows={1}
-            placeholder={
-              isEditing
-                ? "Edit your message..."
-                : peerDisplayName
-                  ? `Message ${peerDisplayName}...`
-                  : "Type a message..."
-            }
-            value={currentValue}
-            onChange={(e) => {
-              if (isEditing) {
-                setEditText(e.target.value);
-              } else {
-                setDraft(conversationId, e.target.value);
+          <div className="composer-input-wrap">
+            <textarea
+              ref={textareaRef}
+              id={textareaId}
+              className={`composer-textarea${showStickerButton ? " composer-textarea-with-sticker" : ""}`}
+              rows={1}
+              placeholder={
+                isEditing
+                  ? "Edit your message..."
+                  : peerDisplayName
+                    ? `Message ${peerDisplayName}...`
+                    : "Type a message..."
               }
-              if (sendError) setSendError(null);
-            }}
-            onKeyDown={handleKeyDown}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-            }}
-            aria-invalid={Boolean(sendError) || isOverLimit}
-            aria-describedby={describedBy || undefined}
-          />
+              value={currentValue}
+              onChange={(e) => {
+                if (isEditing) {
+                  setEditText(e.target.value);
+                } else {
+                  setDraft(conversationId, e.target.value);
+                }
+                if (sendError) setSendError(null);
+              }}
+              onKeyDown={handleKeyDown}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              aria-invalid={Boolean(sendError) || isOverLimit}
+              aria-describedby={describedBy || undefined}
+            />
+            {showStickerButton && (
+              <button
+                ref={stickerBtnRef}
+                type="button"
+                className="composer-sticker-btn"
+                aria-label="Choose a sticker"
+                title="Choose a sticker"
+                aria-expanded={isStickerOpen}
+                aria-controls={stickerPanelId}
+                disabled={!isAuthenticated || missingLocalKeys}
+                onKeyDown={ignoreRepeatActivate}
+                onClick={handleToggleStickerPicker}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2" />
+                  <circle cx="9" cy="10" r="0.8" fill="currentColor" stroke="none" />
+                  <circle cx="15" cy="10" r="0.8" fill="currentColor" stroke="none" />
+                </svg>
+              </button>
+            )}
+          </div>
           {showMicButton ? (
             <button
               ref={micBtnRef}

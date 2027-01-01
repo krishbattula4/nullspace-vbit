@@ -105,6 +105,18 @@ function resolveConversationRowSubtitle(conv: ConversationItem): ConversationRow
         isStatus: false,
       };
     }
+    case "sticker": {
+      const prefix = preview.isOwn
+        ? preview.isFailed
+          ? "Not sent: "
+          : "You: "
+        : "";
+      return {
+        text: `${prefix}Sticker`,
+        isPreview: true,
+        isStatus: false,
+      };
+    }
     case "photo": {
       const prefix = preview.isOwn
         ? preview.isFailed

@@ -1077,4 +1077,142 @@ describe("MessageComposer", () => {
       revokeUrl.mockRestore();
     }
   });
+
+  it("P6.7: sticker picker focuses first sticker, navigates with arrows, keeps draft, blocks double-tap & held Enter, closes after 250 ms, respects outside click focus, and closes on edit/chat-switch/disconnect", async () => {
+    const user = userEvent.setup();
+    const sendSticker = vi.fn(() => ({ ok: true as const, clientMsgId: "st-1" }));
+    const useMsgSpy = vi.spyOn(useMessagingModule, "useMessaging");
+
+    // Disabled offline and missing keys; hidden while editing
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "unsent draft" },
+        connectionStatus: "disconnected",
+        sendSticker,
+      }),
+    );
+    const { rerender } = render(
+      <div>
+        <button type="button">Outside target</button>
+        <MessageComposer conversationId="c-1" peerDisplayName="Bob" />
+      </div>,
+    );
+    expect(screen.getByRole("button", { name: "Choose a sticker" })).toBeDisabled();
+
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "unsent draft" },
+        keysStatus: "missing_local_keys",
+        sendSticker,
+      }),
+    );
+    rerender(
+      <div>
+        <button type="button">Outside target</button>
+        <MessageComposer conversationId="c-1" peerDisplayName="Bob" />
+      </div>,
+    );
+    expect(screen.getByRole("button", { name: "Choose a sticker" })).toBeDisabled();
+
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({
+        drafts: { "c-1": "unsent draft" },
+        editingTarget: { conversationId: "c-1", messageId: "m-1", originalText: "old", initialText: "old", token: 1 },
+        sendSticker,
+      }),
+    );
+    rerender(
+      <div>
+        <button type="button">Outside target</button>
+        <MessageComposer conversationId="c-1" peerDisplayName="Bob" />
+      </div>,
+    );
+    expect(screen.queryByRole("button", { name: "Choose a sticker" })).not.toBeInTheDocument();
+
+    // Authenticated: open panel -> focuses first sticker ("Hello")
+    useMsgSpy.mockReturnValue(
+      makeMessagingValue({ drafts: { "c-1": "unsent draft" }, sendSticker }),
+    );
+    rerender(
+      <div>
+        <button type="button">Outside target</button>
+        <MessageComposer conversationId="c-1" peerDisplayName="Bob" />
+      </div>,
+    );
+    const toggle = screen.getByRole("button", { name: "Choose a sticker" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const helloBtn = screen.getByRole("button", { name: "Send sticker: Hello" });
+    expect(helloBtn).toHaveFocus();
+
+    // Arrow keys navigate 4-column grid: Right -> Thanks, Down -> Wow (index 5)
+    fireEvent.keyDown(helloBtn, { key: "ArrowRight" });
+    const thanksBtn = screen.getByRole("button", { name: "Send sticker: Thanks" });
+    expect(thanksBtn).toHaveFocus();
+    fireEvent.keyDown(thanksBtn, { key: "ArrowDown" });
+    expect(screen.getByRole("button", { name: "Send sticker: Wow" })).toHaveFocus();
+
+    // Repeated Enter keydown is prevented
+    const repeatAllowed = fireEvent.keyDown(screen.getByRole("button", { name: "Send sticker: Wow" }), {
+      key: "Enter",
+      repeat: true,
+    });
+    expect(repeatAllowed).toBe(false);
+    expect(sendSticker).not.toHaveBeenCalled();
+
+    // Esc closes and returns focus to toggle button
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Stickers" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Stickers" })).not.toBeInTheDocument();
+    expect(toggle).toHaveFocus();
+
+    // Outside click closes WITHOUT pulling focus back to toggle button
+    await user.click(toggle);
+    const outsideBtn = screen.getByRole("button", { name: "Outside target" });
+    outsideBtn.focus();
+    fireEvent.pointerDown(outsideBtn);
+    expect(screen.queryByRole("dialog", { name: "Stickers" })).not.toBeInTheDocument();
+    expect(outsideBtn).toHaveFocus();
+
+    // Double-tap sends ONCE, keeps draft, closes after 250 ms and returns focus to toggle button
+    await user.click(toggle);
+    const loveBtn = screen.getByRole("button", { name: "Send sticker: Love" });
+    fireEvent.click(loveBtn);
+    fireEvent.click(loveBtn);
+    expect(sendSticker).toHaveBeenCalledTimes(1);
+    expect(sendSticker).toHaveBeenCalledWith("c-1", "s04");
+    expect(screen.getByLabelText("Message Bob")).toHaveValue("unsent draft");
+    expect(screen.getByRole("dialog", { name: "Stickers" })).toBeInTheDocument();
+    await waitFor(
+      () => expect(screen.queryByRole("dialog", { name: "Stickers" })).not.toBeInTheDocument(),
+      { timeout: 600 },
+    );
+    expect(toggle).toHaveFocus();
+
+    // Chat switch while pending 250 ms timer cancels timer & closes panel immediately
+    await user.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Send sticker: OK" }));
+    expect(sendSticker).toHaveBeenCalledTimes(2);
+    rerender(
+      <div>
+        <button type="button">Outside target</button>
+        <MessageComposer conversationId="c-2" peerDisplayName="Carol" />
+      </div>,
+    );
+    expect(screen.queryByRole("dialog", { name: "Stickers" })).not.toBeInTheDocument();
+  });
+
+  it("P6.7 review: repeated Enter keydown on the sticker button does nothing", () => {
+    const sendSticker = vi.fn(() => ({ ok: true as const, clientMsgId: "st-r" }));
+    vi.spyOn(useMessagingModule, "useMessaging").mockReturnValue(
+      makeMessagingValue({ drafts: { "c-1": "" }, sendSticker }),
+    );
+    render(<MessageComposer conversationId="c-1" peerDisplayName="Bob" />);
+    const toggle = screen.getByRole("button", { name: "Choose a sticker" });
+    const allowedEnter = fireEvent.keyDown(toggle, { key: "Enter", repeat: true });
+    const allowedSpace = fireEvent.keyDown(toggle, { key: " ", repeat: true });
+    expect(allowedEnter).toBe(false);
+    expect(allowedSpace).toBe(false);
+    expect(screen.queryByRole("dialog", { name: "Stickers" })).not.toBeInTheDocument();
+  });
 });

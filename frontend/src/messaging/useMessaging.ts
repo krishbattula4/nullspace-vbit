@@ -39,6 +39,7 @@ export interface MessagingContextValue {
   loadOlderMessages: (conversationId: string) => Promise<void>;
   retryLoadMessages: (conversationId: string) => Promise<void>;
   sendMessage: (conversationId: string, text: string) => SendMessageResult;
+  sendSticker?: (conversationId: string, stickerId: string) => SendMessageResult;
   retryMessage: (conversationId: string, clientMsgId: string) => SendMessageResult;
   sendMedia?: (
     conversationId: string,

@@ -13,6 +13,7 @@ import { AudioBubble } from "./AudioBubble";
 import { stopActiveAudioPlayback } from "../lib/activeAudio";
 import { EditHistoryPopover } from "./EditHistoryPopover";
 import { ImageBubble } from "./ImageBubble";
+import { StickerBubble } from "./StickerBubble";
 import { getMessageMediaKind } from "../lib/mediaKind";
 import "../pages/chat.css";
 
@@ -266,15 +267,18 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
   const isPhoto = mediaKind === "photo";
   const isVoice = mediaKind === "voice";
   const isMedia = mediaKind !== null;
+  const isSticker = Boolean(msg.stickerId);
   const latestVersionNo = Math.max(1, msg.latestVersionNo ?? 1);
   const isEdited =
     !isDeletedOrRetracted &&
     !isMedia &&
+    !isSticker &&
     msg.id !== null &&
     (latestVersionNo > 1 || (msg.versionCount ?? 0) > 1);
   const showEditButton =
     canStartEdit &&
     !isMedia &&
+    !isSticker &&
     msg.isOwn &&
     Boolean(msg.canEdit) &&
     !isDeletedOrRetracted &&
@@ -376,7 +380,9 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
             <div
               className={`timeline-bubble ${
                 msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
-              }${isPhoto ? " timeline-bubble-photo" : ""}${isVoice ? " timeline-bubble-voice" : ""}${isFailed ? " timeline-bubble-failed" : ""}${
+              }${isPhoto ? " timeline-bubble-photo" : ""}${isVoice ? " timeline-bubble-voice" : ""}${
+                isSticker && !isDeleted ? " timeline-bubble-sticker" : ""
+              }${isFailed ? " timeline-bubble-failed" : ""}${
                 isDeleted
                   ? " timeline-bubble-deleted"
                   : msg.decodeFailed
@@ -386,6 +392,13 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
             >
               {isDeleted ? (
                 "Message deleted"
+              ) : isSticker && msg.stickerId ? (
+                <StickerBubble
+                  stickerId={msg.stickerId}
+                  isOwn={msg.isOwn}
+                  peerDisplayName={peer.display_name}
+                  timeLabel={timeLabel}
+                />
               ) : isPhoto ? (
                 <ImageBubble
                   mediaPayload={msg.mediaPayload}

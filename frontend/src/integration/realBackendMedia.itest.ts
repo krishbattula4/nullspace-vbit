@@ -213,5 +213,34 @@ describe("encrypted photo messages against the real backend", () => {
       code: "forbidden",
       status: 403,
     });
+
+    // P6.7: STICKER message reusing the exact same 3 users (zero extra logins).
+    const acksBeforeSticker = alice.acks.length;
+    await alice.messenger.sendPayload(conversationId, bob.userId, { type: "STICKER", id: "s04" });
+    await waitFor("alice receives ACK for sticker", () => alice.acks.length === acksBeforeSticker + 1);
+
+    let bobGotSticker = false;
+    await waitFor("bob receives STICKER payload", async () => {
+      const records = await bob.messages.listMessages(conversationId, { limit: 10 });
+      for (const rec of records) {
+        const vers = await bob.messages.getVersions(rec.id);
+        const latest = vers[vers.length - 1];
+        if (!latest?.plaintext) continue;
+        const decoded = decodeMessagePayload(latest.plaintext);
+        if (decoded.type === "STICKER" && decoded.id === "s04") {
+          bobGotSticker = true;
+          return true;
+        }
+      }
+      return false;
+    });
+    expect(bobGotSticker).toBe(true);
+
+    // Server history response must NOT contain readable "STICKER" or {"type":"STICKER" JSON.
+    const histRes = await bob.authFetch(`/conversations/${conversationId}/messages?limit=10`);
+    expect(histRes.status).toBe(200);
+    const histRaw = await histRes.text();
+    expect(histRaw).not.toContain("STICKER");
+    expect(histRaw).not.toContain('"s04"');
   });
 });

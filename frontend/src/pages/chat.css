@@ -2088,6 +2088,186 @@
   outline-offset: 2px;
 }
 
+/* ===== P6.7 Stickers ===== */
+
+.composer-input-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+}
+
+.composer-input-wrap > .composer-textarea {
+  width: 100%;
+}
+
+.composer-textarea-with-sticker {
+  padding-right: 48px;
+}
+
+.composer-sticker-btn {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.composer-sticker-btn::before {
+  content: "";
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  background: transparent;
+  pointer-events: none;
+  transition: background-color 120ms ease;
+}
+
+.composer-sticker-btn > svg {
+  position: relative;
+  z-index: 1;
+}
+
+.composer-sticker-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.composer-sticker-btn:hover:not(:disabled)::before {
+  background: var(--surface-active);
+}
+
+.composer-sticker-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.composer-sticker-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -4px;
+}
+
+.sticker-picker {
+  margin-bottom: 0.5rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.sticker-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.25rem;
+}
+
+.sticker-picker-item {
+  width: 100%;
+  min-width: 44px;
+  min-height: 52px;
+  padding: 0.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.sticker-picker-item:hover {
+  background: var(--surface-hover);
+  transform: scale(1.06);
+}
+
+.sticker-picker-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  background: var(--surface-hover);
+}
+
+.sticker-picker-img {
+  width: 48px;
+  height: 48px;
+  max-width: 100%;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+@media (min-width: 641px) {
+  .sticker-picker {
+    max-width: 360px;
+    width: 100%;
+    margin-left: auto;
+    margin-right: 0;
+  }
+
+  .sticker-picker-img {
+    width: 64px;
+    height: 64px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sticker-picker-item {
+    transition: none;
+  }
+
+  .sticker-picker-item:hover {
+    transform: none;
+  }
+}
+
+.timeline-bubble.timeline-bubble-sticker {
+  background: transparent;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+}
+
+.sticker-bubble {
+  width: 128px;
+  height: 128px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-bubble-img {
+  width: 128px;
+  height: 128px;
+  display: block;
+  object-fit: contain;
+}
+
+.sticker-bubble-unknown {
+  border: 1px dashed var(--border-active);
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-align: center;
+  padding: 0.75rem;
+  box-sizing: border-box;
+}
+
 .composer-photo-preview {
   display: flex;
   align-items: center;

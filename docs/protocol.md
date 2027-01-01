@@ -717,7 +717,12 @@ export type TextPayload = {
   text: string;
 };
 
-export type MessagePayload = TextPayload | MediaPayload;
+export type StickerPayload = {
+  type: "STICKER";
+  id: string;
+};
+
+export type MessagePayload = TextPayload | MediaPayload | StickerPayload;
 ```
 
 ### Validation Rules
@@ -726,6 +731,13 @@ export type MessagePayload = TextPayload | MediaPayload;
   - `type` must be `"TEXT"`.
   - Object must contain exactly two keys: `type` and `text` (no extraneous or unknown properties permitted).
   - `text` must be a string, non-empty after trimming, and at most `MAX_TEXT_CHARS = 10_000` characters.
+- **STICKER Payload (P6.7)**:
+  - `type` must be `"STICKER"`.
+  - Object must contain **exactly two keys**: `type` and `id` (no extraneous properties permitted).
+  - `id` must be a string matching `/^[a-z0-9_-]{1,32}$/`.
+  - **Equal-length privacy rule**: all built-in sticker IDs (`s01`–`s12`) are 3 ASCII characters so every serialized JSON payload (`{"type":"STICKER","id":"s01"}`) is exactly **29 bytes**. Encryption does not hide message length; uniform ID length keeps individual stickers indistinguishable on the wire and in the database.
+  - **Unknown IDs**: well-formed IDs not in the local `Map` registry (e.g. `"s99"`, `"constructor"`) decode normally without throwing and render `"Sticker not available"`, avoiding permanent decrypt failures. Clients never build a URL or file path from a received `id`.
+  - **Not editable**: `canEdit` and live/sync `EDIT` handlers accept only `TEXT`; stickers can be deleted (before read) or retracted (after read) like text.
 - **IMAGE Payload**:
   - Validated strictly via `parseMediaPayload(p)`: canonical lowercase UUID `media_id`, 32-byte base64 AES-GCM key, 12-byte base64 IV, 64-character lowercase hex SHA-256 digest, allowed image MIME type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`), and size between 1 and 5 MiB.
 - **Strict Parsing**: Any invalid JSON, non-object, unknown payload `type`, extra property, or validation failure throws `MessagePayloadError`. Partial data is never accepted or returned.
