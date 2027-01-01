@@ -53,6 +53,10 @@ export function formatEditError(code: string, detail?: string): string {
       return "Edited message can't be empty.";
     case "edit_pending":
       return "Your previous edit is still saving. Please wait a moment.";
+    case "delete_pending":
+      return "This message is being deleted. Please wait a moment.";
+    case "retract_pending":
+      return "This message is being retracted. Please wait a moment.";
     case "not_saved":
       return "This edit wasn't saved. You can try again.";
     case "offline":

@@ -995,4 +995,74 @@ describe("ChatTimeline", () => {
     rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
     expect(logEl.scrollTop).toBe(180);
   });
+
+  it("P5.4: deleted bubble shows 'Message deleted' with deletion time for both users, no old text, no pencil, no ticks, and no edited label", () => {
+    const fixedNow = () => new Date(2026, 11, 16, 15, 0, 0);
+    const created = new Date(2026, 11, 16, 10, 0, 0).toISOString();
+    const deleted = new Date(2026, 11, 16, 10, 5, 0).toISOString();
+    const expectedTime = new Date(deleted).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        startEdit: vi.fn(),
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "del-own",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "SECRET OLD TEXT",
+                decodeFailed: true,
+                isDeleted: true,
+                deletedAt: deleted,
+                canEdit: false,
+                latestVersionNo: 3,
+                versionCount: 3,
+                status: "SENT",
+                createdAt: created,
+              }),
+              makeMsg({
+                localKey: "del-peer",
+                senderId: BOB_ID,
+                isOwn: false,
+                text: "PEER SECRET",
+                decodeFailed: true,
+                isDeleted: true,
+                deletedAt: deleted,
+                canEdit: false,
+                latestVersionNo: 2,
+                versionCount: 2,
+                status: "DELIVERED",
+                createdAt: created,
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { container } = render(
+      <ChatTimeline conversationId={CONV_ID} peer={BOB} now={fixedNow} />,
+    );
+
+    const bubbles = screen.getAllByText("Message deleted");
+    expect(bubbles).toHaveLength(2);
+    expect(bubbles[0]).toHaveClass("timeline-bubble-deleted");
+    expect(bubbles[1]).toHaveClass("timeline-bubble-deleted");
+    expect(screen.queryByText("Message can't be displayed")).not.toBeInTheDocument();
+    expect(screen.queryByText("SECRET OLD TEXT")).not.toBeInTheDocument();
+    expect(screen.queryByText("PEER SECRET")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /edited \(v/i })).not.toBeInTheDocument();
+    expect(container.querySelector("[data-delivery-status]")).toBeNull();
+    expect(screen.getAllByText(expectedTime)).toHaveLength(2);
+  });
 });

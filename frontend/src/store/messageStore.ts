@@ -642,12 +642,13 @@ export class MessageStore {
   ): Promise<void> {
     const db = await this.getDb();
     const tx = db.transaction(
-      ["messages", "versions", "failedEnvelopes"],
+      ["messages", "versions", "failedEnvelopes", "pendingEdits"],
       "readwrite",
     );
     const msgStore = tx.objectStore("messages");
     const verStore = tx.objectStore("versions");
     const failedStore = tx.objectStore("failedEnvelopes");
+    const pendingStore = tx.objectStore("pendingEdits");
 
     const msg = await msgStore.get(id);
     if (msg) {
@@ -667,6 +668,7 @@ export class MessageStore {
     }
 
     await failedStore.delete(id);
+    await pendingStore.delete(id);
 
     await tx.done;
   }

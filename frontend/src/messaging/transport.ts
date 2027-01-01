@@ -73,6 +73,7 @@ export interface TimelineMessage {
   errorCode?: string;
   errorMessage?: string;
   isDeleted?: boolean;
+  deletedAt?: string;
   isRetracted?: boolean;
   versionCount?: number;
   latestVersionNo?: number;

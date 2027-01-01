@@ -43,6 +43,8 @@ export type MessageActionErrorCode =
   | "empty"
   | "unchanged"
   | "edit_pending"
+  | "delete_pending"
+  | "retract_pending"
   | "already_read"
   | "not_read";
 
@@ -90,6 +92,7 @@ export class SecureMessenger {
   private listeners = new Map<SecureMessengerEvent, Set<SecureMessengerEventHandler>>();
   private inFlightEditSending = new Set<string>();
   private inFlightEditRejected = new Set<string>();
+  private pendingDeleteOrRetract = new Map<string, "DELETE" | "RETRACT">();
   private lastMicros = 0;
 
   /**
@@ -379,6 +382,14 @@ export class SecureMessenger {
     });
   }
 
+  /**
+   * Releases in-flight DELETE/RETRACT markers on disconnect/logout so a dropped
+   * socket can never leave a message permanently blocked from editing.
+   */
+  clearPendingDeleteOrRetract(): void {
+    this.pendingDeleteOrRetract.clear();
+  }
+
   async canEdit(
     messageId: string,
   ): Promise<{ allowed: true } | { allowed: false; reason: MessageActionErrorCode }> {
@@ -403,6 +414,13 @@ export class SecureMessenger {
     }
     if (await this.messages.getPendingEdit(messageId)) {
       return { allowed: false, reason: "edit_pending" };
+    }
+    const pendingAction = this.pendingDeleteOrRetract.get(messageId);
+    if (pendingAction === "DELETE") {
+      return { allowed: false, reason: "delete_pending" };
+    }
+    if (pendingAction === "RETRACT") {
+      return { allowed: false, reason: "retract_pending" };
     }
 
     const versions = await this.messages.getVersions(messageId);
@@ -447,6 +465,16 @@ export class SecureMessenger {
     if (msg.status === "READ") {
       return { allowed: false, reason: "already_read" };
     }
+    if (await this.messages.getPendingEdit(messageId)) {
+      return { allowed: false, reason: "edit_pending" };
+    }
+    const pendingAction = this.pendingDeleteOrRetract.get(messageId);
+    if (pendingAction === "DELETE") {
+      return { allowed: false, reason: "delete_pending" };
+    }
+    if (pendingAction === "RETRACT") {
+      return { allowed: false, reason: "retract_pending" };
+    }
 
     return { allowed: true };
   }
@@ -475,6 +503,16 @@ export class SecureMessenger {
     }
     if (msg.status !== "READ") {
       return { allowed: false, reason: "not_read" };
+    }
+    if (await this.messages.getPendingEdit(messageId)) {
+      return { allowed: false, reason: "edit_pending" };
+    }
+    const pendingAction = this.pendingDeleteOrRetract.get(messageId);
+    if (pendingAction === "DELETE") {
+      return { allowed: false, reason: "delete_pending" };
+    }
+    if (pendingAction === "RETRACT") {
+      return { allowed: false, reason: "retract_pending" };
     }
 
     return { allowed: true };
@@ -632,7 +670,13 @@ export class SecureMessenger {
       if (!can.allowed) {
         throw new MessageActionError(can.reason);
       }
-      await this.send(deleteFrame(messageId));
+      this.pendingDeleteOrRetract.set(messageId, "DELETE");
+      try {
+        await this.send(deleteFrame(messageId));
+      } catch (err) {
+        this.pendingDeleteOrRetract.delete(messageId);
+        throw err;
+      }
     });
   }
 
@@ -642,7 +686,13 @@ export class SecureMessenger {
       if (!can.allowed) {
         throw new MessageActionError(can.reason);
       }
-      await this.send(retractFrame(messageId));
+      this.pendingDeleteOrRetract.set(messageId, "RETRACT");
+      try {
+        await this.send(retractFrame(messageId));
+      } catch (err) {
+        this.pendingDeleteOrRetract.delete(messageId);
+        throw err;
+      }
     });
   }
 
@@ -1158,7 +1208,7 @@ export class SecureMessenger {
             }
 
             const existingMsg = await this.messages.getMessage(frame.message_id);
-            if (existingMsg?.decryptFailed) {
+            if (existingMsg?.deletedAt || existingMsg?.decryptFailed) {
               return;
             }
 
@@ -1193,7 +1243,11 @@ export class SecureMessenger {
             } catch (err) {
               try {
                 // Decryption or payload decoding failed. Never overwrite a message that was stored
-                // successfully in the meantime (for example by another tab).
+                // successfully or deleted (tombstone-only) in the meantime (for example by another tab).
+                const alreadyStoredMsg = await this.messages.getMessage(frame.message_id);
+                if (alreadyStoredMsg?.deletedAt) {
+                  return;
+                }
                 const alreadyStored = await this.messages.getVersions(frame.message_id);
                 if (alreadyStored.some((v) => v.versionNo === 1)) {
                   return;
@@ -1332,6 +1386,7 @@ export class SecureMessenger {
       }
 
       case "DELETE": {
+        this.pendingDeleteOrRetract.delete(frame.message_id);
         try {
           const message = await this.messages.getMessage(frame.message_id);
           if (!message) {
@@ -1368,6 +1423,7 @@ export class SecureMessenger {
       }
 
       case "RETRACT": {
+        this.pendingDeleteOrRetract.delete(frame.message_id);
         try {
           const message = await this.messages.getMessage(frame.message_id);
           if (!message) {
@@ -1459,6 +1515,24 @@ export class SecureMessenger {
         }
         if (frame.message_id) {
           if (!frame.client_msg_id) {
+            if (this.pendingDeleteOrRetract.delete(frame.message_id)) {
+              // Refused DELETE or RETRACT: never cancel a pending edit.
+              this.emit("actionRejected", {
+                messageId: frame.message_id,
+                code: frame.code,
+                detail: frame.detail,
+              });
+              break;
+            }
+            if (frame.code === "already_read" || frame.code === "not_read") {
+              // already_read / not_read only apply to DELETE/RETRACT, never to EDIT.
+              this.emit("actionRejected", {
+                messageId: frame.message_id,
+                code: frame.code,
+                detail: frame.detail,
+              });
+              break;
+            }
             const rejectedPending = await this.messages.rejectPendingEdit(frame.message_id);
             if (rejectedPending) {
               if (this.inFlightEditSending.has(frame.message_id)) {

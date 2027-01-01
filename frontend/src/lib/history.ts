@@ -15,7 +15,7 @@ export type ServerHistoryMessage = {
   conversationId: string;
   senderId: string;
   clientMsgId: string | null;
-  status: "SENT" | "QUEUED" | "DELIVERED";
+  status: "SENT" | "QUEUED" | "DELIVERED" | "READ";
   currentVersion: number;
   createdAt: string; // normalised ISO UTC ending in Z
   deliveredAt: string | null;
@@ -163,7 +163,12 @@ export function parseHistoryPage(json: unknown): ServerHistoryMessage[] {
       clientMsgId = m.client_msg_id;
     }
 
-    if (m.status !== "SENT" && m.status !== "QUEUED" && m.status !== "DELIVERED") {
+    if (
+      m.status !== "SENT" &&
+      m.status !== "QUEUED" &&
+      m.status !== "DELIVERED" &&
+      m.status !== "READ"
+    ) {
       throw new HistoryParseError(`Message at index ${i} has invalid status: "${String(m.status)}"`);
     }
 

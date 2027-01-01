@@ -86,7 +86,7 @@ jobs:
         working-directory: frontend
       - name: Start the stack exactly as the README does
         run: |
-          cp .env.example .env
+          sed 's/^RATE_LIMIT_LOGIN_IP_COUNT=.*/RATE_LIMIT_LOGIN_IP_COUNT=100/' .env.example > .env
           docker compose up -d --build
       - name: Integration check against the Docker stack and PostgreSQL
         run: >

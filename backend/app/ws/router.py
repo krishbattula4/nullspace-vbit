@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import WebSocket
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
@@ -23,12 +23,14 @@ from app.models.message import Message, MessageStatus
 from app.models.message_version import MessageVersion, VersionAction
 from app.ws.envelope import (
     MAX_BODY_BYTES,
+    ClientDeleteFrame,
     ClientDeliveredFrame,
     ClientEditFrame,
     ClientMessageFrame,
     ClientReadFrame,
     EnvelopeError,
     ack_frame,
+    delete_frame,
     delivered_frame,
     edit_frame,
     error_frame,
@@ -110,6 +112,38 @@ def _get_recipient_id(conversation: Conversation, sender_id: uuid.UUID) -> uuid.
         if sender_id == conversation.user_a_id
         else conversation.user_a_id
     )
+
+
+def require_sender(
+    action: str,
+    caller_id: uuid.UUID,
+    msg: Message | None,
+    conversation: Conversation | None,
+    message_id: uuid.UUID,
+    forbidden_detail: str,
+) -> EnvelopeError | None:
+    """Validate conversation membership and sender ownership for sender-only actions.
+
+    Shared by EDIT and DELETE (and future RETRACT):
+    - Unknown message or non-participant: returns message_not_found with NO detail.
+    - Conversation participant who is not the sender: logs once (action, user id,
+      message id only) and returns forbidden with caller-supplied detail.
+    """
+    if (
+        msg is None
+        or conversation is None
+        or caller_id not in (conversation.user_a_id, conversation.user_b_id)
+    ):
+        return EnvelopeError("message_not_found")
+    if msg.sender_id != caller_id:
+        log.warning(
+            "ownership refused: action=%s user_id=%s message_id=%s",
+            action,
+            caller_id,
+            message_id,
+        )
+        return EnvelopeError("forbidden", forbidden_detail)
+    return None
 
 
 def _normalize_ack_status(status: MessageStatus | str) -> Literal["SENT", "QUEUED"]:
@@ -603,64 +637,83 @@ async def handle_read_frame(
                         if locked_row is None:
                             await session.rollback()
                         else:
-                            locked_status, locked_delivered_at, locked_read_at = locked_row
-                            locked_status_val = (
-                                locked_status.value
-                                if isinstance(locked_status, MessageStatus)
-                                else str(locked_status)
-                            )
-                            if (
-                                locked_status_val in _READ_ELIGIBLE_STATUS_VALUES
-                                and locked_read_at is None
-                            ):
-                                now = datetime.now(UTC)
-                                if locked_delivered_at is not None:
-                                    effective_read_at = max(now, _ensure_utc(locked_delivered_at))
-                                else:
-                                    effective_read_at = now
-
-                                # Atomic DB expression also guarantees read_at >= delivered_at
-                                # even without row-level locking, without overwriting delivered_at.
-                                read_at_expr = case(
-                                    (
-                                        Message.delivered_at.is_not(None)
-                                        & (Message.delivered_at > effective_read_at),
-                                        Message.delivered_at,
+                            # After locking the messages row, check for a delete tombstone
+                            # so READ racing DELETE never writes or sends when DELETE won.
+                            tombstone_exists = await session.scalar(
+                                select(MessageVersion.id)
+                                .where(
+                                    MessageVersion.message_id == msg_id,
+                                    or_(
+                                        MessageVersion.action == VersionAction.DELETE,
+                                        MessageVersion.erased_at.is_not(None),
                                     ),
-                                    else_=effective_read_at,
                                 )
-                                upd = (
-                                    update(Message)
-                                    .where(
-                                        Message.id == msg_id,
-                                        Message.conversation_id == conv_id,
-                                        Message.sender_id == msg_sender_id,
-                                        Message.status.in_(_READ_ELIGIBLE_STATUSES),
-                                        Message.read_at.is_(None),
-                                    )
-                                    .values(
-                                        status=MessageStatus.READ,
-                                        read_at=read_at_expr,
-                                        delivered_at=func.coalesce(
-                                            Message.delivered_at, effective_read_at
+                                .limit(1)
+                            )
+                            if tombstone_exists is not None:
+                                await session.rollback()
+                            else:
+                                locked_status, locked_delivered_at, locked_read_at = locked_row
+                                locked_status_val = (
+                                    locked_status.value
+                                    if isinstance(locked_status, MessageStatus)
+                                    else str(locked_status)
+                                )
+                                if (
+                                    locked_status_val in _READ_ELIGIBLE_STATUS_VALUES
+                                    and locked_read_at is None
+                                ):
+                                    now = datetime.now(UTC)
+                                    if locked_delivered_at is not None:
+                                        effective_read_at = max(
+                                            now, _ensure_utc(locked_delivered_at)
+                                        )
+                                    else:
+                                        effective_read_at = now
+
+                                    # Atomic DB expression also guarantees read_at >= delivered_at
+                                    # even without row-level locking, without overwriting
+                                    # delivered_at.
+                                    read_at_expr = case(
+                                        (
+                                            Message.delivered_at.is_not(None)
+                                            & (Message.delivered_at > effective_read_at),
+                                            Message.delivered_at,
                                         ),
+                                        else_=effective_read_at,
                                     )
-                                    .returning(Message.read_at)
-                                    .execution_options(synchronize_session=False)
-                                )
-                                res = await session.execute(upd)
-                                persisted_read_at = res.scalar_one_or_none()
-                                if persisted_read_at is not None:
-                                    await session.commit()
-                                    sender_id = msg_sender_id
-                                    out_frame = read_frame(
-                                        message_id=canonical_msg_id,
-                                        read_at=_format_iso_z(persisted_read_at),
+                                    upd = (
+                                        update(Message)
+                                        .where(
+                                            Message.id == msg_id,
+                                            Message.conversation_id == conv_id,
+                                            Message.sender_id == msg_sender_id,
+                                            Message.status.in_(_READ_ELIGIBLE_STATUSES),
+                                            Message.read_at.is_(None),
+                                        )
+                                        .values(
+                                            status=MessageStatus.READ,
+                                            read_at=read_at_expr,
+                                            delivered_at=func.coalesce(
+                                                Message.delivered_at, effective_read_at
+                                            ),
+                                        )
+                                        .returning(Message.read_at)
+                                        .execution_options(synchronize_session=False)
                                     )
+                                    res = await session.execute(upd)
+                                    persisted_read_at = res.scalar_one_or_none()
+                                    if persisted_read_at is not None:
+                                        await session.commit()
+                                        sender_id = msg_sender_id
+                                        out_frame = read_frame(
+                                            message_id=canonical_msg_id,
+                                            read_at=_format_iso_z(persisted_read_at),
+                                        )
+                                    else:
+                                        await session.rollback()
                                 else:
                                     await session.rollback()
-                            else:
-                                await session.rollback()
         except asyncio.CancelledError:
             if session.in_transaction():
                 try:
@@ -747,18 +800,19 @@ async def handle_edit_frame(
             )
             rows = (await session.execute(target_stmt)).all()
 
-            if not rows:
-                err_to_send = EnvelopeError("message_not_found")
+            msg, conversation = (rows[0][0], rows[0][1]) if rows else (None, None)
+            auth_err = require_sender(
+                action="EDIT",
+                caller_id=sender_id,
+                msg=msg,
+                conversation=conversation,
+                message_id=msg_id,
+                forbidden_detail="only the sender may edit",
+            )
+            if auth_err is not None:
+                err_to_send = auth_err
                 break
-
-            msg, conversation = rows[0][0], rows[0][1]
-            if sender_id not in (conversation.user_a_id, conversation.user_b_id):
-                err_to_send = EnvelopeError("message_not_found")
-                break
-
-            if msg.sender_id != sender_id:
-                err_to_send = EnvelopeError("forbidden", "only the sender may edit")
-                break
+            assert msg is not None and conversation is not None
 
             ver_rows = [
                 (row[2], row[3], row[4])
@@ -847,4 +901,218 @@ async def handle_edit_frame(
         return
 
     assert recipient_id is not None and out_frame is not None
+    await registry.send_to_user(recipient_id, out_frame)
+
+
+async def handle_delete_frame(
+    sender_id: uuid.UUID,
+    websocket: WebSocket,
+    frame: ClientDeleteFrame,
+) -> None:
+    """Handle incoming client DELETE frame (delete before read).
+
+    1. Enforces per-user ws_message rate limit before database access.
+    2. Locks ONLY the target messages row (SELECT ... FOR UPDATE OF messages) so
+       unrelated inserts into the same conversation are never blocked on PostgreSQL.
+    3. Verifies membership and ownership via shared require_sender helper.
+    4. Reads message_versions in a SEPARATE query after acquiring the lock so any
+       concurrently committed EDIT is observed (no stale ORM state).
+    5. Checks in order: already deleted (idempotent replay with original time sent
+       only to requesting socket), retracted (forbidden), read (already_read).
+    6. Erases ciphertext on every version, appends one DELETE tombstone version,
+       updates current_version, commits and closes the session, then pushes
+       delete_frame to all sockets of BOTH users.
+    7. Retries (message_id, version_no) uniqueness conflicts with a fresh session
+       up to MAX_EDIT_RETRIES times (important on SQLite where FOR UPDATE is a no-op).
+    """
+    if _is_ws_rate_limited(sender_id):
+        err = EnvelopeError("rate_limited")
+        await websocket.send_json(error_frame(err, message_id=frame.message_id))
+        return
+
+    try:
+        canonical_msg_id = validate_uuid_str(frame.message_id, "message_id")
+        msg_id = uuid.UUID(canonical_msg_id)
+    except EnvelopeError:
+        err = EnvelopeError("invalid_frame", "Invalid UUID")
+        await websocket.send_json(error_frame(err))
+        return
+
+    err_to_send: EnvelopeError | None = None
+    replay_frame: dict[str, Any] | None = None
+    out_frame: dict[str, Any] | None = None
+    recipient_id: uuid.UUID | None = None
+
+    session_factory = get_session_factory()
+    for attempt in range(MAX_EDIT_RETRIES + 1):
+        async with session_factory() as session:
+            try:
+                # Lock ONLY the Message row (of=Message) so concurrent MESSAGE inserts
+                # into the same conversation never block on the Conversation row.
+                lock_stmt = (
+                    select(Message, Conversation)
+                    .join(Conversation, Message.conversation_id == Conversation.id)
+                    .where(Message.id == msg_id)
+                    .with_for_update(of=Message)
+                    .execution_options(populate_existing=True)
+                )
+                row = (await session.execute(lock_stmt)).one_or_none()
+                msg, conversation = (row[0], row[1]) if row is not None else (None, None)
+
+                auth_err = require_sender(
+                    action="DELETE",
+                    caller_id=sender_id,
+                    msg=msg,
+                    conversation=conversation,
+                    message_id=msg_id,
+                    forbidden_detail="only the sender may delete",
+                )
+                if auth_err is not None:
+                    await session.rollback()
+                    err_to_send = auth_err
+                    break
+                assert msg is not None and conversation is not None
+
+                # Separate query after lock so any edit that just committed is seen.
+                ver_stmt = (
+                    select(MessageVersion)
+                    .where(MessageVersion.message_id == msg_id)
+                    .order_by(MessageVersion.version_no.asc())
+                    .execution_options(populate_existing=True)
+                )
+                ver_objects = list((await session.execute(ver_stmt)).scalars().all())
+
+                next_version = _validate_message_version_invariants(
+                    msg.current_version,
+                    [(v.version_no, v.action, v.erased_at) for v in ver_objects],
+                )
+                if next_version is None:
+                    log.error(
+                        "message version invariant violation: "
+                        "message_id=%s current_version=%s version_count=%s",
+                        msg_id,
+                        msg.current_version,
+                        len(ver_objects),
+                    )
+                    await session.rollback()
+                    err_to_send = EnvelopeError(
+                        "internal_error",
+                        "message version state inconsistent",
+                    )
+                    break
+
+                # Precondition check order:
+                # 1. Already deleted -> idempotent replay only to requester with original time.
+                del_ver = next(
+                    (v for v in ver_objects if v.action == VersionAction.DELETE),
+                    None,
+                )
+                if del_ver is not None:
+                    replay_frame = delete_frame(
+                        message_id=canonical_msg_id,
+                        at=_format_iso_z(del_ver.created_at),
+                    )
+                    await session.rollback()
+                    break
+
+                erased_times = [v.erased_at for v in ver_objects if v.erased_at is not None]
+                if erased_times:
+                    earliest_erased = min(_ensure_utc(t) for t in erased_times)
+                    replay_frame = delete_frame(
+                        message_id=canonical_msg_id,
+                        at=_format_iso_z(earliest_erased),
+                    )
+                    await session.rollback()
+                    break
+
+                # 2. Retracted -> forbidden.
+                if any(v.action == VersionAction.RETRACT for v in ver_objects):
+                    await session.rollback()
+                    err_to_send = EnvelopeError(
+                        "forbidden",
+                        "cannot delete a retracted message",
+                    )
+                    break
+
+                # 3. Read -> already_read (read_at set OR status == READ).
+                status_val = (
+                    msg.status.value
+                    if isinstance(msg.status, MessageStatus)
+                    else str(msg.status)
+                )
+                if msg.read_at is not None or status_val == MessageStatus.READ.value:
+                    await session.rollback()
+                    err_to_send = EnvelopeError(
+                        "already_read",
+                        "cannot delete a read message",
+                    )
+                    break
+
+                # Erase every version and append exactly one DELETE tombstone.
+                now = datetime.now(UTC)
+                for ver in ver_objects:
+                    ver.ciphertext = b""
+                    ver.erased_at = now
+
+                tombstone = MessageVersion(
+                    id=uuid.uuid4(),
+                    message_id=msg.id,
+                    version_no=next_version,
+                    ctype=1,
+                    ciphertext=b"",
+                    action=VersionAction.DELETE,
+                    actor_id=sender_id,
+                    created_at=now,
+                    erased_at=now,
+                )
+                msg.current_version = next_version
+                session.add(tombstone)
+
+                try:
+                    await session.commit()
+                except IntegrityError as exc:
+                    await session.rollback()
+                    if _is_version_uniqueness_conflict(exc):
+                        if attempt < MAX_EDIT_RETRIES:
+                            continue
+                        log.warning(
+                            "delete retry limit exhausted: message_id=%s actor_id=%s",
+                            msg_id,
+                            sender_id,
+                        )
+                        err_to_send = EnvelopeError(
+                            "internal_error",
+                            "concurrent delete conflict; please retry",
+                        )
+                        break
+                    raise
+
+                recipient_id = _get_recipient_id(conversation, sender_id)
+                out_frame = delete_frame(
+                    message_id=canonical_msg_id,
+                    at=_format_iso_z(now),
+                )
+                break
+            except asyncio.CancelledError:
+                if session.in_transaction():
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        pass
+                raise
+            except Exception:
+                if session.in_transaction():
+                    await session.rollback()
+                raise
+
+    if err_to_send is not None:
+        await websocket.send_json(error_frame(err_to_send, message_id=canonical_msg_id))
+        return
+
+    if replay_frame is not None:
+        await websocket.send_json(replay_frame)
+        return
+
+    assert recipient_id is not None and out_frame is not None
+    await registry.send_to_user(sender_id, out_frame)
     await registry.send_to_user(recipient_id, out_frame)

@@ -1438,4 +1438,230 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
     });
     expect(rejections).toEqual([{ messageId: msg.id, code: "forbidden", detail: "not allowed" }]);
   });
+
+  it("P5.4: late MESSAGE frame after tombstone-only record is ignored without decrypting", async () => {
+    const { bobMessenger, bobSessions, bobMsgStore, conversationId, aliceId } =
+      await setupTwoUsers();
+    const tombstoneId = crypto.randomUUID();
+    await bobMsgStore.putMessage({
+      id: tombstoneId,
+      conversationId,
+      senderId: aliceId,
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      status: "DELIVERED",
+      currentVersion: 2,
+    });
+    await bobMsgStore.markDeleted(tombstoneId, {
+      at: "2026-12-01T10:00:05.000000Z",
+      by: aliceId,
+    });
+
+    const decryptSpy = vi.spyOn(bobSessions, "decrypt");
+    await bobMessenger.onServerFrame({
+      v: 1,
+      type: "MESSAGE",
+      message_id: tombstoneId,
+      conversation_id: conversationId,
+      sender_id: aliceId,
+      version_no: 1,
+      ctype: 1,
+      body: "AQID",
+      created_at: "2026-12-01T10:00:00.000000Z",
+    });
+
+    expect(decryptSpy).not.toHaveBeenCalled();
+    expect((await bobMsgStore.getMessage(tombstoneId))?.deletedAt).toBe(
+      "2026-12-01T10:00:05.000000Z",
+    );
+    expect(await bobMsgStore.getVersions(tombstoneId)).toEqual([]);
+  });
+
+  it("P5.4: edit/delete/retract clash guards, refusal never cancels pending edit, and clearPendingDeleteOrRetract releases lock", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId, relay } =
+      await setupTwoUsers();
+    await aliceMessenger.sendText(conversationId, bobId, "original");
+    const msg = (await aliceMsgStore.listMessages(conversationId))[0];
+
+    // 1. Delete and retract are blocked while an edit is pending
+    await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "pending edit");
+    expect(await aliceMessenger.canDelete(msg.id)).toEqual({
+      allowed: false,
+      reason: "edit_pending",
+    });
+    await expect(aliceMessenger.sendDelete(bobId, msg.id)).rejects.toMatchObject({
+      code: "edit_pending",
+    });
+    // Mark READ locally to verify canRetract also blocks on edit_pending
+    await aliceMsgStore.setStatus(msg.id, "READ");
+    expect(await aliceMessenger.canRetract(msg.id)).toEqual({
+      allowed: false,
+      reason: "edit_pending",
+    });
+
+    // 2. already_read and not_read ERROR frames must NEVER cancel a pending edit
+    await aliceMessenger.onServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "already_read",
+      message_id: msg.id,
+    });
+    await aliceMessenger.onServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "not_read",
+      message_id: msg.id,
+    });
+    expect(await aliceMsgStore.getPendingEdit(msg.id)).toBeDefined();
+
+    // Confirm edit so we can test pending DELETE blocking EDIT
+    await aliceMsgStore.confirmPendingEdit(msg.id, 2, monotonicIso());
+
+    // New unread message for DELETE clash tests
+    await aliceMessenger.sendText(conversationId, bobId, "delete clash base");
+    const msg2 = (await aliceMsgStore.listMessages(conversationId)).find((m) => m.id !== msg.id)!;
+
+    // Suppress relay echo so DELETE stays pending
+    const origSend = relay.handleSend.bind(relay);
+    vi.spyOn(relay, "handleSend").mockImplementationOnce(async () => {});
+    await aliceMessenger.sendDelete(bobId, msg2.id);
+
+    expect(await aliceMessenger.canEdit(msg2.id)).toEqual({
+      allowed: false,
+      reason: "delete_pending",
+    });
+    await expect(
+      aliceMessenger.sendEdit(conversationId, bobId, msg2.id, "blocked edit"),
+    ).rejects.toMatchObject({ code: "delete_pending" });
+
+    // Refused DELETE ERROR releases the lock without canceling anything
+    await aliceMessenger.onServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "forbidden",
+      message_id: msg2.id,
+    });
+    expect(await aliceMessenger.canEdit(msg2.id)).toEqual({ allowed: true });
+
+    // Send failure on DELETE also releases the lock
+    vi.spyOn(relay, "handleSend").mockRejectedValueOnce(new Error("socket closed"));
+    await expect(aliceMessenger.sendDelete(bobId, msg2.id)).rejects.toThrow("socket closed");
+    expect(await aliceMessenger.canEdit(msg2.id)).toEqual({ allowed: true });
+
+    // Disconnect (clearPendingDeleteOrRetract) releases a stuck pending DELETE
+    vi.spyOn(relay, "handleSend").mockImplementationOnce(async () => {});
+    await aliceMessenger.sendDelete(bobId, msg2.id);
+    expect(await aliceMessenger.canEdit(msg2.id)).toEqual({
+      allowed: false,
+      reason: "delete_pending",
+    });
+    aliceMessenger.clearPendingDeleteOrRetract();
+    expect(await aliceMessenger.canEdit(msg2.id)).toEqual({ allowed: true });
+
+    // Normal echoed DELETE also works afterwards
+    vi.spyOn(relay, "handleSend").mockImplementation(origSend);
+    await aliceMessenger.sendDelete(bobId, msg2.id);
+    expect((await aliceMsgStore.getMessage(msg2.id))?.deletedAt).toBeDefined();
+  });
+
+  it("P5.4: offline recipient skips deleted first message and still decrypts second message", async () => {
+    const {
+      aliceMessenger,
+      aliceMsgStore,
+      bobMessenger,
+      bobMsgStore,
+      conversationId,
+      bobId,
+      aliceId,
+      relay,
+    } = await setupTwoUsers();
+
+    // Simulate Bob being truly offline so neither m1 nor m2 is delivered live
+    relay.users.delete(bobId);
+
+    // Deliver two messages via reconcileHistory where m1 is deleted on server and m2 is live
+    const m1 = await aliceMessenger.sendText(conversationId, bobId, "first deleted");
+    const m2 = await aliceMessenger.sendText(conversationId, bobId, "second kept");
+    const aliceMsgs = await aliceMsgStore.listMessages(conversationId);
+    const m1Rec = aliceMsgs.find((m) => m.clientMsgId === m1.clientMsgId)!;
+    const m2Rec = aliceMsgs.find((m) => m.clientMsgId === m2.clientMsgId)!;
+
+    // Extract m2's encrypted frame from relay (client MESSAGE frame sent by Alice)
+    const m2FrameJson = relay.recordedFrames.find(
+      (f) => f.includes(`"type":"MESSAGE"`) && f.includes(m2.clientMsgId),
+    )!;
+    const m2Frame = JSON.parse(m2FrameJson) as { ctype: 1 | 3; body: string };
+
+    await bobMessenger.reconcileHistory(aliceId, [
+      {
+        id: m1Rec.id,
+        conversationId,
+        senderId: aliceId,
+        clientMsgId: m1.clientMsgId,
+        status: "QUEUED",
+        currentVersion: 2,
+        createdAt: m1Rec.createdAt,
+        deliveredAt: null,
+        readAt: null,
+        versions: [
+          {
+            id: crypto.randomUUID(),
+            messageId: m1Rec.id,
+            versionNo: 1,
+            ctype: 1,
+            ciphertext: "",
+            action: "CREATE",
+            actorId: aliceId,
+            createdAt: m1Rec.createdAt,
+            erasedAt: "2026-12-01T10:01:00.000000Z",
+          },
+          {
+            id: crypto.randomUUID(),
+            messageId: m1Rec.id,
+            versionNo: 2,
+            ctype: 1,
+            ciphertext: "",
+            action: "DELETE",
+            actorId: aliceId,
+            createdAt: "2026-12-01T10:01:00.000000Z",
+            erasedAt: "2026-12-01T10:01:00.000000Z",
+          },
+        ],
+      },
+      {
+        id: m2Rec.id,
+        conversationId,
+        senderId: aliceId,
+        clientMsgId: m2.clientMsgId,
+        status: "QUEUED",
+        currentVersion: 1,
+        createdAt: m2Rec.createdAt,
+        deliveredAt: null,
+        readAt: null,
+        versions: [
+          {
+            id: crypto.randomUUID(),
+            messageId: m2Rec.id,
+            versionNo: 1,
+            ctype: m2Frame.ctype,
+            ciphertext: m2Frame.body,
+            action: "CREATE",
+            actorId: aliceId,
+            createdAt: m2Rec.createdAt,
+            erasedAt: null,
+          },
+        ],
+      },
+    ]);
+
+    expect((await bobMsgStore.getMessage(m1Rec.id))?.deletedAt).toBe(
+      "2026-12-01T10:01:00.000000Z",
+    );
+    expect(await bobMsgStore.getVersions(m1Rec.id)).toEqual([]);
+    const m2Versions = await bobMsgStore.getVersions(m2Rec.id);
+    expect(m2Versions).toHaveLength(1);
+    expect(decodeMessagePayload(m2Versions[0].plaintext)).toEqual({
+      type: "TEXT",
+      text: "second kept",
+    });
+  });
 });

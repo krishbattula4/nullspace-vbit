@@ -412,6 +412,7 @@ export function createEncryptedTransport(
   const queuedDeliveredIds = new Map<string, string>();
   const deliveredQueue: Array<{ messageId: string; conversationId: string }> = [];
   const pendingDelivered = new Map<string, string>();
+  const handledDeleteIds = new Set<string>();
   const suppressUpdateHydrate = new Set<string>();
   const editConfirmTimers = new Map<string, unknown>();
   const editConfirmSeq = new Map<string, number>();
@@ -775,6 +776,53 @@ export function createEncryptedTransport(
     updateSnapshot({ conversations: nextConversations });
   }
 
+  function decrementUnreadForDeletedMessage(
+    messageId: string,
+    msg: Pick<MessageRecord, "conversationId" | "senderId" | "createdAt">,
+  ): void {
+    // Track handled DELETE ids per tab (never rely on deletedAt, since two tabs share IndexedDB).
+    if (handledDeleteIds.has(messageId)) {
+      return;
+    }
+    handledDeleteIds.add(messageId);
+
+    // Same inactive-conversation rule that increments the badge.
+    if (msg.senderId === userId || msg.conversationId === snapshot.activeConversationId) {
+      return;
+    }
+
+    const lastReadAt = unreadMap[msg.conversationId]?.lastReadAt ?? null;
+    if (
+      lastReadAt !== null &&
+      sortableTimestamp(msg.createdAt) <= sortableTimestamp(lastReadAt)
+    ) {
+      return;
+    }
+
+    const idx = snapshot.conversations.findIndex((c) => c.id === msg.conversationId);
+    if (idx === -1) {
+      const existingPending = pendingConversationActivity.get(msg.conversationId);
+      if (existingPending && existingPending.unreadDelta > 0) {
+        pendingConversationActivity.set(msg.conversationId, {
+          ...existingPending,
+          unreadDelta: Math.max(0, existingPending.unreadDelta - 1),
+        });
+      }
+      return;
+    }
+
+    const current = snapshot.conversations[idx];
+    const nextUnread = Math.max(0, current.unreadCount - 1);
+    saveUnreadEntry(msg.conversationId, nextUnread);
+    if (nextUnread === current.unreadCount) {
+      return;
+    }
+
+    const nextConversations = [...snapshot.conversations];
+    nextConversations[idx] = { ...current, unreadCount: nextUnread };
+    updateSnapshot({ conversations: nextConversations });
+  }
+
   async function refreshPeerTrustState(peerId: string): Promise<void> {
     if (disposed) return;
     try {
@@ -949,6 +997,7 @@ export function createEncryptedTransport(
       errorCode,
       errorMessage,
       isDeleted,
+      deletedAt: record.deletedAt,
       isRetracted,
       versionCount,
       latestVersionNo,
@@ -1682,7 +1731,13 @@ export function createEncryptedTransport(
     } catch {
       return;
     }
-    if (disposed || !pending || editConfirmSeq.get(messageId) !== seq) {
+    if (disposed || editConfirmSeq.get(messageId) !== seq) {
+      return;
+    }
+    if (!pending) {
+      clearEditConfirmTimer(messageId);
+      clearEditError(messageId);
+      void stopPollIfNoPendingEdits();
       return;
     }
 
@@ -1726,7 +1781,18 @@ export function createEncryptedTransport(
       return;
     }
 
-    if (outcome === "deleted" || outcome === "retracted") {
+    if (outcome === "deleted") {
+      // Stop quietly with no error and no "Try again" once the message is deleted.
+      clearEditConfirmTimer(messageId);
+      clearEditError(messageId);
+      await hydrateTimeline(pending.conversationId);
+      await refreshPreviewForConversation(pending.conversationId);
+      notifyOtherTabs(pending.conversationId);
+      await stopPollIfNoPendingEdits();
+      return;
+    }
+
+    if (outcome === "retracted") {
       clearEditConfirmTimer(messageId);
       setEditError({
         conversationId: pending.conversationId,
@@ -1998,10 +2064,37 @@ export function createEncryptedTransport(
       return;
     }
 
+    if (frame.type === "DELETE") {
+      let existingBeforeDelete: MessageRecord | undefined;
+      try {
+        existingBeforeDelete = await session.messageStore.getMessage(frame.message_id);
+      } catch {
+        existingBeforeDelete = undefined;
+      }
+      editConfirmSeq.set(frame.message_id, (editConfirmSeq.get(frame.message_id) ?? 0) + 1);
+      clearEditConfirmTimer(frame.message_id);
+      clearEditError(frame.message_id);
+
+      await session.handleServerFrame(frame);
+      if (disposed) return;
+
+      if (existingBeforeDelete) {
+        decrementUnreadForDeletedMessage(frame.message_id, existingBeforeDelete);
+      }
+      const cid =
+        existingBeforeDelete?.conversationId ??
+        (await findConversationIdForMessage(frame.message_id));
+      if (cid) {
+        await hydrateTimeline(cid);
+        notifyOtherTabs(cid);
+      }
+      await stopPollIfNoPendingEdits();
+      return;
+    }
+
     if (
       frame.type === "READ" ||
       frame.type === "EDIT" ||
-      frame.type === "DELETE" ||
       frame.type === "RETRACT"
     ) {
       await session.handleServerFrame(frame);
@@ -2296,8 +2389,10 @@ export function createEncryptedTransport(
     failedSendReasons.clear();
     pendingFrames.length = 0;
     pendingDelivered.clear();
+    handledDeleteIds.clear();
     previewSeq.clear();
     resetReceiptTracking();
+    session.messenger.clearPendingDeleteOrRetract();
     listeners.clear();
     unsubMessage();
     unsubUpdate();
@@ -2432,6 +2527,7 @@ export function createEncryptedTransport(
       if (nextStatus !== "authenticated") {
         resetReceiptTracking();
         clearAllEditConfirmTimers();
+        session.messenger.clearPendingDeleteOrRetract();
         for (const [clientMsgId, pending] of Array.from(pendingAcks.entries())) {
           clearPendingAck(clientMsgId);
           markPendingBubbleFailed(

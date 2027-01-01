@@ -252,6 +252,7 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
 }: TimelineMessageRowProps) {
   const isFailed = msg.status === "FAILED";
   const isSending = msg.status === "SENDING";
+  const isDeleted = Boolean(msg.isDeleted);
   const isDeletedOrRetracted = Boolean(msg.isDeleted || msg.isRetracted);
   const latestVersionNo = Math.max(1, msg.latestVersionNo ?? 1);
   const isEdited =
@@ -272,10 +273,15 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
       : missingLocalKeys
         ? "Encryption keys are missing on this browser"
         : "Edit message";
-  const showTimestamp = isGroupEnd || isSending || isFailed;
+  const showTimestamp = isGroupEnd || isSending || isFailed || isDeleted;
   const showMeta =
-    msg.isOwn || showTimestamp || isEdited || Boolean(msg.isEditPending);
-  const timeLabel = formatMessageTime(msg.createdAt);
+    (msg.isOwn && !isDeleted) ||
+    showTimestamp ||
+    isEdited ||
+    Boolean(msg.isEditPending && !isDeletedOrRetracted);
+  const timeLabel = formatMessageTime(
+    isDeleted && msg.deletedAt ? msg.deletedAt : msg.createdAt,
+  );
 
   return (
     <div data-message-key={msg.localKey}>
@@ -339,10 +345,18 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
               className={`timeline-bubble ${
                 msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
               }${isFailed ? " timeline-bubble-failed" : ""}${
-                msg.decodeFailed ? " timeline-bubble-undisplayable" : ""
+                isDeleted
+                  ? " timeline-bubble-deleted"
+                  : msg.decodeFailed
+                    ? " timeline-bubble-undisplayable"
+                    : ""
               }`}
             >
-              {msg.decodeFailed ? "Message can't be displayed" : msg.text}
+              {isDeleted
+                ? "Message deleted"
+                : msg.decodeFailed
+                  ? "Message can't be displayed"
+                  : msg.text}
             </div>
           </div>
 
@@ -366,7 +380,7 @@ const TimelineMessageRow = memo(function TimelineMessageRow({
                 </span>
               )}
               {showTimestamp && timeLabel && <span>{timeLabel}</span>}
-              {msg.isOwn && <DeliveryStatusIndicator msg={msg} />}
+              {msg.isOwn && !isDeleted && <DeliveryStatusIndicator msg={msg} />}
             </div>
           )}
 
