@@ -1091,4 +1091,123 @@ describe("MessageStore (TASK P3.7: local message store)", () => {
     expect(bulkEntries.get("conv-bulk-0")?.message.id).toBe("m-bulk-0-new");
     expect(bulkEntries.get("conv-bulk-49")?.latestVersion?.plaintext).toContain("Bulk msg 49");
   });
+
+  it("P5.3: pendingEdits CRUD, server version remapping, rejectPendingEdit, getNextNewerConfirmedId, and backup exclusion", async () => {
+    const store = createStore("p53-pending");
+    const convId = "conv-p53";
+    const msg1 = "m1";
+    const msgPendingSend = "m-unconfirmed";
+    const msg2 = "m2";
+
+    await store.putMessage({
+      id: msg1,
+      conversationId: convId,
+      senderId: "alice",
+      createdAt: "2026-12-01T10:00:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await store.addVersion({
+      messageId: msg1,
+      versionNo: 1,
+      plaintext: JSON.stringify({ type: "TEXT", text: "v1 original" }),
+      action: "CREATE",
+      createdAt: "2026-12-01T10:00:00.000000Z",
+    });
+    // Unconfirmed local send between msg1 and msg2 must be skipped by getNextNewerConfirmedId
+    await store.putMessage({
+      id: msgPendingSend,
+      clientMsgId: msgPendingSend,
+      conversationId: convId,
+      senderId: "alice",
+      createdAt: "2026-12-01T10:01:00.000000Z",
+      status: "SENDING",
+      currentVersion: 1,
+    });
+    await store.putMessage({
+      id: msg2,
+      conversationId: convId,
+      senderId: "bob",
+      createdAt: "2026-12-01T10:02:00.000000Z",
+      status: "DELIVERED",
+      currentVersion: 1,
+    });
+
+    expect(await store.getNextNewerConfirmedId(convId, msg1)).toBe(msg2);
+    expect(await store.getNextNewerConfirmedId(convId, msg2)).toBeNull();
+
+    // Save pending edit -> creates tempVersionNo 2 and blocks a second pending edit
+    const saved = await store.savePendingEdit({
+      messageId: msg1,
+      conversationId: convId,
+      sentBody: "SENT_BODY_1==",
+      newText: "v2 pending",
+      plaintext: JSON.stringify({ type: "TEXT", text: "v2 pending" }),
+      sentAt: "2026-12-01T10:03:00.000000Z",
+    });
+    expect(saved.tempVersionNo).toBe(2);
+    await expect(
+      store.savePendingEdit({
+        messageId: msg1,
+        conversationId: convId,
+        sentBody: "SENT_BODY_2==",
+        newText: "duplicate",
+        plaintext: JSON.stringify({ type: "TEXT", text: "duplicate" }),
+        sentAt: "2026-12-01T10:03:01.000000Z",
+      }),
+    ).rejects.toThrow("pending_edit_exists");
+
+    // exportSnapshot MUST omit the temp version, adjust currentVersion back to 1, and omit pendingEdits
+    const snapshot = await store.exportSnapshot();
+    expect("pendingEdits" in (snapshot as unknown as Record<string, unknown>)).toBe(false);
+    expect(snapshot.versions.filter((v) => v.messageId === msg1).map((v) => v.versionNo)).toEqual([1]);
+    expect(snapshot.messages.find((m) => m.id === msg1)?.currentVersion).toBe(1);
+
+    // restoreSnapshot MUST clear pendingEdits
+    await store.restoreSnapshot(snapshot);
+    expect(await store.listPendingEdits()).toEqual([]);
+    expect((await store.getVersions(msg1)).map((v) => v.versionNo)).toEqual([1]);
+
+    // Save again, add a gap so next temp is 3, then confirm as server version 2
+    await store.addVersion({
+      messageId: msg1,
+      versionNo: 2,
+      plaintext: JSON.stringify({ type: "TEXT", text: "gap" }),
+      action: "EDIT",
+      createdAt: "2026-12-01T10:04:00.000000Z",
+    });
+    const pending3 = await store.savePendingEdit({
+      messageId: msg1,
+      conversationId: convId,
+      sentBody: "SENT_BODY_3==",
+      newText: "server v2",
+      plaintext: JSON.stringify({ type: "TEXT", text: "server v2" }),
+      sentAt: "2026-12-01T10:05:00.000000Z",
+    });
+    expect(pending3.tempVersionNo).toBe(3);
+
+    const serverTime = "2026-12-01T10:05:01.654321Z";
+    expect(await store.confirmPendingEdit(msg1, 2, serverTime)).toBe(true);
+    expect(await store.getPendingEdit(msg1)).toBeUndefined();
+    const afterConfirm = await store.getVersions(msg1);
+    expect(afterConfirm.map((v) => v.versionNo)).toEqual([1, 2]);
+    expect(afterConfirm[1].createdAt).toBe(serverTime);
+    expect(afterConfirm[1].plaintext).toContain("server v2");
+    expect((await store.getMessage(msg1))?.currentVersion).toBe(2);
+
+    // rejectPendingEdit removes only tempVersionNo and restores currentVersion
+    const pendingToReject = await store.savePendingEdit({
+      messageId: msg1,
+      conversationId: convId,
+      sentBody: "REJECT_BODY==",
+      newText: "rejected",
+      plaintext: JSON.stringify({ type: "TEXT", text: "rejected" }),
+      sentAt: "2026-12-01T10:06:00.000000Z",
+    });
+    expect(pendingToReject.tempVersionNo).toBe(3);
+    const rejected = await store.rejectPendingEdit(msg1);
+    expect(rejected?.newText).toBe("rejected");
+    expect((await store.getVersions(msg1)).map((v) => v.versionNo)).toEqual([1, 2]);
+    expect((await store.getMessage(msg1))?.currentVersion).toBe(2);
+  });
 });

@@ -341,12 +341,14 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
     const aliceMsg = (await aliceMsgStore.listMessages(conversationId))[0];
     const messageId = aliceMsg.id;
 
-    // Alice edits twice
+    // Alice edits twice (confirming the first edit before starting the second)
     const editRes1 = await aliceMessenger.sendEdit(conversationId, bobId, messageId, secret2);
     expect(editRes1.versionNo).toBe(2);
+    await aliceMsgStore.confirmPendingEdit(messageId, 2, monotonicIso());
 
     const editRes2 = await aliceMessenger.sendEdit(conversationId, bobId, messageId, secret3);
     expect(editRes2.versionNo).toBe(3);
+    await aliceMsgStore.confirmPendingEdit(messageId, 3, monotonicIso());
 
     // Verify Bob's versions
     const bobVersions = await bobMsgStore.getVersions(messageId);
@@ -504,37 +506,225 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
     expect(versions).toHaveLength(1);
   });
 
-  it("c. Concurrency: 5 sendEdit calls at once produce consecutive versions 2..6 and final text matches", async () => {
-    const { aliceMessenger, bobMsgStore, aliceMsgStore, conversationId, bobId } =
-      await setupTwoUsers();
+  it("c. Two quick edits: second is blocked while first is pending, then saves cleanly after refusal", async () => {
+    const {
+      aliceMessenger,
+      aliceMsgStore,
+      conversationId,
+      bobId,
+    } = await setupTwoUsers();
 
     await aliceMessenger.sendText(conversationId, bobId, "v1 original");
     const aliceMsg = (await aliceMsgStore.listMessages(conversationId))[0];
     const messageId = aliceMsg.id;
 
-    const edits = ["v2 edit", "v3 edit", "v4 edit", "v5 edit", "v6 final"];
-
-    // 5 concurrent sendEdit calls at once with Promise.all
-    const results = await Promise.all(
-      edits.map((text) => aliceMessenger.sendEdit(conversationId, bobId, messageId, text)),
-    );
-
-    expect(results.map((r) => r.versionNo)).toEqual([2, 3, 4, 5, 6]);
-
-    const bobVersions = await bobMsgStore.getVersions(messageId);
-    expect(bobVersions).toHaveLength(6);
-    expect(bobVersions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(decodeMessagePayload(bobVersions[5].plaintext)).toEqual({
-      type: "TEXT",
-      text: "v6 final",
+    // First edit stays pending until confirmed or rejected
+    const first = await aliceMessenger.sendEdit(conversationId, bobId, messageId, "first try");
+    expect(first.versionNo).toBe(2);
+    expect(await aliceMessenger.canEdit(messageId)).toEqual({
+      allowed: false,
+      reason: "edit_pending",
     });
 
-    const aliceVersions = await aliceMsgStore.getVersions(messageId);
-    expect(aliceVersions).toHaveLength(6);
-    expect(decodeMessagePayload(aliceVersions[5].plaintext)).toEqual({
-      type: "TEXT",
-      text: "v6 final",
+    // Second edit is blocked while the first is unconfirmed
+    await expect(
+      aliceMessenger.sendEdit(conversationId, bobId, messageId, "second try"),
+    ).rejects.toMatchObject({ code: "edit_pending" });
+
+    // Server refuses the first edit
+    const rejectedEvents: unknown[] = [];
+    aliceMessenger.on("actionRejected", (d) => {
+      rejectedEvents.push(d);
     });
+    const errorFrame: ServerErrorFrame = {
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      message_id: messageId,
+    };
+    await aliceMessenger.onServerFrame(errorFrame);
+
+    expect(rejectedEvents).toEqual([
+      {
+        messageId,
+        code: "rate_limited",
+        detail: undefined,
+        action: "EDIT",
+        rejectedVersionNo: 2,
+        rejectedText: "first try",
+      },
+    ]);
+    const afterReject = await aliceMsgStore.getVersions(messageId);
+    expect(afterReject.map((v) => v.versionNo)).toEqual([1]);
+    expect(decodeMessagePayload(afterReject[0].plaintext)).toEqual({
+      type: "TEXT",
+      text: "v1 original",
+    });
+
+    // Now the second edit succeeds as v2
+    const second = await aliceMessenger.sendEdit(conversationId, bobId, messageId, "second try");
+    expect(second.versionNo).toBe(2);
+    expect(await aliceMsgStore.getPendingEdit(messageId)).toBeDefined();
+  });
+
+  it("c2. ERROR arriving synchronously before send() returns rolls back with no phantom update", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId, relay } =
+      await setupTwoUsers();
+
+    await aliceMessenger.sendText(conversationId, bobId, "v1 sync");
+    const msg = (await aliceMsgStore.listMessages(conversationId))[0];
+
+    const updates: unknown[] = [];
+    const rejections: unknown[] = [];
+    aliceMessenger.on("update", (u) => {
+      updates.push(u);
+    });
+    aliceMessenger.on("actionRejected", (r) => {
+      rejections.push(r);
+    });
+
+    vi.spyOn(relay, "handleSend").mockImplementationOnce(async () => {
+      await aliceMessenger.onServerFrame({
+        v: 1,
+        type: "ERROR",
+        code: "forbidden",
+        detail: "only the sender may edit",
+        message_id: msg.id,
+      });
+    });
+
+    await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "rejected immediately");
+
+    expect(rejections).toHaveLength(1);
+    expect(rejections[0]).toMatchObject({
+      messageId: msg.id,
+      code: "forbidden",
+      action: "EDIT",
+      rejectedText: "rejected immediately",
+    });
+    // No phantom update carrying versionNo: 2
+    expect(updates.some((u) => (u as { versionNo?: number }).versionNo === 2)).toBe(false);
+    const versions = await aliceMsgStore.getVersions(msg.id);
+    expect(versions.map((v) => v.versionNo)).toEqual([1]);
+    expect(await aliceMsgStore.getPendingEdit(msg.id)).toBeUndefined();
+  });
+
+  it("c3. confirmEditFromHistory adopts server version_no and createdAt even when different from tempVersionNo", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId, aliceId } =
+      await setupTwoUsers();
+
+    await aliceMessenger.sendText(conversationId, bobId, "v1");
+    const msg = (await aliceMsgStore.listMessages(conversationId))[0];
+
+    // Pre-insert a local gap version 2 so the new pending edit gets tempVersionNo = 3
+    await aliceMsgStore.addVersion({
+      messageId: msg.id,
+      versionNo: 2,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "old local gap" }),
+      action: "EDIT",
+      createdAt: "2026-12-01T10:01:00.000000Z",
+    });
+
+    await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "accepted edit");
+    const pending = await aliceMsgStore.getPendingEdit(msg.id);
+    expect(pending?.tempVersionNo).toBe(3);
+
+    const serverEditedAt = "2026-12-01T10:05:00.123456Z";
+    const outcome = await aliceMessenger.confirmEditFromHistory(pending!, {
+      id: msg.id,
+      conversationId,
+      senderId: aliceId,
+      clientMsgId: msg.clientMsgId ?? null,
+      status: "SENT",
+      currentVersion: 2,
+      createdAt: msg.createdAt,
+      deliveredAt: null,
+      readAt: null,
+      versions: [
+        {
+          id: crypto.randomUUID(),
+          messageId: msg.id,
+          versionNo: 1,
+          ctype: 1,
+          ciphertext: "AAAA",
+          action: "CREATE",
+          actorId: aliceId,
+          createdAt: msg.createdAt,
+          erasedAt: null,
+        },
+        {
+          id: crypto.randomUUID(),
+          messageId: msg.id,
+          versionNo: 2,
+          ctype: 1,
+          ciphertext: pending!.sentBody,
+          action: "EDIT",
+          actorId: aliceId,
+          createdAt: serverEditedAt,
+          erasedAt: null,
+        },
+      ],
+    });
+
+    expect(outcome).toBe("confirmed");
+    expect(await aliceMsgStore.getPendingEdit(msg.id)).toBeUndefined();
+    const versions = await aliceMsgStore.getVersions(msg.id);
+    expect(versions.map((v) => v.versionNo)).toEqual([1, 2]);
+    expect(decodeMessagePayload(versions[1].plaintext)).toEqual({
+      type: "TEXT",
+      text: "accepted edit",
+    });
+    expect(versions[1].createdAt).toBe(serverEditedAt);
+    expect((await aliceMsgStore.getMessage(msg.id))?.currentVersion).toBe(2);
+  });
+
+  it("c4. ERROR with client_msg_id never rejects a pending edit; reconcileHistory never prunes by version_no alone", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId, aliceId } =
+      await setupTwoUsers();
+
+    await aliceMessenger.sendText(conversationId, bobId, "v1");
+    const msg = (await aliceMsgStore.listMessages(conversationId))[0];
+    await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "pending edit");
+
+    // ERROR carrying client_msg_id must NOT touch pendingEdits
+    await aliceMessenger.onServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "rate_limited",
+      client_msg_id: crypto.randomUUID(),
+      message_id: msg.id,
+    });
+    expect(await aliceMsgStore.getPendingEdit(msg.id)).toBeDefined();
+    expect((await aliceMsgStore.getVersions(msg.id)).map((v) => v.versionNo)).toEqual([1, 2]);
+
+    // reconcileHistory returning server currentVersion: 1 must NOT prune local version 2 by number alone
+    await aliceMessenger.reconcileHistory(bobId, [
+      {
+        id: msg.id,
+        conversationId,
+        senderId: aliceId,
+        clientMsgId: msg.clientMsgId ?? null,
+        status: "SENT",
+        currentVersion: 1,
+        createdAt: msg.createdAt,
+        deliveredAt: null,
+        readAt: null,
+        versions: [
+          {
+            id: crypto.randomUUID(),
+            messageId: msg.id,
+            versionNo: 1,
+            ctype: 1,
+            ciphertext: "AAAA",
+            action: "CREATE",
+            actorId: aliceId,
+            createdAt: msg.createdAt,
+            erasedAt: null,
+          },
+        ],
+      },
+    ]);
+    expect((await aliceMsgStore.getVersions(msg.id)).map((v) => v.versionNo)).toEqual([1, 2]);
   });
 
   it("d. If send throws during an edit, no local version is added and error propagates", async () => {
@@ -553,6 +743,7 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
 
     const versions = await aliceMsgStore.getVersions(msg.id);
     expect(versions).toHaveLength(1);
+    expect(await aliceMsgStore.getPendingEdit(msg.id)).toBeUndefined();
   });
 
   it("e. Corrupted EDIT frame: nothing stored, decryptFailed event with kind EDIT fires, next valid EDIT works", async () => {
@@ -989,14 +1180,23 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
   });
 
   it("p. History survives reload: new MessageStore and SecureMessenger read back versions and retract flags", async () => {
-    const { aliceMessenger, bobId, conversationId, bobSessions, bobMsgStore, relay } =
-      await setupTwoUsers();
+    const {
+      aliceMessenger,
+      aliceMsgStore,
+      bobId,
+      conversationId,
+      bobSessions,
+      bobMsgStore,
+      relay,
+    } = await setupTwoUsers();
 
     await aliceMessenger.sendText(conversationId, bobId, "history v1");
     const msg = (await bobMsgStore.listMessages(conversationId))[0];
 
     await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "history v2");
+    await aliceMsgStore.confirmPendingEdit(msg.id, 2, monotonicIso());
     await aliceMessenger.sendEdit(conversationId, bobId, msg.id, "history v3");
+    await aliceMsgStore.confirmPendingEdit(msg.id, 3, monotonicIso());
     await relay.markRead(msg.id);
     await aliceMessenger.sendRetract(bobId, msg.id);
 
@@ -1028,5 +1228,214 @@ describe("TASK P5.2: Edit, Delete and Retract in Secure Messaging Engine", () =>
       type: "TEXT",
       text: "history v3",
     });
+  });
+
+  it("P5.3 coverage: confirmEditFromHistory handles deleted (DELETE & erasedAt), retracted, already-deleted/retracted, already-confirmed, and not_found_yet", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId, aliceId } =
+      await setupTwoUsers();
+
+    // Helper to create a confirmed message with a pending edit
+    async function seedPending(text: string) {
+      await aliceMessenger.sendText(conversationId, bobId, text);
+      const list = await aliceMsgStore.listMessages(conversationId);
+      const msg = list.find((m) => m.senderId === aliceId && m.currentVersion === 1);
+      if (!msg) throw new Error("missing seeded message");
+      await aliceMessenger.sendEdit(conversationId, bobId, msg.id, `${text} edited`);
+      const pending = await aliceMsgStore.getPendingEdit(msg.id);
+      if (!pending) throw new Error("missing pending edit");
+      return { msg, pending };
+    }
+
+    const baseServerMsg = (
+      id: string,
+      createdAt: string,
+      versions: Array<{
+        id: string;
+        messageId: string;
+        versionNo: number;
+        ctype: 1 | 3;
+        ciphertext: string;
+        action: "CREATE" | "EDIT" | "DELETE" | "RETRACT";
+        actorId: string;
+        createdAt: string;
+        erasedAt: string | null;
+      }>,
+    ) => ({
+      id,
+      conversationId,
+      senderId: aliceId,
+      clientMsgId: null,
+      status: "SENT" as const,
+      currentVersion: versions.reduce((m, v) => Math.max(m, v.versionNo), 1),
+      createdAt,
+      deliveredAt: null,
+      readAt: null,
+      versions,
+    });
+
+    // 1. Deleted via DELETE action (local not yet deleted)
+    const d1 = await seedPending("delete via action");
+    const out1 = await aliceMessenger.confirmEditFromHistory(
+      d1.pending,
+      baseServerMsg(d1.msg.id, d1.msg.createdAt, [
+        {
+          id: crypto.randomUUID(),
+          messageId: d1.msg.id,
+          versionNo: 2,
+          ctype: 1,
+          ciphertext: "",
+          action: "DELETE",
+          actorId: aliceId,
+          createdAt: "2026-12-01T10:10:00.000000Z",
+          erasedAt: "2026-12-01T10:10:00.000000Z",
+        },
+      ]),
+    );
+    expect(out1).toBe("deleted");
+    expect((await aliceMsgStore.getMessage(d1.msg.id))?.deletedAt).toBeDefined();
+    expect(await aliceMsgStore.getPendingEdit(d1.msg.id)).toBeUndefined();
+
+    // Calling again when local is already deleted skips markDeleted branch cleanly
+    expect(
+      await aliceMessenger.confirmEditFromHistory(
+        d1.pending,
+        baseServerMsg(d1.msg.id, d1.msg.createdAt, [
+          {
+            id: crypto.randomUUID(),
+            messageId: d1.msg.id,
+            versionNo: 2,
+            ctype: 1,
+            ciphertext: "",
+            action: "EDIT",
+            actorId: aliceId,
+            createdAt: "2026-12-01T10:11:00.000000Z",
+            erasedAt: "2026-12-01T10:11:00.000000Z",
+          },
+        ]),
+      ),
+    ).toBe("deleted");
+
+    // 2. Retracted (local not yet retracted, then already retracted)
+    const r1 = await seedPending("retract target");
+    const retractServer = baseServerMsg(r1.msg.id, r1.msg.createdAt, [
+      {
+        id: crypto.randomUUID(),
+        messageId: r1.msg.id,
+        versionNo: 2,
+        ctype: 1,
+        ciphertext: "",
+        action: "RETRACT",
+        actorId: aliceId,
+        createdAt: "2026-12-01T10:12:00.000000Z",
+        erasedAt: null,
+      },
+    ]);
+    expect(await aliceMessenger.confirmEditFromHistory(r1.pending, retractServer)).toBe("retracted");
+    expect((await aliceMsgStore.getMessage(r1.msg.id))?.retractedAt).toBeDefined();
+    expect(await aliceMsgStore.getPendingEdit(r1.msg.id)).toBeUndefined();
+    expect(await aliceMessenger.confirmEditFromHistory(r1.pending, retractServer)).toBe("retracted");
+
+    // 3. not_found_yet (different ciphertext and non-EDIT version)
+    const nf = await seedPending("not found yet");
+    expect(
+      await aliceMessenger.confirmEditFromHistory(
+        nf.pending,
+        baseServerMsg(nf.msg.id, nf.msg.createdAt, [
+          {
+            id: crypto.randomUUID(),
+            messageId: nf.msg.id,
+            versionNo: 1,
+            ctype: 1,
+            ciphertext: nf.pending.sentBody,
+            action: "CREATE",
+            actorId: aliceId,
+            createdAt: nf.msg.createdAt,
+            erasedAt: null,
+          },
+          {
+            id: crypto.randomUUID(),
+            messageId: nf.msg.id,
+            versionNo: 2,
+            ctype: 1,
+            ciphertext: "OTHER_BODY==",
+            action: "EDIT",
+            actorId: aliceId,
+            createdAt: "2026-12-01T10:13:00.000000Z",
+            erasedAt: null,
+          },
+        ]),
+      ),
+    ).toBe("not_found_yet");
+
+    // 4. Matched when confirmPendingEdit returns false (already confirmed concurrently)
+    const updates: unknown[] = [];
+    aliceMessenger.on("update", (u) => {
+      updates.push(u);
+    });
+    vi.spyOn(aliceMsgStore, "confirmPendingEdit").mockResolvedValueOnce(false);
+    expect(
+      await aliceMessenger.confirmEditFromHistory(
+        nf.pending,
+        baseServerMsg(nf.msg.id, nf.msg.createdAt, [
+          {
+            id: crypto.randomUUID(),
+            messageId: nf.msg.id,
+            versionNo: 2,
+            ctype: 1,
+            ciphertext: nf.pending.sentBody,
+            action: "EDIT",
+            actorId: aliceId,
+            createdAt: "2026-12-01T10:14:00.000000Z",
+            erasedAt: null,
+          },
+        ]),
+      ),
+    ).toBe("confirmed");
+    expect(updates).toHaveLength(0);
+  });
+
+  it("P5.3 coverage: sendEdit handles pending_edit_exists race, unexpected savePendingEdit error, missing message after encrypt, and ERROR without pending edit", async () => {
+    const { aliceMessenger, aliceMsgStore, conversationId, bobId } = await setupTwoUsers();
+    await aliceMessenger.sendText(conversationId, bobId, "race base");
+    const msg = (await aliceMsgStore.listMessages(conversationId))[0];
+
+    // 1. savePendingEdit throws pending_edit_exists -> mapped to edit_pending
+    vi.spyOn(aliceMsgStore, "savePendingEdit").mockRejectedValueOnce(new Error("pending_edit_exists"));
+    await expect(
+      aliceMessenger.sendEdit(conversationId, bobId, msg.id, "race edit 1"),
+    ).rejects.toMatchObject({ code: "edit_pending" });
+
+    // 2. savePendingEdit throws unexpected error -> rethrown unchanged
+    vi.spyOn(aliceMsgStore, "savePendingEdit").mockRejectedValueOnce(new Error("disk full"));
+    await expect(
+      aliceMessenger.sendEdit(conversationId, bobId, msg.id, "race edit 2"),
+    ).rejects.toThrow("disk full");
+
+    // 3. getMessage returns undefined right after encrypt -> not_found
+    const realGetMessage = aliceMsgStore.getMessage.bind(aliceMsgStore);
+    let getCount = 0;
+    vi.spyOn(aliceMsgStore, "getMessage").mockImplementation(async (id) => {
+      getCount += 1;
+      // Call 1 (canEdit) & call 2 (sendEdit canEdit) return msg; call 3 (post-encrypt) returns undefined
+      if (id === msg.id && getCount >= 2) return undefined;
+      return realGetMessage(id);
+    });
+    await expect(
+      aliceMessenger.sendEdit(conversationId, bobId, msg.id, "race edit 3"),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // 4. ERROR frame for message with NO pending edit emits plain actionRejected
+    const rejections: unknown[] = [];
+    aliceMessenger.on("actionRejected", (r) => {
+      rejections.push(r);
+    });
+    await aliceMessenger.onServerFrame({
+      v: 1,
+      type: "ERROR",
+      code: "forbidden",
+      detail: "not allowed",
+      message_id: msg.id,
+    });
+    expect(rejections).toEqual([{ messageId: msg.id, code: "forbidden", detail: "not allowed" }]);
   });
 });

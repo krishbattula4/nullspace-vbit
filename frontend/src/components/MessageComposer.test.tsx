@@ -429,4 +429,80 @@ describe("MessageComposer", () => {
       expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     });
   });
+
+  it("P5.3: switches to 'Editing message', preserves unsent draft, saves on Enter, cancels on Esc, and causes 0 timeline re-renders while typing", async () => {
+    const user = userEvent.setup();
+    const saveEdit = vi.fn().mockResolvedValue({ ok: true });
+    const cancelEdit = vi.fn();
+    let timelineRenders = 0;
+
+    function TimelineSpy() {
+      timelineRenders += 1;
+      return <div data-testid="timeline-spy">timeline</div>;
+    }
+
+    function Harness() {
+      const [editingTarget, setEditingTarget] = useState<MessagingContextValue["editingTarget"]>({
+        conversationId: CONV_1,
+        messageId: "m-1",
+        originalText: "Original text",
+        initialText: "Original text",
+        token: 1,
+      });
+      const [drafts, setDrafts] = useState<Record<string, string>>({
+        [CONV_1]: "My unsent draft",
+      });
+
+      const ctx = makeMessagingValue({
+        drafts,
+        editingTarget,
+        setDraft: (cid, text) => setDrafts((prev) => ({ ...prev, [cid]: text })),
+        cancelEdit: () => {
+          cancelEdit();
+          setEditingTarget(null);
+        },
+        saveEdit: async (text) => {
+          const res = await saveEdit(text);
+          if (res.ok) setEditingTarget(null);
+          return res;
+        },
+      });
+
+      return (
+        <useMessagingModule.MessagingContext.Provider value={ctx}>
+          <TimelineSpy />
+          <MessageComposer conversationId={CONV_1} peerDisplayName="Bob" />
+        </useMessagingModule.MessagingContext.Provider>
+      );
+    }
+
+    render(<Harness />);
+    expect(screen.getByText("Editing message", { selector: "span" })).toBeInTheDocument();
+    const textarea = screen.getByLabelText("Editing message");
+    expect(textarea).toHaveValue("Original text");
+    expect(textarea).toHaveFocus();
+
+    const rendersBeforeTyping = timelineRenders;
+    await user.type(textarea, " with 20 extra chars");
+    expect(textarea).toHaveValue("Original text with 20 extra chars");
+    // Typing in edit mode lives in local state and causes ZERO parent/timeline re-renders.
+    expect(timelineRenders).toBe(rendersBeforeTyping);
+
+    // Esc cancels editing and restores the unsent draft untouched.
+    await user.keyboard("{Escape}");
+    expect(cancelEdit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Editing message")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Message Bob")).toHaveValue("My unsent draft");
+
+    // Enter saves edit in edit mode.
+    cleanup();
+    saveEdit.mockClear();
+    render(<Harness />);
+    const editBox = screen.getByLabelText("Editing message");
+    await user.type(editBox, " v2{Enter}");
+    await waitFor(() => {
+      expect(saveEdit).toHaveBeenCalledWith("Original text v2");
+    });
+    expect(screen.getByLabelText("Message Bob")).toHaveValue("My unsent draft");
+  });
 });

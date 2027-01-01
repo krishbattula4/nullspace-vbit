@@ -42,8 +42,26 @@ export function MessageComposer({
   conversationId,
   peerDisplayName,
 }: MessageComposerProps) {
-  const { drafts, connectionStatus, keysStatus, sendMessage, setDraft } = useMessaging();
+  const {
+    drafts,
+    connectionStatus,
+    keysStatus,
+    editingTarget,
+    sendMessage,
+    setDraft,
+    saveEdit,
+    cancelEdit,
+  } = useMessaging();
+  const activeEdit =
+    editingTarget && editingTarget.conversationId === conversationId
+      ? editingTarget
+      : null;
+  const isEditing = activeEdit !== null;
   const draft = drafts[conversationId] ?? "";
+
+  // Live edit text stays strictly local so keystrokes never trigger context or timeline re-renders.
+  const [editText, setEditText] = useState("");
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
@@ -53,10 +71,31 @@ export function MessageComposer({
   const errorId = useId();
   const countId = useId();
 
+  const currentValue = isEditing ? editText : draft;
+
   useEffect(() => {
     setSendError(null);
     isComposingRef.current = false;
   }, [conversationId]);
+
+  // Seed local edit buffer and focus textarea whenever a new edit target opens.
+  useEffect(() => {
+    if (!activeEdit) {
+      setIsSavingEdit(false);
+      return;
+    }
+    setEditText(activeEdit.initialText);
+    setSendError(null);
+    isComposingRef.current = false;
+    const el = textareaRef.current;
+    if (el) {
+      el.focus();
+      const len = activeEdit.initialText.length;
+      if (typeof el.setSelectionRange === "function") {
+        el.setSelectionRange(len, len);
+      }
+    }
+  }, [activeEdit?.token]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -65,20 +104,32 @@ export function MessageComposer({
     const nextHeight = Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT_PX);
     el.style.height = `${nextHeight}px`;
     el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT_PX ? "auto" : "hidden";
-  }, [draft, conversationId]);
+  }, [currentValue, conversationId, isEditing]);
 
   const isAuthenticated = connectionStatus === "authenticated";
   const missingLocalKeys = keysStatus === "missing_local_keys";
-  const isOverLimit = draft.length > MAX_TEXT_CHARS;
-  const isNearLimit = draft.length >= CHAR_WARNING_THRESHOLD;
-  const hasNonEmptyText = draft.trim().length > 0;
-  const canSend = isAuthenticated && !missingLocalKeys && hasNonEmptyText && !isOverLimit;
+  const isOverLimit = currentValue.length > MAX_TEXT_CHARS;
+  const isNearLimit = currentValue.length >= CHAR_WARNING_THRESHOLD;
+  const hasNonEmptyText = currentValue.trim().length > 0;
+  const canSubmit =
+    isAuthenticated &&
+    !missingLocalKeys &&
+    hasNonEmptyText &&
+    !isOverLimit &&
+    !isSavingEdit;
   const connectionNotice = missingLocalKeys
     ? "Encryption keys are missing on this browser. Sending is disabled."
     : getConnectionNotice(connectionStatus);
 
+  const handleCancelEdit = () => {
+    setSendError(null);
+    setIsSavingEdit(false);
+    cancelEdit?.();
+    textareaRef.current?.focus();
+  };
+
   const submitMessage = () => {
-    if (!isAuthenticated || missingLocalKeys) {
+    if (!isAuthenticated || missingLocalKeys || isSavingEdit) {
       return;
     }
     if (isOverLimit) {
@@ -88,6 +139,26 @@ export function MessageComposer({
       return;
     }
     if (!hasNonEmptyText) {
+      return;
+    }
+
+    if (isEditing && saveEdit) {
+      setIsSavingEdit(true);
+      void saveEdit(editText)
+        .then((result) => {
+          setIsSavingEdit(false);
+          if (result.ok) {
+            setSendError(null);
+          } else {
+            setSendError(result.error);
+          }
+          textareaRef.current?.focus();
+        })
+        .catch(() => {
+          setIsSavingEdit(false);
+          setSendError("Your edit couldn't be saved. Please try again.");
+          textareaRef.current?.focus();
+        });
       return;
     }
 
@@ -107,6 +178,11 @@ export function MessageComposer({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Escape" && isEditing) {
+      event.preventDefault();
+      handleCancelEdit();
+      return;
+    }
     if (event.key !== "Enter" || event.shiftKey) {
       return;
     }
@@ -128,15 +204,30 @@ export function MessageComposer({
     .filter(Boolean)
     .join(" ");
 
-  const labelText = peerDisplayName
-    ? `Message ${peerDisplayName}`
-    : "Message";
+  const labelText = isEditing
+    ? "Editing message"
+    : peerDisplayName
+      ? `Message ${peerDisplayName}`
+      : "Message";
 
   return (
     <div className="composer-wrap">
       {connectionNotice && (
         <div className="composer-connection-banner" role="status" aria-live="polite">
           {connectionNotice}
+        </div>
+      )}
+
+      {isEditing && (
+        <div className="composer-edit-banner" role="status" aria-live="polite">
+          <span className="composer-edit-label">Editing message</span>
+          <button
+            type="button"
+            className="composer-edit-cancel-btn"
+            onClick={handleCancelEdit}
+          >
+            Cancel
+          </button>
         </div>
       )}
 
@@ -156,11 +247,19 @@ export function MessageComposer({
           className="composer-textarea"
           rows={1}
           placeholder={
-            peerDisplayName ? `Message ${peerDisplayName}...` : "Type a message..."
+            isEditing
+              ? "Edit your message..."
+              : peerDisplayName
+                ? `Message ${peerDisplayName}...`
+                : "Type a message..."
           }
-          value={draft}
+          value={currentValue}
           onChange={(e) => {
-            setDraft(conversationId, e.target.value);
+            if (isEditing) {
+              setEditText(e.target.value);
+            } else {
+              setDraft(conversationId, e.target.value);
+            }
             if (sendError) setSendError(null);
           }}
           onKeyDown={handleKeyDown}
@@ -176,28 +275,48 @@ export function MessageComposer({
         <button
           type="submit"
           className="composer-send-btn"
-          aria-label="Send"
-          disabled={!canSend}
+          aria-label={isEditing ? "Save edit" : "Send"}
+          disabled={!canSubmit}
         >
-          <svg
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12 19V5" />
-            <path d="m5 12 7-7 7 7" />
-          </svg>
+          {isEditing ? (
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+          ) : (
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 19V5" />
+              <path d="m5 12 7-7 7 7" />
+            </svg>
+          )}
         </button>
       </form>
 
       <div className="composer-footer-row">
-        <p className="composer-hint">Enter to send, Shift+Enter for a new line</p>
+        <p className="composer-hint">
+          {isEditing
+            ? "Enter to save, Esc to cancel, Shift+Enter for a new line"
+            : "Enter to send, Shift+Enter for a new line"}
+        </p>
         {isNearLimit && (
           <p
             id={countId}
@@ -205,8 +324,8 @@ export function MessageComposer({
             aria-live="polite"
           >
             {isOverLimit
-              ? `Too long: ${draft.length.toLocaleString()} / ${MAX_TEXT_CHARS.toLocaleString()} characters`
-              : `${draft.length.toLocaleString()} / ${MAX_TEXT_CHARS.toLocaleString()} characters`}
+              ? `Too long: ${currentValue.length.toLocaleString()} / ${MAX_TEXT_CHARS.toLocaleString()} characters`
+              : `${currentValue.length.toLocaleString()} / ${MAX_TEXT_CHARS.toLocaleString()} characters`}
           </p>
         )}
       </div>

@@ -85,24 +85,92 @@ describe("editing a message against the real backend", () => {
     e1LatestText = v2Text;
   });
 
-  it("E2. two more edits leave bob with versions [1,2,3,4] and the latest text", async () => {
+  it("E2. two more edits leave both alice and bob with versions [1,2,3,4] and the latest text", async () => {
     const v3Text = `${MARKER} edit E2 v3`;
     const v4Text = `${MARKER} edit E2 v4`;
 
+    async function confirmLatestPending(messageId: string): Promise<void> {
+      const pending = await alice.messages.getPendingEdit(messageId);
+      expect(pending).toBeDefined();
+      await waitFor("server stores pending edit version", async () => {
+        const res = await alice.authFetch(`/conversations/${conversationId}/messages?limit=50`);
+        if (!res.ok) return false;
+        const body = (await res.json()) as Array<{
+          id: string;
+          conversation_id: string;
+          sender_id: string;
+          client_msg_id: string | null;
+          status: "SENT" | "QUEUED" | "DELIVERED";
+          current_version: number;
+          created_at: string;
+          delivered_at: string | null;
+          read_at: string | null;
+          versions: Array<{
+            id: string;
+            message_id: string;
+            version_no: number;
+            ctype: 1 | 3;
+            ciphertext: string;
+            action: "CREATE" | "EDIT" | "DELETE" | "RETRACT";
+            actor_id: string;
+            created_at: string;
+            erased_at: string | null;
+          }>;
+        }>;
+        const found = body.find((m) => m.id === messageId);
+        if (!found) return false;
+        const outcome = await alice.messenger.confirmEditFromHistory(pending!, {
+          id: found.id,
+          conversationId: found.conversation_id,
+          senderId: found.sender_id,
+          clientMsgId: found.client_msg_id,
+          status: found.status,
+          currentVersion: found.current_version,
+          createdAt: found.created_at,
+          deliveredAt: found.delivered_at,
+          readAt: found.read_at,
+          versions: found.versions.map((v) => ({
+            id: v.id,
+            messageId: v.message_id,
+            versionNo: v.version_no,
+            ctype: v.ctype,
+            ciphertext: v.ciphertext,
+            action: v.action,
+            actorId: v.actor_id,
+            createdAt: v.created_at,
+            erasedAt: v.erased_at,
+          })),
+        });
+        return outcome === "confirmed";
+      });
+    }
+
+    // Confirm E1's pending edit before sending v3 (single unconfirmed edit per message).
+    await confirmLatestPending(e1MsgId);
+
     const res3 = await alice.messenger.sendEdit(conversationId, bob.userId, e1MsgId, v3Text);
     expect(res3).toEqual({ versionNo: 3 });
+    await expect(
+      alice.messenger.sendEdit(conversationId, bob.userId, e1MsgId, v4Text),
+    ).rejects.toMatchObject({ code: "edit_pending" });
+
+    await confirmLatestPending(e1MsgId);
 
     const res4 = await alice.messenger.sendEdit(conversationId, bob.userId, e1MsgId, v4Text);
     expect(res4).toEqual({ versionNo: 4 });
+    await confirmLatestPending(e1MsgId);
 
     await waitFor("bob has all 4 versions and latest text", async () => {
       const versions = await bob.messages.getVersions(e1MsgId);
       return versions.length === 4 && (await latestText(bob, e1MsgId)) === v4Text;
     });
 
-    const versions = await bob.messages.getVersions(e1MsgId);
-    expect(versions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4]);
+    const bobVersions = await bob.messages.getVersions(e1MsgId);
+    const aliceVersions = await alice.messages.getVersions(e1MsgId);
+    expect(bobVersions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4]);
+    expect(aliceVersions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4]);
     expect(await latestText(bob, e1MsgId)).toBe(v4Text);
+    expect(await latestText(alice, e1MsgId)).toBe(v4Text);
 
     e1LatestText = v4Text;
   });
@@ -173,8 +241,7 @@ describe("editing a message against the real backend", () => {
     expect(await latestText(alice, e1MsgId)).toBe(e1LatestText);
   });
 
-  // P5.3: sendEdit saves the edit locally before the server accepts it
-  it.fails("E5. server-rejected edit does not overwrite alice's local latest text", async () => {
+  it("E5. server-rejected edit does not overwrite alice's local latest text and both users keep [1]", async () => {
     const originalText = `${MARKER} edit E5 original`;
     const rejectedText = `${MARKER} edit E5 rejected`;
 
@@ -204,6 +271,17 @@ describe("editing a message against the real backend", () => {
     await waitFor("alice receives forbidden error for E5", () => alice.errors.length === errsBefore + 1);
     expect(alice.errors[errsBefore]).toBe("forbidden");
 
+    await waitFor(
+      "alice restores original text after rejection",
+      async () =>
+        (await latestText(alice, bobMsgId)) === originalText &&
+        (await alice.messages.getPendingEdit(bobMsgId)) === undefined,
+    );
+    const aliceVersions = await alice.messages.getVersions(bobMsgId);
+    const bobVersions = await bob.messages.getVersions(bobMsgId);
+    expect(aliceVersions.map((v) => v.versionNo)).toEqual([1]);
+    expect(bobVersions.map((v) => v.versionNo)).toEqual([1]);
     expect(await latestText(alice, bobMsgId)).toBe(originalText);
+    expect(await latestText(bob, bobMsgId)).toBe(originalText);
   });
 });

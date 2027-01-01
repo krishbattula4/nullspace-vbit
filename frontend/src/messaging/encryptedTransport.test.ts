@@ -3665,4 +3665,458 @@ describe("createEncryptedTransport", () => {
       "Preview #42",
     );
   });
+
+  it("P5.3: confirms edit via single-message GET history (before = next newer confirmed id, limit = 1) using server version_no and createdAt", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (f) => {
+        sentFrames.push(f);
+      },
+    });
+    await session.publishKeys();
+
+    await session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T10:00:00.000000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "v1 original" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T10:00:00.000000Z",
+    });
+    // Newer confirmed message MSG_2 -> fetch must pass { before: MSG_2, limit: 1 }
+    await session.messageStore.putMessage({
+      id: MSG_2,
+      conversationId: CONV_1,
+      senderId: bobId,
+      createdAt: "2026-12-10T10:01:00.000000Z",
+      status: "DELIVERED",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_2,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "reply" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T10:01:00.000000Z",
+    });
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(2);
+    });
+
+    const serverEditedAt = "2026-12-10T10:05:00.654321Z";
+    api.fetchMessages.mockImplementation(async (_cid, opts) => {
+      if (opts?.limit === 1 && opts?.before === MSG_2) {
+        const pending = await session.messageStore.getPendingEdit(MSG_1);
+        return [
+          {
+            id: MSG_1,
+            conversationId: CONV_1,
+            senderId: aliceId,
+            clientMsgId: null,
+            status: "SENT",
+            currentVersion: 2,
+            createdAt: "2026-12-10T10:00:00.000000Z",
+            deliveredAt: null,
+            readAt: null,
+            versions: [
+              {
+                id: crypto.randomUUID(),
+                messageId: MSG_1,
+                versionNo: 1,
+                ctype: 1,
+                ciphertext: "AAAA",
+                action: "CREATE",
+                actorId: aliceId,
+                createdAt: "2026-12-10T10:00:00.000000Z",
+                erasedAt: null,
+              },
+              ...(pending
+                ? [
+                    {
+                      id: crypto.randomUUID(),
+                      messageId: MSG_1,
+                      versionNo: 2,
+                      ctype: 1 as const,
+                      ciphertext: pending.sentBody,
+                      action: "EDIT" as const,
+                      actorId: aliceId,
+                      createdAt: serverEditedAt,
+                      erasedAt: null,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ];
+      }
+      return [];
+    });
+
+    expect(transport.startEdit!(CONV_1, MSG_1).ok).toBe(true);
+    // Unchanged text just closes without sending anything
+    expect(await transport.saveEdit!("v1 original")).toEqual({ ok: true, closed: true });
+    expect(sentFrames.filter((f) => f.type === "EDIT")).toHaveLength(0);
+
+    // Real edit sends EDIT frame and confirms via { before: MSG_2, limit: 1 }
+    expect(transport.startEdit!(CONV_1, MSG_1).ok).toBe(true);
+    expect(await transport.saveEdit!("v2 edited")).toMatchObject({ ok: true });
+
+    await vi.waitFor(async () => {
+      expect(await session.messageStore.getPendingEdit(MSG_1)).toBeUndefined();
+    });
+    expect(api.fetchMessages).toHaveBeenCalledWith(CONV_1, { before: MSG_2, limit: 1 });
+    const versions = await session.messageStore.getVersions(MSG_1);
+    expect(versions.map((v) => v.versionNo)).toEqual([1, 2]);
+    expect(versions[1].createdAt).toBe(serverEditedAt);
+  });
+
+  it("P5.3: polls every 15s and on visibilitychange when quick retries exhaust, stops when settled; two tabs & network error never falsely reject", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    let currentTimeMs = Date.parse("2026-12-10T10:00:00.000Z");
+    const scheduled: Array<{ id: number; ms: number; cb: () => void; cancelled: boolean }> = [];
+    let nextTimerId = 1;
+    const fakeTimer: EncryptedTransportTimer = {
+      setTimeout: (cb, ms) => {
+        const entry = { id: nextTimerId++, ms, cb, cancelled: false };
+        scheduled.push(entry);
+        return entry;
+      },
+      clearTimeout: (id) => {
+        const entry = scheduled.find((e) => e === id);
+        if (entry) entry.cancelled = true;
+      },
+    };
+    const runNextTimerWithMs = (ms: number): boolean => {
+      const idx = scheduled.findIndex((e) => !e.cancelled && e.ms === ms);
+      if (idx === -1) return false;
+      const entry = scheduled[idx];
+      entry.cancelled = true;
+      entry.cb();
+      return true;
+    };
+
+    const holder: { transport?: ReturnType<typeof createEncryptedTransport> } = {};
+    const session = createMessagingSession({
+      userId: aliceId,
+      authFetch: keyServer.createAuthFetch(aliceId),
+      getToken: () => `token-${aliceId}`,
+      sendFrame: (frame) => holder.transport!.dispatchClientFrame(frame, () => {}),
+    });
+    sessionsToClose.push(session);
+    const transport = createEncryptedTransport({
+      userId: aliceId,
+      session,
+      authFetch: keyServer.createAuthFetch(aliceId),
+      api,
+      timer: fakeTimer,
+      now: () => new Date(currentTimeMs),
+      initialSessionReady: true,
+      initialKeysStatus: "ok",
+      sendFrame: () => {},
+      editConfirmRetryDelaysMs: [100],
+      editConfirmPollMs: 15_000,
+      editMinRejectAgeMs: 15_000,
+    });
+    holder.transport = transport;
+    transportsToDispose.push(transport);
+
+    await session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T09:59:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "original" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T09:59:00.000Z",
+    });
+
+    // Simulate Tab A just created a pending edit (< 15s old)
+    const saved = await session.messageStore.savePendingEdit({
+      messageId: MSG_1,
+      conversationId: CONV_1,
+      sentBody: "TAB_A_BODY==",
+      newText: "from tab A",
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "from tab A" }),
+      sentAt: new Date(currentTimeMs).toISOString(),
+    });
+    expect(saved.tempVersionNo).toBe(2);
+
+    let returnMode: "missing" | "network_error" | "present" = "missing";
+    api.fetchMessages.mockImplementation(async (_cid, opts) => {
+      if (opts?.limit !== 1) return [];
+      if (returnMode === "network_error") throw new Error("network down");
+      return [
+        {
+          id: MSG_1,
+          conversationId: CONV_1,
+          senderId: aliceId,
+          clientMsgId: null,
+          status: "SENT",
+          currentVersion: returnMode === "present" ? 2 : 1,
+          createdAt: "2026-12-10T09:59:00.000Z",
+          deliveredAt: null,
+          readAt: null,
+          versions:
+            returnMode === "present"
+              ? [
+                  {
+                    id: crypto.randomUUID(),
+                    messageId: MSG_1,
+                    versionNo: 2,
+                    ctype: 1,
+                    ciphertext: "TAB_A_BODY==",
+                    action: "EDIT",
+                    actorId: aliceId,
+                    createdAt: "2026-12-10T10:00:05.000Z",
+                    erasedAt: null,
+                  },
+                ]
+              : [],
+        },
+      ];
+    });
+
+    // Tab B authenticates while Tab A's edit is < 15s old: MUST NOT reject!
+    transport.handleConnectionStatus("authenticated");
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === 100)).toBe(true);
+    });
+    expect(await session.messageStore.getPendingEdit(MSG_1)).toBeDefined();
+
+    // Quick retry runs -> still missing & < 15s old -> schedules 15s poll
+    expect(runNextTimerWithMs(100)).toBe(true);
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === 15_000)).toBe(true);
+    });
+    expect(await session.messageStore.getPendingEdit(MSG_1)).toBeDefined();
+
+    // Network error at 20s old MUST NOT reject either!
+    currentTimeMs += 20_000;
+    returnMode = "network_error";
+    expect(runNextTimerWithMs(15_000)).toBe(true);
+    await vi.waitFor(() => {
+      expect(scheduled.some((t) => !t.cancelled && t.ms === 100)).toBe(true);
+    });
+    expect(await session.messageStore.getPendingEdit(MSG_1)).toBeDefined();
+
+    // Visibility change triggers immediate recheck -> confirmed -> stops polling!
+    returnMode = "present";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(async () => {
+      expect(await session.messageStore.getPendingEdit(MSG_1)).toBeUndefined();
+    });
+    expect(scheduled.some((t) => !t.cancelled && t.ms === 15_000)).toBe(false);
+  });
+
+  it("P5.3: connection drop before server accepted (>= 15s old) restores old text, never resends, preserves pending edit across logout/login, and does not interrupt typing", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+    let currentTimeMs = Date.parse("2026-12-10T10:00:00.000Z");
+
+    // 1. First login: store message + pending edit, then LOGOUT (clearUserSessionStorage + dispose)
+    const first = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date(currentTimeMs),
+      sendFrame: (f) => {
+        sentFrames.push(f);
+      },
+    });
+    await first.session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T09:59:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await first.session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "original text" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T09:59:00.000Z",
+    });
+    await first.session.messageStore.putMessage({
+      id: MSG_2,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T09:59:30.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await first.session.messageStore.addVersion({
+      messageId: MSG_2,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "other msg" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T09:59:30.000Z",
+    });
+    await first.session.messageStore.savePendingEdit({
+      messageId: MSG_1,
+      conversationId: CONV_1,
+      sentBody: "LOST_BODY==",
+      newText: "lost before server got it",
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "lost before server got it" }),
+      sentAt: new Date(currentTimeMs).toISOString(),
+    });
+
+    // Simulate logout (must NOT wipe messages or pendingEdits!)
+    clearUserSessionStorage(aliceId, [localStorage]);
+    first.transport.dispose();
+    first.session.close();
+
+    // 2. Next login (> 15s later): both message and pending edit survived logout!
+    currentTimeMs += 20_000;
+    api.fetchMessages.mockImplementation(async (_cid, opts) => {
+      if (opts?.limit === 1) {
+        return [
+          {
+            id: MSG_1,
+            conversationId: CONV_1,
+            senderId: aliceId,
+            clientMsgId: null,
+            status: "SENT",
+            currentVersion: 1,
+            createdAt: "2026-12-10T09:59:00.000Z",
+            deliveredAt: null,
+            readAt: null,
+            versions: [],
+          },
+        ];
+      }
+      return [];
+    });
+
+    const second = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      now: () => new Date(currentTimeMs),
+      sendFrame: (f) => {
+        sentFrames.push(f);
+      },
+    });
+    expect(await second.session.messageStore.getMessage(MSG_1)).toBeDefined();
+    expect(await second.session.messageStore.getPendingEdit(MSG_1)).toBeDefined();
+
+    // User is actively editing MSG_2 while MSG_1's edit settles as not_saved: MUST NOT interrupt!
+    second.transport.handleConnectionStatus("authenticated");
+    await second.transport.refreshConversations();
+    second.transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(second.transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(2);
+    });
+    expect(second.transport.startEdit!(CONV_1, MSG_2).ok).toBe(true);
+    const activeToken = second.transport.getSnapshot().editingTarget?.token;
+
+    await vi.waitFor(async () => {
+      expect(await second.session.messageStore.getPendingEdit(MSG_1)).toBeUndefined();
+    });
+    // Never resent automatically
+    expect(sentFrames.filter((f) => f.type === "EDIT")).toHaveLength(0);
+    // Did NOT interrupt MSG_2 editing
+    expect(second.transport.getSnapshot().editingTarget?.messageId).toBe(MSG_2);
+    expect(second.transport.getSnapshot().editingTarget?.token).toBe(activeToken);
+    // Restored old text and stored friendly error + rejectedText
+    expect(second.transport.getSnapshot().editErrors?.[MSG_1]).toMatchObject({
+      code: "not_saved",
+      rejectedText: "lost before server got it",
+    });
+    const m1Row = second.transport
+      .getSnapshot()
+      .timelines[CONV_1]?.messages.find((m) => m.id === MSG_1);
+    expect(m1Row?.text).toBe("original text");
+
+    // Switching chats while editing clears edit target and keeps both chats' drafts intact
+    second.transport.setDraft(CONV_1, "draft 1");
+    second.transport.setDraft(CONV_2, "draft 2");
+    second.transport.setActiveConversation(CONV_2);
+    expect(second.transport.getSnapshot().editingTarget).toBeNull();
+    expect(second.transport.getSnapshot().drafts[CONV_1]).toBe("draft 1");
+    expect(second.transport.getSnapshot().drafts[CONV_2]).toBe("draft 2");
+  });
+
+  it("P5.3: blocks edit when friend's key changed (KEY_CHANGED) without auto-accepting", async () => {
+    const aliceId = newUserId();
+    const bobId = newUserId();
+    await createPublishedPeer(bobId);
+    const api = createApiMock(bobId, CONV_1);
+    const sentFrames: ClientFrame[] = [];
+    const { session, transport } = createSessionAndTransport({
+      userId: aliceId,
+      api,
+      sendFrame: (f) => {
+        sentFrames.push(f);
+      },
+    });
+    await session.publishKeys();
+    const acceptSpy = vi.spyOn(session.sessions, "acceptNewIdentity");
+
+    // Record bob as KEY_CHANGED
+    await session.verificationStore.recordFirstUse(bobId, new Uint8Array(33).fill(1).buffer);
+    await session.verificationStore.observeIdentity(bobId, new Uint8Array(33).fill(2).buffer);
+
+    await session.messageStore.putMessage({
+      id: MSG_1,
+      conversationId: CONV_1,
+      senderId: aliceId,
+      createdAt: "2026-12-10T10:00:00.000Z",
+      status: "SENT",
+      currentVersion: 1,
+    });
+    await session.messageStore.addVersion({
+      messageId: MSG_1,
+      versionNo: 1,
+      plaintext: encodeMessagePayload({ type: "TEXT", text: "original" }),
+      action: "CREATE",
+      createdAt: "2026-12-10T10:00:00.000Z",
+    });
+
+    transport.handleConnectionStatus("authenticated");
+    await transport.refreshConversations();
+    transport.setActiveConversation(CONV_1);
+    await vi.waitFor(() => {
+      expect(transport.getSnapshot().timelines[CONV_1]?.messages).toHaveLength(1);
+    });
+
+    const tokenBefore = transport.getSnapshot().peerKeyChangeTokens?.[bobId];
+    const startRes = transport.startEdit!(CONV_1, MSG_1);
+    expect(startRes).toMatchObject({ ok: false, code: "identity_changed" });
+    expect(transport.getSnapshot().peerKeyChangeTokens?.[bobId]).not.toBe(tokenBefore);
+    expect(acceptSpy).not.toHaveBeenCalled();
+    expect(sentFrames.filter((f) => f.type === "EDIT")).toHaveLength(0);
+  });
 });

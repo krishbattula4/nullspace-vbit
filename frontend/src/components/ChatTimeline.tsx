@@ -1,12 +1,15 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EMPTY_TIMELINE_STATE,
   type ChatPeer,
+  type EditErrorState,
   type MessageDeliveryState,
   type TimelineMessage,
 } from "../messaging/transport";
 import { useMessaging } from "../messaging/useMessaging";
+import type { VersionRecord } from "../store/messageStore";
 import { Avatar } from "./Avatar";
+import { EditHistoryPopover } from "./EditHistoryPopover";
 import "../pages/chat.css";
 
 export const NEAR_BOTTOM_THRESHOLD_PX = 80;
@@ -198,6 +201,230 @@ function scrollContainerToBottom(el: HTMLElement, behavior: ScrollBehavior): voi
   }
 }
 
+interface TimelineMessageRowProps {
+  msg: TimelineMessage;
+  peer: ChatPeer;
+  showDaySeparator: boolean;
+  dayLabel: string;
+  isGroupStart: boolean;
+  isGroupEnd: boolean;
+  isEntering: boolean;
+  isConnected: boolean;
+  missingLocalKeys: boolean;
+  isContinuing: boolean;
+  isHistoryOpen: boolean;
+  editError: EditErrorState | undefined;
+  canStartEdit: boolean;
+  onRetryMessage: (messageClientId: string) => void;
+  onContinueWithNewKey: (messageClientId: string) => void;
+  onStartEdit: (messageId: string) => void;
+  onRetryRejectedEdit: (messageId: string) => void;
+  onDismissEditError: (messageId: string) => void;
+  onToggleHistory: (messageId: string) => void;
+  onCloseHistory: () => void;
+  getVersions: (messageId: string) => Promise<VersionRecord[]>;
+  now: () => Date;
+}
+
+const TimelineMessageRow = memo(function TimelineMessageRow({
+  msg,
+  peer,
+  showDaySeparator,
+  dayLabel,
+  isGroupStart,
+  isGroupEnd,
+  isEntering,
+  isConnected,
+  missingLocalKeys,
+  isContinuing,
+  isHistoryOpen,
+  editError,
+  canStartEdit,
+  onRetryMessage,
+  onContinueWithNewKey,
+  onStartEdit,
+  onRetryRejectedEdit,
+  onDismissEditError,
+  onToggleHistory,
+  onCloseHistory,
+  getVersions,
+  now,
+}: TimelineMessageRowProps) {
+  const isFailed = msg.status === "FAILED";
+  const isSending = msg.status === "SENDING";
+  const isDeletedOrRetracted = Boolean(msg.isDeleted || msg.isRetracted);
+  const latestVersionNo = Math.max(1, msg.latestVersionNo ?? 1);
+  const isEdited =
+    !isDeletedOrRetracted &&
+    msg.id !== null &&
+    (latestVersionNo > 1 || (msg.versionCount ?? 0) > 1);
+  const showEditButton =
+    canStartEdit &&
+    msg.isOwn &&
+    Boolean(msg.canEdit) &&
+    !isDeletedOrRetracted &&
+    msg.id !== null;
+  const editDisabled = !isConnected || missingLocalKeys || Boolean(msg.isEditPending);
+  const editTitle = msg.isEditPending
+    ? "Saving edit\u2026"
+    : !isConnected
+      ? "Reconnect to edit messages"
+      : missingLocalKeys
+        ? "Encryption keys are missing on this browser"
+        : "Edit message";
+  const showTimestamp = isGroupEnd || isSending || isFailed;
+  const showMeta =
+    msg.isOwn || showTimestamp || isEdited || Boolean(msg.isEditPending);
+  const timeLabel = formatMessageTime(msg.createdAt);
+
+  return (
+    <div data-message-key={msg.localKey}>
+      {showDaySeparator && dayLabel && (
+        <div
+          className="timeline-day-sep"
+          role="separator"
+          aria-label={dayLabel}
+        >
+          <span>{dayLabel}</span>
+        </div>
+      )}
+
+      <div
+        className={`timeline-row ${msg.isOwn ? "timeline-row-own" : "timeline-row-peer"}${isGroupStart ? " timeline-row-group-start" : ""}${isEntering ? " timeline-row-enter" : ""}`}
+        data-group-start={isGroupStart ? "true" : "false"}
+        data-group-end={isGroupEnd ? "true" : "false"}
+      >
+        {!msg.isOwn && (
+          <div className="timeline-avatar-slot">
+            {isGroupStart && (
+              <Avatar
+                seed={peer.user_id}
+                displayName={peer.display_name}
+                username={peer.username}
+                size="sm"
+                decorative
+              />
+            )}
+          </div>
+        )}
+
+        <div className="timeline-msg-col">
+          <div className="timeline-bubble-row">
+            {showEditButton && msg.id && (
+              <button
+                type="button"
+                className="timeline-edit-icon-btn"
+                aria-label="Edit message"
+                title={editTitle}
+                disabled={editDisabled}
+                onClick={() => onStartEdit(msg.id!)}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </button>
+            )}
+            <div
+              className={`timeline-bubble ${
+                msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
+              }${isFailed ? " timeline-bubble-failed" : ""}${
+                msg.decodeFailed ? " timeline-bubble-undisplayable" : ""
+              }`}
+            >
+              {msg.decodeFailed ? "Message can't be displayed" : msg.text}
+            </div>
+          </div>
+
+          {showMeta && (
+            <div className="timeline-meta">
+              {isEdited && msg.id && (
+                <EditHistoryPopover
+                  messageId={msg.id}
+                  latestVersionNo={latestVersionNo}
+                  isOwn={msg.isOwn}
+                  isOpen={isHistoryOpen}
+                  onToggle={onToggleHistory}
+                  onClose={onCloseHistory}
+                  getVersions={getVersions}
+                  now={now}
+                />
+              )}
+              {msg.isEditPending && !isDeletedOrRetracted && (
+                <span className="timeline-edit-saving" role="status">
+                  Saving...
+                </span>
+              )}
+              {showTimestamp && timeLabel && <span>{timeLabel}</span>}
+              {msg.isOwn && <DeliveryStatusIndicator msg={msg} />}
+            </div>
+          )}
+
+          {editError && !isDeletedOrRetracted && msg.id && (
+            <div className="timeline-error-row timeline-edit-error-row" role="alert">
+              <p className="timeline-error-msg">{editError.message}</p>
+              <div className="timeline-edit-error-actions">
+                <button
+                  type="button"
+                  className="timeline-retry-btn"
+                  disabled={!isConnected || missingLocalKeys || Boolean(msg.isEditPending)}
+                  onClick={() => onRetryRejectedEdit(msg.id!)}
+                >
+                  Try again
+                </button>
+                <button
+                  type="button"
+                  className="timeline-edit-dismiss-btn"
+                  onClick={() => onDismissEditError(msg.id!)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isFailed && (
+            <div className="timeline-error-row" role="alert">
+              <p className="timeline-error-msg">{resolveFailureText(msg)}</p>
+              {msg.clientMsgId && msg.errorCode === "identity_changed" && (
+                <button
+                  type="button"
+                  className="timeline-continue-key-btn"
+                  disabled={!isConnected || isContinuing}
+                  onClick={() => onContinueWithNewKey(msg.clientMsgId!)}
+                >
+                  {isContinuing ? "Retrying..." : "Continue with new key"}
+                </button>
+              )}
+              {msg.clientMsgId && msg.errorCode !== "identity_changed" && (
+                <button
+                  type="button"
+                  className="timeline-retry-btn"
+                  disabled={!isConnected}
+                  aria-label="Retry sending message"
+                  onClick={() => onRetryMessage(msg.clientMsgId!)}
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export function ChatTimeline({
   conversationId,
   peer,
@@ -206,12 +433,20 @@ export function ChatTimeline({
   const {
     timelines,
     connectionStatus,
+    keysStatus,
+    session,
+    editErrors,
     loadOlderMessages,
     retryLoadMessages,
     retryMessage,
     continueWithNewKey,
+    startEdit,
+    retryRejectedEdit,
+    clearEditError,
   } = useMessaging();
   const [continuingIds, setContinuingIds] = useState<Set<string>>(() => new Set());
+  const [openHistoryId, setOpenHistoryId] = useState<string | null>(null);
+  const [editStartNotice, setEditStartNotice] = useState<string | null>(null);
 
   const timeline = timelines[conversationId] ?? EMPTY_TIMELINE_STATE;
   const sortedMessages = useMemo(
@@ -222,6 +457,7 @@ export function ChatTimeline({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevLastKeyRef = useRef<string | null>(null);
+  const prevConvIdRef = useRef<string>(conversationId);
   const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null);
   const committedRef = useRef<{
     convId: string;
@@ -236,13 +472,28 @@ export function ChatTimeline({
   });
   const [hasNewMessages, setHasNewMessages] = useState(false);
 
-  // Reset scroll tracking cleanly when switching conversations.
+  // Reset scroll tracking and popover cleanly ONLY when switching to a different conversation
+  // (never clobbering prevLastKeyRef after the initial mount's useLayoutEffect).
   useEffect(() => {
-    isNearBottomRef.current = true;
-    prevLastKeyRef.current = null;
-    pendingScrollRestoreRef.current = null;
-    setHasNewMessages(false);
+    if (prevConvIdRef.current !== conversationId) {
+      prevConvIdRef.current = conversationId;
+      isNearBottomRef.current = true;
+      prevLastKeyRef.current = null;
+      pendingScrollRestoreRef.current = null;
+      setHasNewMessages(false);
+      setOpenHistoryId(null);
+      setEditStartNotice(null);
+    }
   }, [conversationId]);
+
+  // Immediately close history popover if the open message becomes deleted or retracted.
+  useEffect(() => {
+    if (!openHistoryId) return;
+    const msg = sortedMessages.find((m) => m.id === openHistoryId);
+    if (!msg || msg.isDeleted || msg.isRetracted) {
+      setOpenHistoryId(null);
+    }
+  }, [openHistoryId, sortedMessages]);
 
   const triggerLoadOlder = () => {
     if (timeline.isLoadingOlder || timeline.isLoadingInitial || !timeline.hasMoreOlder) {
@@ -367,28 +618,82 @@ export function ChatTimeline({
     }
   };
 
-  const handleContinueWithNewKey = async (clientMsgId: string) => {
-    setContinuingIds((prev) => {
-      const next = new Set(prev);
-      next.add(clientMsgId);
-      return next;
-    });
-    try {
-      await continueWithNewKey(conversationId, clientMsgId);
-    } finally {
+  const handleContinueWithNewKey = useCallback(
+    (clientMsgId: string) => {
       setContinuingIds((prev) => {
         const next = new Set(prev);
-        next.delete(clientMsgId);
+        next.add(clientMsgId);
         return next;
       });
-    }
-  };
+      void continueWithNewKey(conversationId, clientMsgId).finally(() => {
+        setContinuingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(clientMsgId);
+          return next;
+        });
+      });
+    },
+    [continueWithNewKey, conversationId],
+  );
+
+  const handleRetryMessage = useCallback(
+    (clientMsgId: string) => {
+      retryMessage(conversationId, clientMsgId);
+    },
+    [retryMessage, conversationId],
+  );
+
+  const handleStartEdit = useCallback(
+    (messageId: string) => {
+      if (!startEdit) return;
+      const res = startEdit(conversationId, messageId);
+      setEditStartNotice(res.ok ? null : res.error);
+    },
+    [startEdit, conversationId],
+  );
+
+  const handleRetryRejectedEdit = useCallback(
+    (messageId: string) => {
+      if (!retryRejectedEdit) return;
+      const res = retryRejectedEdit(conversationId, messageId);
+      setEditStartNotice(res.ok ? null : res.error);
+    },
+    [retryRejectedEdit, conversationId],
+  );
+
+  const handleDismissEditError = useCallback(
+    (messageId: string) => {
+      clearEditError?.(messageId);
+      setEditStartNotice(null);
+    },
+    [clearEditError],
+  );
+
+  const handleToggleHistory = useCallback((messageId: string) => {
+    setOpenHistoryId((prev) => (prev === messageId ? null : messageId));
+  }, []);
+
+  const handleCloseHistory = useCallback(() => {
+    setOpenHistoryId(null);
+  }, []);
+
+  const getVersions = useCallback(
+    async (messageId: string): Promise<VersionRecord[]> => {
+      if (!session?.messageStore) {
+        return [];
+      }
+      return session.messageStore.getVersions(messageId);
+    },
+    [session],
+  );
 
   const today = now();
   const isInitialLoading = timeline.isLoadingInitial && sortedMessages.length === 0;
   const isInitialError = Boolean(timeline.error) && sortedMessages.length === 0;
   const isEmpty = !isInitialLoading && !isInitialError && sortedMessages.length === 0;
   const isConnected = connectionStatus === "authenticated";
+  const missingLocalKeys = keysStatus === "missing_local_keys";
+  const canStartEdit = Boolean(startEdit);
 
   const committed = committedRef.current;
   const sameConv = committed.convId === conversationId;
@@ -505,101 +810,55 @@ export function ChatTimeline({
 
               const isGroupStart = !groupedWithPrev;
               const isGroupEnd = !groupedWithNext;
-              const isFailed = msg.status === "FAILED";
-              const isSending = msg.status === "SENDING";
-              const showTimestamp = isGroupEnd || isSending || isFailed;
-              const showMeta = msg.isOwn || showTimestamp;
-              const timeLabel = formatMessageTime(msg.createdAt);
               const isEntering =
                 sameConv &&
                 (committed.animated.has(msg.localKey) ||
                   (canAnimateNewRender && !committed.keys.has(msg.localKey)));
 
               return (
-                <div key={msg.localKey} data-message-key={msg.localKey}>
-                  {showDaySeparator && dayLabel && (
-                    <div
-                      className="timeline-day-sep"
-                      role="separator"
-                      aria-label={dayLabel}
-                    >
-                      <span>{dayLabel}</span>
-                    </div>
-                  )}
-
-                  <div
-                    className={`timeline-row ${msg.isOwn ? "timeline-row-own" : "timeline-row-peer"}${isGroupStart ? " timeline-row-group-start" : ""}${isEntering ? " timeline-row-enter" : ""}`}
-                    data-group-start={isGroupStart ? "true" : "false"}
-                    data-group-end={isGroupEnd ? "true" : "false"}
-                  >
-                    {!msg.isOwn && (
-                      <div className="timeline-avatar-slot">
-                        {isGroupStart && (
-                          <Avatar
-                            seed={peer.user_id}
-                            displayName={peer.display_name}
-                            username={peer.username}
-                            size="sm"
-                            decorative
-                          />
-                        )}
-                      </div>
-                    )}
-
-                    <div className="timeline-msg-col">
-                      <div
-                        className={`timeline-bubble ${
-                          msg.isOwn ? "timeline-bubble-own" : "timeline-bubble-peer"
-                        }${isFailed ? " timeline-bubble-failed" : ""}${
-                          msg.decodeFailed ? " timeline-bubble-undisplayable" : ""
-                        }`}
-                      >
-                        {msg.decodeFailed ? "Message can't be displayed" : msg.text}
-                      </div>
-
-                      {showMeta && (
-                        <div className="timeline-meta">
-                          {showTimestamp && timeLabel && <span>{timeLabel}</span>}
-                          {msg.isOwn && <DeliveryStatusIndicator msg={msg} />}
-                        </div>
-                      )}
-
-                      {isFailed && (
-                        <div className="timeline-error-row" role="alert">
-                          <p className="timeline-error-msg">{resolveFailureText(msg)}</p>
-                          {msg.clientMsgId && msg.errorCode === "identity_changed" && (
-                            <button
-                              type="button"
-                              className="timeline-continue-key-btn"
-                              disabled={!isConnected || continuingIds.has(msg.clientMsgId)}
-                              onClick={() => void handleContinueWithNewKey(msg.clientMsgId!)}
-                            >
-                              {continuingIds.has(msg.clientMsgId)
-                                ? "Retrying..."
-                                : "Continue with new key"}
-                            </button>
-                          )}
-                          {msg.clientMsgId && msg.errorCode !== "identity_changed" && (
-                            <button
-                              type="button"
-                              className="timeline-retry-btn"
-                              disabled={!isConnected}
-                              aria-label="Retry sending message"
-                              onClick={() => retryMessage(conversationId, msg.clientMsgId!)}
-                            >
-                              Retry
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <TimelineMessageRow
+                  key={msg.localKey}
+                  msg={msg}
+                  peer={peer}
+                  showDaySeparator={showDaySeparator}
+                  dayLabel={dayLabel}
+                  isGroupStart={isGroupStart}
+                  isGroupEnd={isGroupEnd}
+                  isEntering={isEntering}
+                  isConnected={isConnected}
+                  missingLocalKeys={missingLocalKeys}
+                  isContinuing={Boolean(msg.clientMsgId && continuingIds.has(msg.clientMsgId))}
+                  isHistoryOpen={Boolean(msg.id && openHistoryId === msg.id)}
+                  editError={msg.id ? editErrors?.[msg.id] : undefined}
+                  canStartEdit={canStartEdit}
+                  onRetryMessage={handleRetryMessage}
+                  onContinueWithNewKey={handleContinueWithNewKey}
+                  onStartEdit={handleStartEdit}
+                  onRetryRejectedEdit={handleRetryRejectedEdit}
+                  onDismissEditError={handleDismissEditError}
+                  onToggleHistory={handleToggleHistory}
+                  onCloseHistory={handleCloseHistory}
+                  getVersions={getVersions}
+                  now={now}
+                />
               );
             })}
           </>
         )}
       </div>
+
+      {editStartNotice && (
+        <div className="timeline-edit-notice" role="alert">
+          <span>{editStartNotice}</span>
+          <button
+            type="button"
+            className="timeline-edit-dismiss-btn"
+            onClick={() => setEditStartNotice(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {hasNewMessages && (
         <button

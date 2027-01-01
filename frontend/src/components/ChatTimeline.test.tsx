@@ -817,4 +817,182 @@ describe("ChatTimeline", () => {
       "2",
     );
   });
+
+  it("P5.3: renders quiet pencil icon on eligible own messages, Saving... while pending, edited (vN) for both users, hides all on deleted/retracted, and shows inline edit refusal", async () => {
+    const user = userEvent.setup();
+    const startEdit = vi.fn().mockReturnValue({ ok: true });
+    const retryRejectedEdit = vi.fn().mockReturnValue({ ok: true });
+    const clearEditError = vi.fn();
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        startEdit,
+        retryRejectedEdit,
+        clearEditError,
+        editErrors: {
+          "m-own-ok": {
+            conversationId: CONV_ID,
+            messageId: "m-own-ok",
+            code: "rate_limited",
+            message: "You're editing messages too quickly. Please wait a moment and try again.",
+            rejectedText: "typed retry text",
+          },
+        },
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              makeMsg({
+                localKey: "m-own-ok",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Original own",
+                status: "SENT",
+                canEdit: true,
+                latestVersionNo: 2,
+                versionCount: 2,
+                createdAt: "2026-12-16T10:00:00.000Z",
+              }),
+              makeMsg({
+                localKey: "m-own-saving",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Saving own",
+                status: "SENT",
+                canEdit: true,
+                isEditPending: true,
+                latestVersionNo: 2,
+                versionCount: 2,
+                createdAt: "2026-12-16T10:01:00.000Z",
+              }),
+              makeMsg({
+                localKey: "m-peer-edited",
+                senderId: BOB_ID,
+                isOwn: false,
+                text: "Peer edited",
+                status: "DELIVERED",
+                canEdit: false,
+                latestVersionNo: 3,
+                versionCount: 3,
+                createdAt: "2026-12-16T10:02:00.000Z",
+              }),
+              makeMsg({
+                localKey: "m-deleted",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Message can't be displayed",
+                decodeFailed: true,
+                isDeleted: true,
+                canEdit: false,
+                latestVersionNo: 4,
+                versionCount: 4,
+                createdAt: "2026-12-16T10:03:00.000Z",
+              }),
+              makeMsg({
+                localKey: "m-retracted",
+                senderId: ALICE_ID,
+                isOwn: true,
+                text: "Message can't be displayed",
+                decodeFailed: true,
+                isRetracted: true,
+                canEdit: false,
+                latestVersionNo: 3,
+                versionCount: 3,
+                createdAt: "2026-12-16T10:04:00.000Z",
+              }),
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+
+    // Pencil icon buttons: 2 own eligible (one enabled, one disabled while Saving...)
+    const editButtons = screen.getAllByRole("button", { name: "Edit message" });
+    expect(editButtons).toHaveLength(2);
+    expect(editButtons[0]).toBeEnabled();
+    expect(editButtons[1]).toBeDisabled();
+    expect(screen.getByText("Saving...")).toBeInTheDocument();
+
+    // No literal "Edit" word rendered on bubbles
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+
+    // edited (vN) shown for own, saving, and peer; NOT for deleted or retracted
+    expect(screen.getByRole("button", { name: "edited (v3)" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "edited (v4)" })).not.toBeInTheDocument();
+
+    await user.click(editButtons[0]);
+    expect(startEdit).toHaveBeenCalledWith(CONV_ID, "m-own-ok");
+
+    // Inline refusal alert + Try again + Dismiss
+    expect(screen.getByRole("alert")).toHaveTextContent(/editing messages too quickly/i);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retryRejectedEdit).toHaveBeenCalledWith(CONV_ID, "m-own-ok");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(clearEditError).toHaveBeenCalledWith("m-own-ok");
+  });
+
+  it("P5.3: editing a message does not jump scrollTop", () => {
+    const t = (min: number) => new Date(2026, 11, 16, 10, min, 0).toISOString();
+    const m1 = makeMsg({
+      localKey: "m-1",
+      senderId: ALICE_ID,
+      isOwn: true,
+      text: "Before edit",
+      status: "SENT",
+      canEdit: true,
+      createdAt: t(1),
+    });
+    const m2 = makeMsg({
+      localKey: "m-2",
+      senderId: BOB_ID,
+      isOwn: false,
+      text: "Later message",
+      status: "DELIVERED",
+      createdAt: t(2),
+    });
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [m1, m2],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+
+    const { rerender } = render(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    const logEl = screen.getByRole("log");
+    Object.defineProperty(logEl, "scrollHeight", { configurable: true, value: 1200 });
+    Object.defineProperty(logEl, "clientHeight", { configurable: true, value: 400 });
+    logEl.scrollTop = 180;
+
+    mockUseMessaging.mockReturnValue(
+      makeMessagingValue({
+        timelines: {
+          [CONV_ID]: {
+            messages: [
+              { ...m1, text: "After edit (updated)", latestVersionNo: 2, versionCount: 2 },
+              m2,
+            ],
+            isLoadingInitial: false,
+            isLoadingOlder: false,
+            hasMoreOlder: false,
+            error: null,
+          },
+        },
+      }),
+    );
+    rerender(<ChatTimeline conversationId={CONV_ID} peer={BOB} />);
+    expect(logEl.scrollTop).toBe(180);
+  });
 });

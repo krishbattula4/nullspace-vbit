@@ -304,7 +304,7 @@ describe("TASK P5.7: History Reconciliation (Merge by Version Number After Being
   });
 
   it("a. Offline edits: bob is offline; alice sends m1 and edits twice; bob syncs; versions 1,2,3 with right texts, currentVersion 3, decrypt called exactly 3 times", async () => {
-    const { aliceMessenger, bobMessenger, bobMsgStore, bobSessions, conversationId, bobId, aliceId, relay, historyServer } =
+    const { aliceMessenger, aliceMsgStore, bobMessenger, bobMsgStore, bobSessions, conversationId, bobId, aliceId, relay, historyServer } =
       await setupTwoUsers();
 
     // Bob goes offline
@@ -316,7 +316,9 @@ describe("TASK P5.7: History Reconciliation (Merge by Version Number After Being
     const m1Id = m1Server.id;
 
     await aliceMessenger.sendEdit(conversationId, bobId, m1Id, "v2 text");
+    await aliceMsgStore.confirmPendingEdit(m1Id, 2, monotonicIso());
     await aliceMessenger.sendEdit(conversationId, bobId, m1Id, "v3 text");
+    await aliceMsgStore.confirmPendingEdit(m1Id, 3, monotonicIso());
 
     // Bob has zero messages locally
     expect(await bobMsgStore.getMessage(m1Id)).toBeUndefined();
@@ -511,7 +513,7 @@ describe("TASK P5.7: History Reconciliation (Merge by Version Number After Being
   });
 
   it("e. Partial knowledge: bob has v1 live; v2 and v3 arrive via sync; decrypt called 2 times. Gap: local has v1, v3; sync adds v2", async () => {
-    const { aliceMessenger, bobMessenger, bobMsgStore, bobSessions, conversationId, bobId, aliceId, relay, historyServer } =
+    const { aliceMessenger, aliceMsgStore, bobMessenger, bobMsgStore, bobSessions, conversationId, bobId, aliceId, relay, historyServer } =
       await setupTwoUsers();
 
     // Alice sends initial message while Bob is online
@@ -521,7 +523,9 @@ describe("TASK P5.7: History Reconciliation (Merge by Version Number After Being
     // Bob goes offline
     relay.offlineUsers.add(bobId);
     await aliceMessenger.sendEdit(conversationId, bobId, m1Server.id, "v2 sync");
+    await aliceMsgStore.confirmPendingEdit(m1Server.id, 2, monotonicIso());
     await aliceMessenger.sendEdit(conversationId, bobId, m1Server.id, "v3 sync");
+    await aliceMsgStore.confirmPendingEdit(m1Server.id, 3, monotonicIso());
 
     const decryptSpy = vi.spyOn(bobSessions, "decrypt");
 

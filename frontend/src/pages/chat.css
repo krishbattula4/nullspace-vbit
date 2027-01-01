@@ -1499,3 +1499,425 @@
     font-size: 0.78rem;
   }
 }
+
+/* --- Message Edit & Edit History (P5.3) --- */
+
+.timeline-bubble-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.timeline-edit-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease,
+    border-color 150ms ease;
+}
+
+.timeline-row:hover .timeline-edit-icon-btn:not(:disabled),
+.timeline-edit-icon-btn:hover:not(:disabled),
+.timeline-edit-icon-btn:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.timeline-edit-icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.timeline-edit-icon-btn:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.timeline-edit-saving {
+  font-size: 0.74rem;
+  font-style: italic;
+  color: var(--muted);
+}
+
+.timeline-edited-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18px;
+  padding: 0 0.32rem;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.25;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease;
+}
+
+.timeline-edited-btn:hover,
+.timeline-edited-btn[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.timeline-edited-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.edit-history-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.edit-history-popover {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(360px, 60vh);
+  overflow: hidden;
+  padding: 0.85rem;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px var(--shadow);
+  color: var(--text);
+  box-sizing: border-box;
+  text-align: left;
+}
+
+.edit-history-popover-own {
+  right: 0;
+}
+
+.edit-history-popover-peer {
+  left: 0;
+}
+
+.edit-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.55rem;
+  margin-bottom: 0.55rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.edit-history-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 0.98rem;
+  font-weight: 500;
+  color: var(--heading);
+}
+
+.edit-history-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.edit-history-close-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.edit-history-close-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.edit-history-status {
+  margin: 0.35rem 0;
+  font-size: 0.86rem;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.edit-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.edit-history-list:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.edit-history-item {
+  padding: 0.6rem 0.72rem;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.edit-history-item-current {
+  border-color: var(--border-active);
+  background: var(--surface-active);
+}
+
+.edit-history-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.edit-history-version-label {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.edit-history-current-badge {
+  padding: 0.08rem 0.45rem;
+  border-radius: 9999px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.edit-history-time {
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.edit-history-text {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.edit-history-text-unavailable {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.timeline-edit-error-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+}
+
+.timeline-edit-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.timeline-edit-dismiss-btn {
+  min-height: 36px;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.timeline-edit-dismiss-btn:hover {
+  background: var(--surface-hover);
+}
+
+.timeline-edit-dismiss-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.timeline-edit-notice {
+  margin: 0 0.75rem 0.5rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 10px;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--red);
+  font-size: 0.84rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.composer-edit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  font-size: 0.85rem;
+}
+
+.composer-edit-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.composer-edit-cancel-btn {
+  min-height: 32px;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer-edit-cancel-btn:hover {
+  background: var(--surface-hover);
+}
+
+.composer-edit-cancel-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .timeline-row {
+    margin-top: 0.25rem;
+  }
+
+  .timeline-row-group-start {
+    margin-top: 0.75rem;
+  }
+
+  .timeline-row-own .timeline-bubble {
+    padding: 0.52rem 0.9rem;
+  }
+
+  .timeline-meta {
+    margin-top: 0.14rem;
+    gap: 0.45rem;
+  }
+
+  .timeline-edit-icon-btn {
+    opacity: 1;
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+
+  /* Expand touch hit target to 44x44 without adding height or overlapping the bubble text. */
+  .timeline-edit-icon-btn::after {
+    content: "";
+    position: absolute;
+    top: -10px;
+    bottom: -10px;
+    left: -16px;
+    right: -4px;
+  }
+
+  .timeline-edited-btn {
+    min-height: 20px;
+  }
+
+  /* Expand touch hit target to ~44px tall without adding row height or overlapping text. */
+  .timeline-edited-btn::after {
+    content: "";
+    position: absolute;
+    top: -12px;
+    bottom: -12px;
+    left: -8px;
+    right: -4px;
+  }
+
+  .edit-history-close-btn,
+  .composer-edit-cancel-btn,
+  .timeline-edit-dismiss-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 640px) {
+  .edit-history-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    top: auto;
+    width: auto;
+    max-height: 60vh;
+    z-index: 1000;
+  }
+
+  .edit-history-popover-own,
+  .edit-history-popover-peer {
+    left: 12px;
+    right: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .timeline-edit-icon-btn,
+  .timeline-edited-btn {
+    transition: none;
+  }
+}
